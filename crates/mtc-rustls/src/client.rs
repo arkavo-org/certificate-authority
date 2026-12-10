@@ -26,10 +26,7 @@ fn provider() -> CryptoProvider {
             aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
             aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
         ],
-        kx_groups: vec![
-            aws_lc_rs::kx_group::X25519MLKEM768,
-            aws_lc_rs::kx_group::MLKEM1024,
-        ],
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
         signature_verification_algorithms: PQ_SIGNATURE_ALGORITHMS,
         ..base
     }
@@ -37,7 +34,7 @@ fn provider() -> CryptoProvider {
 
 /// Client configuration that verifies server certificates with `verifier`.
 ///
-/// The handshake offers only TLS 1.3, `X25519MLKEM768` then `MLKEM1024`, and
+/// The handshake offers only TLS 1.3, `X25519MLKEM768`, and
 /// ML-DSA-44, ML-DSA-65, and ML-DSA-87. No classical groups are offered.
 ///
 /// # Errors

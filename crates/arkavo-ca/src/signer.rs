@@ -204,21 +204,26 @@ mod tests {
     }
 
     #[test]
-    fn group_readable_key_is_refused() {
+    fn non_0600_key_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("loose.pem");
-        let key = MlDsaKey::generate(MlDsaLevel::L87).expect("generate");
-        let pem = key.to_pkcs8_pem().expect("pem");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&path)
-            .expect("create");
-        file.write_all(pem.as_bytes()).expect("write");
-        drop(file);
-        let err = SoftwareSigner::open(SignerRole::LogOperator, &path).expect_err("mode");
-        assert!(matches!(err, SignerError::Key(KeyError::Permissions(_))));
+        for mode in [0o644, 0o400, 0o700] {
+            let path = dir.path().join(format!("key-{mode:04o}.pem"));
+            let key = MlDsaKey::generate(MlDsaLevel::L87).expect("generate");
+            let pem = key.to_pkcs8_pem().expect("pem");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&path)
+                .expect("create");
+            file.write_all(pem.as_bytes()).expect("write");
+            drop(file);
+            let err = SoftwareSigner::open(SignerRole::LogOperator, &path).expect_err("mode");
+            assert!(
+                matches!(err, SignerError::Key(KeyError::Permissions(_))),
+                "mode {mode:04o} should fail"
+            );
+        }
     }
 
     #[test]

@@ -578,10 +578,7 @@ fn verifier_is_not_webpki_and_client_is_pq_only() {
         .iter()
         .map(|group| group.name())
         .collect();
-    assert_eq!(
-        groups.as_slice(),
-        [NamedGroup::X25519MLKEM768, NamedGroup::MLKEM1024].as_slice()
-    );
+    assert_eq!(groups.as_slice(), [NamedGroup::X25519MLKEM768].as_slice());
     assert!(
         config
             .crypto_provider()

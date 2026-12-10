@@ -355,6 +355,13 @@ fn envelope_problem(err: &EnvelopeError) -> axum::response::Response {
 }
 
 fn issue_problem(err: &IssueError) -> axum::response::Response {
+    if matches!(err, IssueError::Policy { .. }) {
+        tracing::warn!(
+            problem_type = err.problem_type(),
+            reason = err.detail().unwrap_or("policy"),
+            "issuance.rejected"
+        );
+    }
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     problem(status, err.problem_type(), err.detail())
@@ -783,6 +790,53 @@ mod tests {
         assert_ne!(problem["detail"], "rejected");
         assert!(!String::from_utf8_lossy(&body).contains("rejected"));
         assert_eq!(fixture.app.log_size().await.expect("size"), before);
+    }
+
+    #[test]
+    fn policy_rejection_logs_issuance_rejected() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Capture::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let policy_resp = issue_problem(&IssueError::Policy {
+                detail: "caa-unsupported",
+            });
+            assert_eq!(policy_resp.status(), StatusCode::FORBIDDEN);
+            let conflict_resp = issue_problem(&IssueError::Conflict);
+            assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+        });
+        let logged = String::from_utf8(
+            buf.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("utf8");
+        assert_eq!(logged.matches("issuance.rejected").count(), 1, "{logged}");
+        assert!(logged.contains("caa-unsupported"), "{logged}");
     }
 
     #[tokio::test]

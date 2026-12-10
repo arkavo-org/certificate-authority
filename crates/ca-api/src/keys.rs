@@ -487,9 +487,9 @@ pub(crate) fn pem_decode_private(text: &str, label: &str) -> Result<Zeroizing<Ve
         .map_err(|_| KeyError::Encoding("PEM base64"))
 }
 
-/// Opens a private key file once, verifies it is not a symlink and not readable
-/// by group or others on the open descriptor, and reads its contents into a
-/// zeroizing buffer.
+/// Opens a private key file once, verifies it is not a symlink and has exact
+/// mode `0600` on the open descriptor, and reads its contents into a zeroizing
+/// buffer.
 pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
     let io = |source| KeyError::Io {
         path: path.display().to_string(),
@@ -521,7 +521,7 @@ fn verify_private_metadata(
         if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
             return Err(KeyError::Permissions(path.display().to_string()));
         }
-        if open_meta.permissions().mode() & 0o077 != 0 {
+        if open_meta.permissions().mode() & 0o7777 != 0o600 {
             return Err(KeyError::Permissions(path.display().to_string()));
         }
         Ok(())
@@ -533,10 +533,10 @@ fn verify_private_metadata(
     }
 }
 
-/// Refuses symlinks and private files readable by group or others.
+/// Refuses symlinks and private files whose mode is not `0600`.
 ///
 /// # Errors
-/// Fails if the file can't be inspected, is a symlink, or is too permissive.
+/// Fails if the file can't be inspected, is a symlink, or does not have mode `0600`.
 pub fn check_private_permissions(path: &Path) -> Result<(), KeyError> {
     let io = |source| KeyError::Io {
         path: path.display().to_string(),
@@ -630,11 +630,16 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-            assert!(matches!(
-                MlDsaKey::load_pem_file(&path),
-                Err(KeyError::Permissions(_))
-            ));
+            for bad_mode in [0o644, 0o400, 0o700] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bad_mode))?;
+                assert!(
+                    matches!(
+                        MlDsaKey::load_pem_file(&path),
+                        Err(KeyError::Permissions(_))
+                    ),
+                    "mode {bad_mode:04o} should be refused"
+                );
+            }
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())

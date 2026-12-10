@@ -114,8 +114,9 @@ async fn main() -> Result<(), StartupError> {
                 return Err(StartupError::Message("mirror url"));
             }
             let pem = std::fs::read_to_string(&root)?;
-            let _ = pqtls::root_store(&pqtls::certs_from_pem(&pem)?)?;
-            Some((url, pem))
+            let mirror_root_certs = pqtls::certs_from_pem(&pem)?;
+            let _ = pqtls::root_store(&mirror_root_certs)?;
+            Some((url, pem, mirror_root_certs))
         }
         _ => None,
     };
@@ -127,21 +128,34 @@ async fn main() -> Result<(), StartupError> {
     let client_key = load_public_key(&args.ra_client_spki, MlDsaLevel::L87)?;
     let restricted_chain = pqtls::load_certs(&args.restricted_cert)?;
     let public_chain = pqtls::load_certs(&args.public_cert)?;
+    let client_root_certs = pqtls::load_certs(&args.client_auth_root)?;
+    let client_roots = pqtls::root_store(&client_root_certs)?;
     let restricted_leaf = certificate_spki(first_cert(&restricted_chain)?)?;
     let public_leaf = certificate_spki(first_cert(&public_chain)?)?;
     let _ = MlDsaPublicKey::from_spki_der(&restricted_leaf)?;
     let _ = MlDsaPublicKey::from_spki_der(&public_leaf)?;
+    let client_root_spkis = chain_spkis(&client_root_certs)?;
+    let mirror_root_spkis = match &mirror_config {
+        Some((_, _, certs)) => chain_spkis(certs)?,
+        None => Vec::new(),
+    };
     let cosigner_spki = signer.public_key().spki_der();
     let mirror_spki = mirror.spki_der();
     let client_spki = client_key.spki_der();
-    require_distinct_spkis([
+    let mut distinct: Vec<(&str, &[u8])> = vec![
         ("ca-cosigner", cosigner_spki.as_slice()),
         ("mirror", mirror_spki.as_slice()),
         ("restricted-leaf", restricted_leaf.as_slice()),
         ("public-leaf", public_leaf.as_slice()),
         ("ra-client", client_spki.as_slice()),
-    ])?;
-    let client_roots = pqtls::root_store(&pqtls::load_certs(&args.client_auth_root)?)?;
+    ];
+    for spki in &client_root_spkis {
+        distinct.push(("client-auth-root", spki.as_slice()));
+    }
+    for spki in &mirror_root_spkis {
+        distinct.push(("mirror-root", spki.as_slice()));
+    }
+    require_distinct_spkis(distinct)?;
     let restricted_key = pqtls::load_private_key(&args.restricted_key)?;
     let public_key = pqtls::load_private_key(&args.public_key)?;
     let restricted_tls =
@@ -157,7 +171,7 @@ async fn main() -> Result<(), StartupError> {
     })?;
     let restricted_cfg = RustlsConfig::from_config(Arc::new(restricted_tls));
     let public_cfg = RustlsConfig::from_config(Arc::new(public_tls));
-    let mirror_thread = mirror_config.map(|(url, pem)| {
+    let mirror_thread = mirror_config.map(|(url, pem, _)| {
         let publisher = state.clone();
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -226,4 +240,8 @@ fn certificate_spki(cert: &CertificateDer<'_>) -> Result<Vec<u8>, StartupError> 
         .tbs_certificate()
         .subject_public_key_info()
         .to_der()?)
+}
+
+fn chain_spkis(chain: &[CertificateDer<'static>]) -> Result<Vec<Vec<u8>>, StartupError> {
+    chain.iter().map(certificate_spki).collect()
 }
