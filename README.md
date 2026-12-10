@@ -1,0 +1,144 @@
+# certificate-authority (`arkavo-ca`)
+
+MTC-only post-quantum Certificate Authority workspace implementing [`draft-ietf-plants-merkle-tree-certs-09`](docs/references/draft-ietf-plants-merkle-tree-certs-09.txt) (PLANTS-09), [`draft-ietf-tls-trust-anchor-ids-08`](docs/references/tai.txt) (TAI-08), [`c2sp.org/mtc-tlog@v0.2.0`](docs/references/mtc-tlog.md), [`tlog-tiles@v1.0.0`](docs/references/tlog-tiles.md), [`tlog-witness@v1.1.0`](docs/references/tlog-witness.md), [`tlog-mirror@v0.1.0`](docs/references/tlog-mirror.md), [`RFC 9881`](docs/references/rfc9881.txt) (ML-DSA in X.509), [`RFC 9925`](docs/references/rfc9925.txt) (unsigned CA certificates), and [`RFC 9964`](docs/references/rfc9964.txt) (ML-DSA in COSE).
+
+`arkavo-ca` sequences the authoritative SHA-256 issuance log, independently enforces issuance policy and CSR proof of possession, pushes checkpoints and entry packages to an append-only `tlog-mirror` (`activity-mtcd`), allocates periodic landmarks, publishes authenticated `mtc-tlog@v0.2.0` `/landmarks` documents, and assembles both standalone and landmark-relative Merkle Tree Certificates (MTCs).
+
+## Workspace Crates
+
+| Crate | Path | Responsibility |
+|---|---|---|
+| `arkavo-ca-api` | `crates/ca-api` | RA–CA wire contract (`/v1/issue`, `/v1/issue/status`), ML-DSA-87 `COSE_Sign1` request and `/landmarks` envelopes, replay guard, PKCS#8 seed-only ML-DSA keys, and PQ-only TLS 1.3 helpers (`X25519MLKEM768` / `MLKEM1024`). |
+| `mtc` | `crates/mtc` | Pure-Rust PLANTS-09 encoding/decoding (`MtcLogEntry`, `TbsCertificateLogEntry`, `MtcProof`, `SubscriberCertificate`, RFC 9925 `CaCertificate`, `TrustAnchorId`), `mtc-tlog@v0.2.0` `/landmarks` grammar, and landmark subtree helpers. |
+| `mtc-rustls` | `crates/mtc-rustls` | Relying-party `rustls::client::danger::ServerCertVerifier` (`MtcServerVerifier`): unsigned CA trust bundles (`bundle.json` and ML-DSA-87 `COSE_Sign1` `bundle.cose`), PLANTS-09 §7.2 verification (including step-11 trusted-subtree no-fallback), PLANTS-09 §7.4 `verify_subtree_consistency_proof` landmark verification, and §7.5 `revoked_ranges`. |
+| `arkavo-ca` | `crates/arkavo-ca` | Authoritative issuance log (`IssuanceLog`), crash-safe SQLite index (`Store`), independent issuance policy, role-bound non-exporting `Signer`, `tlog-mirror` publisher, periodic landmark allocator, authenticated `/landmarks` publisher, and restricted + public HTTPS servers. |
+| `mtc-testbed` | `crates/mtc-testbed` | Cross-repo end-to-end acceptance suite orchestrating `activity-mtcd`, `arkavo-ca`, `arkavo-ra`, `instant-acme`, and `mtc-rustls`. |
+
+## Key-Separation & Repository Boundaries
+
+`registration-authority` (`arkavo-ra`), `certificate-authority` (`arkavo-ca`), and `activity/mtc` (`activity-mtcd`) are strictly privilege-separated:
+
+- **What `arkavo-ca` owns:**
+  - Role-bound non-exporting `Signer` handles (`SignerRole::CaCosigner` ML-DSA-44 for checkpoints/subtrees; optional `SignerRole::LogOperator` ML-DSA-87 for `COSE_Sign1` trust bundles and `/landmarks` publication).
+  - Authoritative SHA-256 issuance log (`size`, `checkpoint`, `coverage.log`, `landmarks.log`, `tile/...`, `writer.lock`) and SQLite WAL index (`issuances`, `append_intent`, `mirror_state`, mode `0600`).
+  - Independent issuance policy enforcement and pre-issuance `TBSCertificateLogEntry` linting.
+  - Startup verification that all configured SPKIs (`ca-cosigner`, `mirror`, `restricted-leaf`, `public-leaf`, `ra-client`, optional `bundle-signer`, `client-auth-root`, `mirror-root`) are pairwise distinct and blocked from subscriber CSR issuance.
+- **What `arkavo-ca` never sees or holds:**
+  - Zero ACME accounts, orders, authorizations, challenge tokens, or key authorizations.
+  - Zero mirror private keys (holds only `--mirror-spki`, a public ML-DSA-44 SPKI).
+  - Zero legacy conventional X.509 issuance, OCSP, or CRL signing surfaces (`MTC-only`).
+
+## Service Endpoints
+
+### Restricted mTLS API (`--restricted-listen`, default `127.0.0.1:8445`)
+
+Requires PQ TLS 1.3 mutual authentication chaining exclusively to `--client-auth-root`, plus a canonical tagged ML-DSA-87 `COSE_Sign1` body (`Content-Type: application/cose; cose-type="cose-sign1"`) bound to `aud`, `op`, `iat`/`exp`, and a replay-guarded `(kid, jti)`:
+
+| Method | Path | Behavior |
+|---|---|---|
+| `POST` | `/v1/issue` | Enforces independent CA policy, reserves durable `append_intent`, appends `TBSCertificateLogEntry` to issuance log 1 (`serial = (1 << 48) \| index`), and returns `202 Accepted` (`state: "logged"`). Idempotent per `(client_kid, request_id)`; body mismatch returns `409 Conflict`. Policy refusals return synchronous `403 Forbidden` (`application/problem+json`) without logging. |
+| `POST` | `/v1/issue/status` | Returns client-scoped issuance state (`logged` or `issued`), `serial`, `not_before`, `not_after`, standalone `certificate_pem` once mirror-cosigned, and `landmark_certificate_pem` (`None` prior to landmark allocation or if expired before receiving a landmark; `Some(pem)` once covered by an allocated cosigned landmark). |
+
+### Public Trust & Landmark Endpoints (`--public-listen`, default `127.0.0.1:8443`)
+
+Served on an isolated Tokio runtime so public traffic cannot starve restricted issuance:
+
+| Method | Path | Content |
+|---|---|---|
+| `GET` | `/trust` | JSON index of public trust and landmark URLs. |
+| `GET` | `/trust/bundle.json` | Version-1 MTC trust bundle (`ca_certificate_pem`, cosigners, quorum policy, PLANTS-09 §7.5 `revoked_ranges`). |
+| `GET` | `/trust/bundle.cose` | ML-DSA-87 `COSE_Sign1`-signed trust bundle (external AAD `arkavo-mtc-trust-bundle-v1`, monotonic `sequence`, `issued_at`/`expires_at`). Returns `404` when `--bundle-signer` is not configured. |
+| `GET` | `/trust/mtc-ca-1001.pem` | RFC 9925 unsigned MTC CA certificate (`id-alg-unsigned`, zero-length `signatureValue`). |
+| `GET` | `/trust/landmarks` | Live `c2sp.org/mtc-tlog@v0.2.0` `/landmarks` document (`text/plain; charset=utf-8`). |
+| `GET` | `/trust/landmarks.cose` | ML-DSA-87 `COSE_Sign1` envelope over exact `mtc-tlog` bytes (protected `content_type = "text/plain"`, external AAD `arkavo-mtc-landmarks-v1\n` \|\| `log_origin`). Returns `404` when `--bundle-signer` is not configured. |
+| `GET` | `/mtc/ca/32473.1001/1/landmarks` | Alias serving the live `mtc-tlog@v0.2.0` `/landmarks` document at the canonical log path. |
+
+### Mirror & Landmark Publication (`--mirror-url` + `--mirror-root`)
+
+When configured, `arkavo-ca` pushes over PQ-TLS HTTP/1.1 to the serving mirror (`activity-mtcd`):
+
+- `POST /mtc/mirror/add-checkpoint` — CA-signed checkpoint note + consistency proof (`tlog-mirror@v0.1.0`).
+- `POST /mtc/mirror/add-entries` — Entry packages + subtree consistency proofs; verifies the returned mirror checkpoint cosignature and records `mirror_cosigned_size`.
+- `POST /mtc/mirror/sign-subtree` — Mirror-only reference checkpoint + covering half consistency proofs (`tlog-witness@v1.1.0`); verifies ML-DSA-44 subtree signatures (`timestamp = 0`) before assembling standalone MTCs.
+- `POST /mtc/mirror/landmarks` — Authenticated ML-DSA-87 `COSE_Sign1` (`arkavo_ca_api::sign_landmarks_with`) over the exact `mtc-tlog@v0.2.0` `/landmarks` bytes whenever a new landmark is allocated.
+
+## Issuance Policy & DCV Allowlist
+
+Before any log append, `arkavo-ca` enforces all checks fail-closed:
+
+- **Profile & key separation:** Only `mtc-tls-server` is accepted; CSR SPKI must be a canonical pure ML-DSA-44/65/87 key (parameters absent, empty context) that verifies CSR proof of possession and does not match any blocked infrastructure SPKI.
+- **Identifiers & CAA gate:** Exact match between CSR `SubjectAltName` (`dNSName` only, no duplicates, max 100) and request identifiers; lowercase LDH DNS names under `.test` only until CAA is enabled.
+- **DCV method allowlist & freshness:** Strict lowercase allowlist defaulting to `http-01`, `dns-01`, and `tls-alpn-01` (configurable via `--allow-dcv-method`); rejects empty, uppercase, padded, or unknown methods. Enforces `now - 3600 <= validated_at <= now + 60`.
+- **Validity window:** Inclusive 1-hour to 7-day (`604_799` s) bounds without silent clamping.
+- **Pre-issuance lint & flat hierarchy:** Rejects `BasicConstraints(cA=TRUE)` and `KeyUsage(keyCertSign | cRLSign)` on CSRs; enforces the 5-extension ARI-ready subscriber profile (`SAN`, `KeyUsage(digitalSignature)`, `EKU(serverAuth)`, `CertificatePolicies(2.23.140.1.2.1)`, `AuthorityKeyIdentifier(keyIdentifier = ca_id)`).
+
+## Landmarks & Relying-Party Verification
+
+- **Allocation (`PLANTS-09` §§6.4.1–6.4.2, `CQRP` §2.6.2):** Allocates landmarks on a configurable cadence (`--landmark-interval-secs`, default `3600`) up to the latest mirror-cosigned tree size and persists them atomically in `landmarks.log`. Skips duplicate tree sizes when idle, enforces `expiry = max(now + max_cert_lifetime, max_not_after_in_prefix, prev_landmark.expiry)`, and enforces the 220 active / rolling 7-day landmark cap.
+- **Landmark-relative MTC assembly (`PLANTS-09` §6.4.4):** Assembles zero-cosignature landmark-relative MTCs against the lowest covering landmark's unique `split_interval` half and caches them in SQLite (`StatusResponse.landmark_certificate_pem`). Issuances that expire before a covering landmark is allocated transition from `pending` to `expired` so they never remain indefinitely pending.
+- **Relying-party verification (`mtc-rustls`, `PLANTS-09` §§7.2, 7.4):** `MtcServerVerifier` accepts trusted landmark subtrees ONLY after verifying the reference checkpoint's cosigner quorum and running `tlog_core::verify_subtree_consistency_proof` on every derived subtree (either dynamically via `with_verified_landmarks` / `verify_subtree_proof` or on bundle load via `trusted_landmark_sets`). During TLS verification (§7.2 step 11), a hash mismatch against a matching trusted subtree fails closed immediately without falling back to standalone cosignatures.
+
+## Hardening Controls
+
+- `#![forbid(unsafe_code)]`, `clippy::all = "deny"`, and no `unwrap`/`expect`/`panic` in production code.
+- PQ-only TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`, ML-DSA-44/65/87 `CertificateVerify`), HTTP/1.1-only with bounded headers, body limits, concurrent connection semaphores, handshake/header/request timeouts, and load shedding.
+- Crash-safe `append_intent` write-ahead reservation reconciled against on-disk tiles on startup, streaming O(1)-RAM tile verification, atomic temp+fsync+rename durability for `size`, `checkpoint`, and `landmarks.log`, and `0600` `O_NOFOLLOW` enforcement on private keys and SQLite WAL files.
+
+## CLI Flags
+
+```text
+arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
+  --mirror-spki <PATH> --ra-client-spki <PATH> --restricted-cert <PATH> \
+  --restricted-key <PATH> --public-cert <PATH> --public-key <PATH> \
+  --client-auth-root <PATH>
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--log-dir <PATH>` | *(required)* | Authoritative issuance log directory. |
+| `--sqlite <PATH>` | *(required)* | SQLite WAL issuance index path (mode `0600`). |
+| `--ca-cosigner <PATH>` | *(required)* | CA cosigner PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-44). |
+| `--mirror-spki <PATH>` | *(required)* | Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44). |
+| `--ra-client-spki <PATH>` | *(required)* | Registered RA COSE client SPKI PEM (`PUBLIC KEY`, ML-DSA-87). |
+| `--bundle-signer <PATH>` | *(optional)* | Log-operator PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-87; alias `--log-operator`) for signing `/trust/bundle.cose` and `/landmarks`. |
+| `--allow-dcv-method <METHOD>` | `http-01`, `dns-01`, `tls-alpn-01` | Repeatable strict DCV method allowlist. |
+| `--landmark-interval-secs <SECS>` | `3600` | Periodic landmark allocation cadence in seconds (`0` disables automatic allocation). |
+| `--max-active-landmarks <COUNT>` | `220` | Active and rolling 7-day landmark cap (`1..=220`, CQRP §2.6.2). |
+| `--allow-short-landmark-interval` | `false` | Opt-in for testbeds where `landmark-interval-secs * max-active-landmarks < 7 days`. |
+| `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. |
+| `--ca-not-before <UNIX>` / `--ca-not-after <UNIX>` | `2026-01-01` .. `2036-01-01` | Optional CA anchor validity bounds (must be paired). |
+| `--restricted-listen <ADDR>` | `127.0.0.1:8445` | Restricted mTLS API listen address. |
+| `--public-listen <ADDR>` | `127.0.0.1:8443` | Public trust/landmarks listen address. |
+| `--restricted-cert <PATH>` / `--restricted-key <PATH>` | *(required)* | Restricted listener ML-DSA TLS certificate chain and `0600` key PEM. |
+| `--public-cert <PATH>` / `--public-key <PATH>` | *(required)* | Public listener ML-DSA TLS certificate chain and `0600` key PEM. |
+| `--client-auth-root <PATH>` | *(required)* | Dedicated client-auth trust root PEM for restricted mTLS. |
+| `--mirror-url <URL>` / `--mirror-root <PATH>` | *(optional, paired)* | HTTPS mirror submission base URL and server trust root PEM. |
+
+## Building & Testing
+
+Requires Rust `1.100` (see `Cargo.toml`).
+
+```sh
+# Build the CA binary
+cargo build --offline --locked --bin arkavo-ca
+
+# Run all workspace unit and integration tests (excluding cross-repo mtc-testbed)
+cargo test --workspace --exclude mtc-testbed --offline --locked
+
+# Run strict clippy checks across all targets
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+
+# Security & dependency policy checks
+cargo audit
+cargo deny check
+
+# Run cross-repo E2E acceptance test (requires sibling ../registration-authority and ../activity/mtc, plus binding TCP port 80)
+cargo test -p mtc-testbed --offline --locked -- --test-threads=1
+```
+
+## Documentation
+
+- [docs/pki-architecture.md](docs/pki-architecture.md) — PKI architecture, repository boundaries, wire contracts, and threat model.
+- [docs/implementation-guidance.md](docs/implementation-guidance.md) — Specification ambiguities, traps, and binding implementation rules.
+- [docs/mtc-design-review.md](docs/mtc-design-review.md) — Design review findings and recovery invariants.
+- [docs/references/](docs/references/) — Pinned normative RFCs, IETF drafts, C2SP specifications, and CQRP policy documents.

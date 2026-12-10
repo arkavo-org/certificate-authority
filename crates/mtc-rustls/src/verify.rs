@@ -6,19 +6,20 @@ use aws_lc_rs::signature::{
 use der::Decode;
 use der::asn1::ObjectIdentifier;
 use mtc::{
-    MlDsaLevel, MtcProof, SubscriberCertificate, TrustAnchorId, evaluate_inclusion, pack_serial,
-    require_ml_dsa,
+    CQRP_MAX_ACTIVE_LANDMARKS, LandmarkDocument, MlDsaLevel, MtcProof, SubscriberCertificate,
+    TrustAnchorId, evaluate_inclusion, pack_serial, require_ml_dsa,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, DigitallySignedStruct, Error as TlsError, PeerIncompatible, SignatureScheme,
 };
+use tlog_core::{Hash, HashReader};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAltName};
 
 use crate::Error;
-use crate::bundle::{self, Trust};
+use crate::bundle::{self, Trust, TrustedSubtree};
 
 const ID_KP_SERVER_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
 
@@ -68,6 +69,102 @@ impl MtcServerVerifier {
     #[must_use]
     pub fn bundle_sequence(&self) -> Option<u64> {
         self.trust.sequence
+    }
+
+    /// Currently configured `PLANTS-09` §7.4-verified trusted landmark subtrees.
+    #[must_use]
+    pub fn trusted_subtrees(&self) -> &[TrustedSubtree] {
+        &self.trust.trusted_subtrees
+    }
+
+    /// Verifies active landmark subtrees from an `mtc-tlog@v0.2.0` `/landmarks`
+    /// document against a quorum-cosigned checkpoint and [`HashReader`]
+    /// (`PLANTS-09` §7.4), returning the verified [`TrustedSubtree`]s.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the checkpoint fails cosigner quorum verification, the
+    /// reader cannot supply hashes, or any `verify_subtree_consistency_proof`
+    /// fails.
+    pub fn verify_landmarks_from_reader(
+        &self,
+        log_number: u16,
+        landmarks: &LandmarkDocument,
+        checkpoint_note: &[u8],
+        hashes: &impl HashReader,
+        now: UnixTime,
+    ) -> Result<Vec<TrustedSubtree>, Error> {
+        self.trust.verify_landmarks_from_reader(
+            log_number,
+            landmarks,
+            checkpoint_note,
+            hashes,
+            now.as_secs(),
+            CQRP_MAX_ACTIVE_LANDMARKS,
+        )
+    }
+
+    /// Verifies a single landmark subtree consistency proof against a
+    /// quorum-cosigned checkpoint (`PLANTS-09` §7.4).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on checkpoint quorum failure, invalid subtree bounds,
+    /// expired landmark, or failed `verify_subtree_consistency_proof`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_subtree_proof(
+        &self,
+        log_number: u16,
+        start: u64,
+        end: u64,
+        subtree_hash: Hash,
+        consistency_proof: &[Hash],
+        checkpoint_note: &[u8],
+        expires_at: u64,
+        now: UnixTime,
+    ) -> Result<TrustedSubtree, Error> {
+        self.trust.verify_subtree_proof(
+            log_number,
+            start,
+            end,
+            subtree_hash,
+            consistency_proof,
+            checkpoint_note,
+            expires_at,
+            Some(now.as_secs()),
+        )
+    }
+
+    /// Returns a verifier configured with the given §7.4-verified
+    /// [`TrustedSubtree`]s for this CA.
+    ///
+    /// # Errors
+    ///
+    /// Rejects subtrees belonging to another CA, duplicates, or counts above
+    /// `2 * CQRP_MAX_ACTIVE_LANDMARKS`.
+    pub fn with_trusted_subtrees(&self, subtrees: Vec<TrustedSubtree>) -> Result<Self, Error> {
+        let mut trust = self.trust.clone();
+        trust.replace_trusted_subtrees(subtrees)?;
+        Ok(Self { trust })
+    }
+
+    /// Verifies active landmark subtrees via [`Self::verify_landmarks_from_reader`]
+    /// and returns a verifier configured with them.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::verify_landmarks_from_reader`] and [`Self::with_trusted_subtrees`].
+    pub fn with_verified_landmarks(
+        &self,
+        log_number: u16,
+        landmarks: &LandmarkDocument,
+        checkpoint_note: &[u8],
+        hashes: &impl HashReader,
+        now: UnixTime,
+    ) -> Result<Self, Error> {
+        let subtrees =
+            self.verify_landmarks_from_reader(log_number, landmarks, checkpoint_note, hashes, now)?;
+        self.with_trusted_subtrees(subtrees)
     }
 
     fn check_revocation(&self, serial: u64) -> Result<(), TlsError> {
@@ -164,7 +261,23 @@ impl ServerCertVerifier for MtcServerVerifier {
             .map_err(|_| invalid(CertificateError::BadEncoding))?;
         let subtree = evaluate_inclusion(&cert.proof, cert.index, leaf)
             .map_err(|_| invalid(CertificateError::BadSignature))?;
-        self.verify_cosignatures(&cert, &subtree)?;
+        // PLANTS-09 §7.2 step 11: when `(log_number, start, end)` matches a
+        // §7.4-verified trusted subtree for this CA, accept iff the derived
+        // hash matches and fail immediately on mismatch without falling back
+        // to cosignatures.
+        if let Some(trusted_hash) = self.trust.trusted_subtree_hash(
+            cert.log_number,
+            cert.proof.start,
+            cert.proof.end,
+            now_secs,
+        ) {
+            if subtree != trusted_hash {
+                return Err(invalid(CertificateError::BadSignature));
+            }
+        } else {
+            // PLANTS-09 §7.2 step 12: verify cosignature quorum.
+            self.verify_cosignatures(&cert, &subtree)?;
+        }
         check_profile(end_entity.as_ref(), &cert, server_name, now)?;
         Ok(ServerCertVerified::assertion())
     }

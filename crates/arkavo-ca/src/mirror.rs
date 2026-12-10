@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arkavo_ca_api::keys::pem_encode;
-use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
+use arkavo_ca_api::{COSE_SIGN1_MEDIA_TYPE, MlDsaLevel, MlDsaPublicKey, sign_landmarks_with};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -38,7 +38,7 @@ use x509_cert::time::Time;
 
 use crate::log::{Inclusion, IssuanceLog, LOG_NUMBER, LOG_ORIGIN, LogError};
 use crate::policy::{IssuanceRecord, IssueError, Issuer};
-use crate::signer::Signer;
+use crate::signer::{Signer, SignerRole};
 
 /// Signed-note name of the mirror cosigner, trust anchor `32473.1002`.
 pub const MIRROR_COSIGNER_NAME: &str = "oid/1.3.6.1.4.1.32473.1002";
@@ -445,6 +445,9 @@ async fn publish_inner(
         &verifier,
     )
     .await?;
+    issuer
+        .with(|issuer| issuer.record_mirror_cosigned_size(cosigned_size))
+        .await?;
     // The reference note carries this one mirror signature. The CA line is not included.
     let reference = Note::new(&cosigned_text, std::slice::from_ref(&mirror_sig))?;
     // Rows are ordered by index. Reuse one signature for all rows covered by
@@ -475,6 +478,97 @@ async fn publish_inner(
             log_index = row.index,
             "issuance.issued"
         );
+    }
+    let now = posix_now()?;
+    let _ = issuer
+        .with(|issuer| issuer.assemble_pending_landmarks(now))
+        .await?;
+    Ok(())
+}
+
+/// Signs the current `mtc-tlog@v0.2.0` `/landmarks` document at `now` with
+/// `log_operator` (`SignerRole::LogOperator`, ML-DSA-87) and publishes it to
+/// `{mirror_url}/mtc/mirror/landmarks` as a tagged `COSE_Sign1`.
+///
+/// # Errors
+///
+/// Fails closed if `log_operator` is not `SignerRole::LogOperator` (ML-DSA-87),
+/// the document cannot be encoded or signed, or the serving host does not
+/// return HTTP `200 OK` or `204 No Content`.
+pub async fn publish_landmarks(
+    issuer: &Issuer,
+    log_operator: &dyn Signer,
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+    now: u64,
+) -> Result<u64, MirrorError> {
+    let client = MirrorClient::new(mirror_url, mirror_root)?;
+    let (latest, cose) = build_signed_landmarks(issuer, log_operator, now)?;
+    send_landmarks(&client, cose).await?;
+    Ok(latest)
+}
+
+/// Signs and pushes `/landmarks` from a shared `Mutex<Issuer>`, releasing the
+/// lock before signing and network I/O.
+pub(crate) async fn publish_landmarks_locked_with_client(
+    issuer: &tokio::sync::Mutex<Issuer>,
+    log_operator: &dyn Signer,
+    client: &MirrorClient,
+    now: u64,
+) -> Result<u64, MirrorError> {
+    let (latest, encoded) = {
+        let guard = issuer.lock().await;
+        encode_landmarks(&guard, now)?
+    };
+    let cose = sign_landmarks_document(log_operator, &encoded)?;
+    send_landmarks(client, cose).await?;
+    Ok(latest)
+}
+
+pub(crate) fn build_signed_landmarks(
+    issuer: &Issuer,
+    log_operator: &dyn Signer,
+    now: u64,
+) -> Result<(u64, Vec<u8>), MirrorError> {
+    let (latest, encoded) = encode_landmarks(issuer, now)?;
+    let cose = sign_landmarks_document(log_operator, &encoded)?;
+    Ok((latest, cose))
+}
+
+/// Builds and encodes the `/landmarks` document. This is the only part that
+/// needs the issuer; callers holding the issuer mutex should release it before
+/// [`sign_landmarks_document`] so ML-DSA-87 signing does not block issuance.
+pub(crate) fn encode_landmarks(issuer: &Issuer, now: u64) -> Result<(u64, String), MirrorError> {
+    let doc = issuer.landmarks_document(now)?;
+    let encoded = doc.encode(now)?;
+    Ok((doc.latest_landmark, encoded))
+}
+
+/// Signs an encoded `/landmarks` document with the log operator key.
+///
+/// Fails closed if `log_operator` is not `SignerRole::LogOperator` (ML-DSA-87).
+pub(crate) fn sign_landmarks_document(
+    log_operator: &dyn Signer,
+    encoded: &str,
+) -> Result<Vec<u8>, MirrorError> {
+    if log_operator.role() != SignerRole::LogOperator
+        || log_operator.public_key().level() != MlDsaLevel::L87
+    {
+        return Err(protocol("log operator signer must be ML-DSA-87"));
+    }
+    sign_landmarks_with(
+        LOG_ORIGIN,
+        &log_operator.public_key().key_id(),
+        encoded.as_bytes(),
+        |tbs| log_operator.sign(tbs),
+    )
+    .map_err(|err| protocol(format!("landmarks sign: {err}")))
+}
+
+async fn send_landmarks(client: &MirrorClient, cose: Vec<u8>) -> Result<(), MirrorError> {
+    let (status, _, _) = post_bytes(client, "landmarks", Some(COSE_SIGN1_MEDIA_TYPE), cose).await?;
+    if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
+        return Err(protocol(format!("landmarks {status}")));
     }
     Ok(())
 }

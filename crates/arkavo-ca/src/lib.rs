@@ -7,13 +7,15 @@ pub mod policy;
 pub mod signer;
 
 pub use http::{public_router, restricted_router};
-pub use mirror::{MIRROR_COSIGNER_NAME, MirrorError, publish};
+pub use mirror::{MIRROR_COSIGNER_NAME, MirrorError, publish, publish_landmarks};
 
 pub use log::{
-    Appended, COSIGNER_NAME, Checkpoint, Inclusion, IssuanceLog, LOG_NUMBER, LOG_ORIGIN, LogError,
-    SignedSubtree,
+    AllocatedLandmark, Appended, COSIGNER_NAME, Checkpoint, Inclusion, IssuanceLog, LOG_NUMBER,
+    LOG_ORIGIN, LandmarkInclusion, LogError, SignedSubtree,
 };
-pub use policy::{Client, IssuanceRecord, IssueError, Issuer, LoggedIssuance};
+pub use policy::{
+    Client, IssuanceRecord, IssueError, Issuer, LandmarkState, LoggedIssuance, ValidationMethod,
+};
 pub use signer::{Signer, SignerError, SignerRole, SoftwareSigner, require_distinct_spkis};
 
 mod store;

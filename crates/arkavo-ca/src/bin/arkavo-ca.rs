@@ -12,7 +12,8 @@ use arkavo_ca::http::{
 use arkavo_ca::mirror::{MirrorClient, MirrorError};
 use arkavo_ca::public_router;
 use arkavo_ca::{
-    Signer, SignerError, SignerRole, SoftwareSigner, require_distinct_spkis, restricted_router,
+    Signer, SignerError, SignerRole, SoftwareSigner, ValidationMethod, require_distinct_spkis,
+    restricted_router,
 };
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
@@ -20,6 +21,11 @@ use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey};
 use clap::Parser;
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
+
+/// Rolling landmark window (7 days, CQRP §2.6.2).
+const LANDMARK_WINDOW_SECS: u64 = 604_800;
+/// How often the mirror loop checks whether a landmark is due.
+const LANDMARK_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -61,9 +67,21 @@ struct Args {
     /// RA client COSE public key PEM (`PUBLIC KEY`, ML-DSA-87).
     #[arg(long)]
     ra_client_spki: PathBuf,
-    /// Optional trust-bundle distribution signer PEM (`PRIVATE KEY`, mode 0600, ML-DSA-87).
-    #[arg(long)]
+    /// Optional trust-bundle and `/landmarks` distribution signer PEM (`PRIVATE KEY`, mode 0600, ML-DSA-87).
+    #[arg(long, alias = "log-operator")]
     bundle_signer: Option<PathBuf>,
+    /// Allowed DCV methods (`http-01`, `dns-01`, `tls-alpn-01`); defaults to all three.
+    #[arg(long = "allow-dcv-method")]
+    allow_dcv_method: Vec<String>,
+    /// Landmark allocation cadence in seconds (`0` disables periodic allocation; default 3600 = 1h per CQRP §2.6.2).
+    #[arg(long, default_value_t = 3600)]
+    landmark_interval_secs: u64,
+    /// Maximum active / rolling 7-day landmarks (`1..=220`, CQRP §2.6.2).
+    #[arg(long, default_value_t = mtc::CQRP_MAX_ACTIVE_LANDMARKS)]
+    max_active_landmarks: usize,
+    /// Permit testbed cadences where `landmark_interval_secs * max_active_landmarks < 7 days`.
+    #[arg(long, default_value_t = false)]
+    allow_short_landmark_interval: bool,
     /// Optional HTTPS log prefix URL embedded in the CA certificate and trust bundle.
     #[arg(long)]
     log_prefix: Option<String>,
@@ -118,6 +136,39 @@ async fn main() -> Result<(), StartupError> {
     if args.ca_not_before.is_some() != args.ca_not_after.is_some() {
         return Err(StartupError::Message("ca validity requires both bounds"));
     }
+    if args.max_active_landmarks == 0 || args.max_active_landmarks > mtc::CQRP_MAX_ACTIVE_LANDMARKS
+    {
+        return Err(StartupError::Message(
+            "max-active-landmarks must be within 1..=220",
+        ));
+    }
+    // A cadence faster than 7 days / max-active fills the rolling 7-day cap within
+    // the week and then stalls allocation until older landmarks age out.
+    if args.landmark_interval_secs > 0
+        && !args.allow_short_landmark_interval
+        && args
+            .landmark_interval_secs
+            .saturating_mul(args.max_active_landmarks as u64)
+            < LANDMARK_WINDOW_SECS
+    {
+        return Err(StartupError::Message(
+            "landmark-interval-secs x max-active-landmarks must cover 7 days (604800s)",
+        ));
+    }
+    let allowed_validation_methods = if args.allow_dcv_method.is_empty() {
+        None
+    } else {
+        let mut parsed = Vec::with_capacity(args.allow_dcv_method.len());
+        for raw in &args.allow_dcv_method {
+            let method = ValidationMethod::parse(raw).ok_or(StartupError::Message(
+                "allow-dcv-method must be one of http-01, dns-01, tls-alpn-01",
+            ))?;
+            if !parsed.contains(&method) {
+                parsed.push(method);
+            }
+        }
+        Some(parsed)
+    };
     let ca_validity = args.ca_not_before.zip(args.ca_not_after);
     let mirror_config = match (args.mirror_url, args.mirror_root) {
         (Some(url), Some(root)) => {
@@ -196,9 +247,13 @@ async fn main() -> Result<(), StartupError> {
         log_prefix_url: args.log_prefix,
         ca_validity,
         blocked_spkis,
+        allowed_validation_methods,
+        max_active_landmarks: Some(args.max_active_landmarks),
     })?;
     let restricted_tls = Arc::new(restricted_tls);
     let public_tls = Arc::new(public_tls);
+    let landmark_interval =
+        (args.landmark_interval_secs > 0).then(|| Duration::from_secs(args.landmark_interval_secs));
     let mirror_thread = mirror_config.map(|(mirror_client, _)| {
         let publisher = state.clone();
         std::thread::spawn(move || {
@@ -213,9 +268,64 @@ async fn main() -> Result<(), StartupError> {
                 }
             };
             runtime.block_on(async move {
+                let mut last_landmark_check = tokio::time::Instant::now();
+                let mut last_published_landmark: Option<u64> = None;
                 loop {
                     if let Err(err) = publisher.publish_with_client(&mirror_client).await {
                         tracing::warn!("mirror publish failed: {err}");
+                    }
+                    if let Some(interval) = landmark_interval {
+                        // Time the cadence from the last persisted landmark, not from
+                        // process start, so restarts do not postpone allocation. Check at
+                        // most every few seconds to keep lock traffic low.
+                        let due = if last_landmark_check.elapsed() >= LANDMARK_CHECK_EVERY {
+                            last_landmark_check = tokio::time::Instant::now();
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            match publisher.latest_landmark_allocated_at().await {
+                                Some(at) => now_secs >= at.saturating_add(interval.as_secs()),
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if due {
+                            match publisher.allocate_landmark_now().await {
+                                Ok(Some(allocated)) => {
+                                    tracing::info!(
+                                        landmark = allocated.number,
+                                        tree_size = allocated.tree_size,
+                                        expiry = allocated.expiry,
+                                        "landmark.allocated"
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!("landmark allocation failed: {err}");
+                                }
+                            }
+                        }
+                        if publisher.has_log_operator() {
+                            let latest = publisher.latest_landmark_number().await;
+                            if last_published_landmark != Some(latest) {
+                                match publisher
+                                    .publish_landmarks_with_client(&mirror_client)
+                                    .await
+                                {
+                                    Ok(published) => {
+                                        last_published_landmark = Some(published);
+                                        tracing::info!(
+                                            latest_landmark = published,
+                                            "landmarks.published"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("mirror landmark publish failed: {err}");
+                                    }
+                                }
+                            }
+                        }
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }

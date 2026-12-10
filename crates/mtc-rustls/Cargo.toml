@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 mtc.workspace = true
 tlog_core.workspace = true
+tlog_checkpoint.workspace = true
 tlog_cosignature.workspace = true
 signed_note.workspace = true
 rustls.workspace = true

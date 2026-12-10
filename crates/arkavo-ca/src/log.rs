@@ -14,7 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use mtc::{MtcLogEntry, pack_serial};
+use mtc::{
+    CQRP_MAX_ACTIVE_LANDMARKS, Landmark, LandmarkDocument, MAX_LANDMARK_VALUE, MtcLogEntry,
+    covering_landmark_subtree, pack_serial,
+};
 use signed_note::{
     KeyName, Note, NoteSignature, NoteVerifier, SignatureType, VerifierList, compute_key_id,
 };
@@ -45,8 +48,11 @@ const SIZE_FILE: &str = "size";
 const CHECKPOINT_FILE: &str = "checkpoint";
 const COVERAGE_JOURNAL: &str = "coverage.log";
 const LEGACY_COVERAGE_FILE: &str = "coverage";
+const LANDMARKS_FILE: &str = "landmarks.log";
 const LOCK_FILE: &str = "writer.lock";
 const COVERAGE_HEADER: &[u8] = b"v1\n";
+const LANDMARKS_HEADER: &[u8] = b"v1\n";
+const SEVEN_DAYS_SECS: u64 = 7 * 86_400;
 const MAX_CACHED_ENTRIES: usize = 512;
 const MAX_CACHED_INTERVALS: usize = 64;
 const MAX_COVERAGE_LINE_BYTES: usize = 16 * 1024;
@@ -90,6 +96,53 @@ pub enum LogError {
     /// The checkpoint text could not be encoded.
     #[error("checkpoint text")]
     Checkpoint,
+    /// Active or rolling 7-day landmark cap (`CQRP` §2.6.2) has been reached.
+    #[error("active landmark cap reached")]
+    LandmarkCapReached,
+}
+
+/// One durably allocated landmark persisted in `landmarks.log`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocatedLandmark {
+    /// Consecutive landmark number (`1..=2^48 - 1`).
+    pub number: u64,
+    /// Issuance log tree size at allocation (`<= 2^48 - 1`).
+    pub tree_size: u64,
+    /// Expiration timestamp in Unix seconds (`>= notAfter` of every entry `< tree_size`).
+    pub expiry: u64,
+    /// Allocation timestamp in Unix seconds.
+    pub allocated_at: u64,
+}
+
+impl AllocatedLandmark {
+    /// Converts to the `mtc` wire representation.
+    #[must_use]
+    pub const fn to_landmark(self) -> Landmark {
+        Landmark {
+            number: self.number,
+            tree_size: self.tree_size,
+            expiry: self.expiry,
+        }
+    }
+}
+
+/// Inclusion of one entry in its covering landmark subtree (`PLANTS-09` §6.4.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LandmarkInclusion {
+    /// Lowest-numbered landmark whose `tree_size > index`.
+    pub landmark: AllocatedLandmark,
+    /// Log index.
+    pub index: u64,
+    /// Subscriber serial.
+    pub serial: u64,
+    /// Covering landmark subtree start.
+    pub start: u64,
+    /// Covering landmark subtree end, exclusive.
+    pub end: u64,
+    /// Hash of `[start, end)`.
+    pub hash: Hash,
+    /// SHA-256 hashes from `subtree_inclusion_proof` for `[start, end)`.
+    pub proof: Vec<Hash>,
 }
 
 /// An entry that was durably appended.
@@ -274,6 +327,7 @@ pub struct IssuanceLog {
     interval_index: Vec<IntervalMeta>,
     recent_intervals: VecDeque<Interval>,
     coverage_len: u64,
+    landmarks: Vec<AllocatedLandmark>,
     note: Vec<u8>,
     timestamp: Option<u64>,
     poisoned: bool,
@@ -295,7 +349,8 @@ impl IssuanceLog {
         if size.is_none()
             && (dir.join(CHECKPOINT_FILE).exists()
                 || dir.join(COVERAGE_JOURNAL).exists()
-                || dir.join(LEGACY_COVERAGE_FILE).exists())
+                || dir.join(LEGACY_COVERAGE_FILE).exists()
+                || dir.join(LANDMARKS_FILE).exists())
         {
             // A signed checkpoint without a commit point is not a log we can extend.
             return Err(LogError::Diverged);
@@ -303,6 +358,7 @@ impl IssuanceLog {
         let size = size.unwrap_or(0);
         verify_tiles_streaming(&dir, size)?;
         let loaded = load_checkpoint(&dir, signer.public_key(), size)?;
+        let landmarks = load_landmarks(&dir, size)?;
         Ok(Self {
             dir,
             _lock: lock,
@@ -312,6 +368,7 @@ impl IssuanceLog {
             interval_index: loaded.interval_index,
             recent_intervals: loaded.recent_intervals,
             coverage_len: loaded.coverage_len,
+            landmarks,
             note: loaded.note,
             timestamp: loaded.timestamp,
             poisoned: false,
@@ -417,7 +474,7 @@ impl IssuanceLog {
         self.checkpoint_at(signer, timestamp)
     }
 
-    fn checkpoint_at(
+    pub(crate) fn checkpoint_at(
         &mut self,
         signer: &dyn Signer,
         timestamp: u64,
@@ -552,7 +609,13 @@ impl IssuanceLog {
         let verifier = verifier_for(&self.public)?;
         let (left, right) =
             Subtree::split_interval(interval.lo, interval.hi).map_err(|_| LogError::Diverged)?;
-        verify_half(&self.public, &verifier, self, &left, interval.left.as_deref())?;
+        verify_half(
+            &self.public,
+            &verifier,
+            self,
+            &left,
+            interval.left.as_deref(),
+        )?;
         verify_half(
             &self.public,
             &verifier,
@@ -563,10 +626,180 @@ impl IssuanceLog {
         Ok(interval)
     }
 
-    fn checkpoint_size(&self) -> u64 {
-        self.interval_index
-            .last()
-            .map_or(0, |interval| interval.hi)
+    /// Number of entries covered by the latest CA-signed checkpoint.
+    #[must_use]
+    pub fn checkpoint_size(&self) -> u64 {
+        self.interval_index.last().map_or(0, |interval| interval.hi)
+    }
+
+    /// All durably allocated landmarks in ascending landmark-number order.
+    #[must_use]
+    pub fn landmarks(&self) -> &[AllocatedLandmark] {
+        &self.landmarks
+    }
+
+    /// Most recently allocated landmark, if any.
+    #[must_use]
+    pub fn latest_landmark(&self) -> Option<AllocatedLandmark> {
+        self.landmarks.last().copied()
+    }
+
+    /// Builds the strict `c2sp.org/mtc-tlog@v0.2.0` `/landmarks` document at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `now == 0` or the persisted landmark history is inconsistent.
+    pub fn landmarks_document(&self, now: u64) -> Result<LandmarkDocument, LogError> {
+        let history: Vec<Landmark> = self
+            .landmarks
+            .iter()
+            .copied()
+            .map(AllocatedLandmark::to_landmark)
+            .collect();
+        LandmarkDocument::from_history(&history, now).map_err(|_| LogError::Diverged)
+    }
+
+    /// Allocates and durably persists the next landmark covering `target_tree_size`
+    /// (`PLANTS-09` §§6.4.1–6.4.2, `CQRP` §2.6.2).
+    ///
+    /// Skips allocation and returns `Ok(None)` when `target_tree_size == prev_landmark.tree_size`
+    /// (including `target_tree_size == 0`) so `/landmarks` tree sizes remain strictly monotonic.
+    ///
+    /// Enforces `expiry = max(now + max_cert_lifetime, max_not_after_in_prefix, prev_landmark.expiry)`
+    /// and bounds both active landmarks (`expiry >= now`) and rolling 7-day allocations by
+    /// `max_active_landmarks` (`<= CQRP_MAX_ACTIVE_LANDMARKS`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the log is poisoned, `now == 0` or moved backwards past the previous
+    /// landmark allocation, `target_tree_size` exceeds the committed log size or shrinks
+    /// below the previous landmark, the active/7-day cap is reached, or disk persistence fails.
+    pub fn allocate_landmark_at(
+        &mut self,
+        target_tree_size: u64,
+        now: u64,
+        max_cert_lifetime: u64,
+        max_active_landmarks: usize,
+        extra_prefix_max_not_after: u64,
+    ) -> Result<Option<AllocatedLandmark>, LogError> {
+        if self.poisoned {
+            return Err(LogError::Diverged);
+        }
+        if now == 0 {
+            return Err(LogError::Timestamp);
+        }
+        if max_active_landmarks == 0 || max_active_landmarks > CQRP_MAX_ACTIVE_LANDMARKS {
+            return Err(LogError::Refused);
+        }
+        if target_tree_size > self.size || target_tree_size > MAX_LANDMARK_VALUE {
+            return Err(LogError::Diverged);
+        }
+        let (prev_number, prev_tree_size, prev_expiry) = match self.landmarks.last() {
+            Some(prev) => {
+                if now < prev.allocated_at {
+                    return Err(LogError::Timestamp);
+                }
+                (prev.number, prev.tree_size, prev.expiry)
+            }
+            None => (0, 0, 0),
+        };
+        if target_tree_size < prev_tree_size {
+            return Err(LogError::Diverged);
+        }
+        if target_tree_size == prev_tree_size {
+            // PLANTS-09 §6.4.2 step 4.1: skip when idle so tree sizes stay strictly monotonic.
+            return Ok(None);
+        }
+        let active_count = self.landmarks.iter().filter(|lm| lm.expiry >= now).count();
+        if active_count >= max_active_landmarks {
+            return Err(LogError::LandmarkCapReached);
+        }
+        let window_start = now.saturating_sub(SEVEN_DAYS_SECS);
+        let rolling_7d = self
+            .landmarks
+            .iter()
+            .filter(|lm| lm.allocated_at > window_start)
+            .count();
+        if rolling_7d >= max_active_landmarks {
+            return Err(LogError::LandmarkCapReached);
+        }
+        let number = prev_number.checked_add(1).ok_or(LogError::Serial)?;
+        if number > MAX_LANDMARK_VALUE {
+            return Err(LogError::Serial);
+        }
+        let slice_max_not_after = self.max_not_after_in_range(prev_tree_size, target_tree_size)?;
+        let baseline = now
+            .checked_add(max_cert_lifetime)
+            .ok_or(LogError::Timestamp)?;
+        let expiry = baseline
+            .max(slice_max_not_after)
+            .max(extra_prefix_max_not_after)
+            .max(prev_expiry);
+        let allocated = AllocatedLandmark {
+            number,
+            tree_size: target_tree_size,
+            expiry,
+            allocated_at: now,
+        };
+        let mut next = self.landmarks.clone();
+        next.push(allocated);
+        let encoded = encode_landmarks_journal(&next);
+        if let Err(err) = tiles::write_durably(&self.dir.join(LANDMARKS_FILE), &encoded) {
+            self.poisoned = true;
+            return Err(err.into());
+        }
+        self.landmarks = next;
+        Ok(Some(allocated))
+    }
+
+    /// Inclusion proof of `index` against the lowest-numbered allocated landmark
+    /// whose `tree_size > index` (`PLANTS-09` §6.4.4).
+    ///
+    /// Returns `Ok(None)` when no allocated landmark covers `index` yet.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `index` does not pack into log 1 or the stored Merkle tiles diverge.
+    pub fn landmark_inclusion(&self, index: u64) -> Result<Option<LandmarkInclusion>, LogError> {
+        let serial = pack_serial(LOG_NUMBER, index).map_err(|_| LogError::NoInclusion(index))?;
+        let slot = self
+            .landmarks
+            .partition_point(|landmark| landmark.tree_size <= index);
+        let Some(&landmark) = self.landmarks.get(slot) else {
+            return Ok(None);
+        };
+        let prev_tree_size = if slot == 0 {
+            0
+        } else {
+            self.landmarks[slot - 1].tree_size
+        };
+        let subtree = covering_landmark_subtree(prev_tree_size, landmark.tree_size, index)
+            .map_err(|_| LogError::Diverged)?;
+        let proof =
+            subtree_inclusion_proof(&subtree, index, self).map_err(|_| LogError::Diverged)?;
+        let hash = subtree_hash(&subtree, self).map_err(|_| LogError::Diverged)?;
+        Ok(Some(LandmarkInclusion {
+            landmark,
+            index,
+            serial,
+            start: subtree.lo(),
+            end: subtree.hi(),
+            hash,
+            proof,
+        }))
+    }
+
+    fn max_not_after_in_range(&self, lo: u64, hi: u64) -> Result<u64, LogError> {
+        let mut max_na = 0u64;
+        for index in lo..hi {
+            let raw = self.entry(index)?;
+            let entry = MtcLogEntry::decode(&raw).map_err(|_| LogError::Diverged)?;
+            if let mtc::MtcLogEntryBody::Tbs(tbs) = entry.body {
+                let na = tbs.validity.not_after.to_unix_duration().as_secs();
+                max_na = max_na.max(na);
+            }
+        }
+        Ok(max_na)
     }
 
     fn batch_not_before_window(&self, lo: u64, hi: u64) -> Result<(u64, Option<u64>), LogError> {
@@ -701,7 +934,11 @@ impl IssuanceLog {
     fn stored_checkpoint(&self, size: u64) -> Result<Checkpoint, LogError> {
         let timestamp = self.timestamp.ok_or(LogError::Refused)?;
         let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
-        let last_meta = self.interval_index.last().copied().ok_or(LogError::Refused)?;
+        let last_meta = self
+            .interval_index
+            .last()
+            .copied()
+            .ok_or(LogError::Refused)?;
         let last = self.load_interval(last_meta)?;
         let (left, right) = halves_from_interval(self, &last)?;
         let mut subtrees = Vec::new();
@@ -941,9 +1178,8 @@ fn verify_tiles_streaming(dir: &Path, size: u64) -> Result<(), LogError> {
         for tile_index in 0..num_tiles {
             let width = u32::try_from((level_total - tile_index * full).min(full))
                 .map_err(|_| LogError::Diverged)?;
-            let mut expected = Vec::with_capacity(
-                usize::try_from(width).map_err(|_| LogError::Diverged)? * 32,
-            );
+            let mut expected =
+                Vec::with_capacity(usize::try_from(width).map_err(|_| LogError::Diverged)? * 32);
             for offset in 0..u64::from(width) {
                 let child_index = tile_index * full + offset;
                 let child_tile = TlogTile::new(level - 1, child_index, TlogTile::FULL_WIDTH, None);
@@ -1337,6 +1573,78 @@ fn decode_interval_line(lo: u64, line: &str) -> Result<Interval, LogError> {
     })
 }
 
+fn encode_landmarks_journal(landmarks: &[AllocatedLandmark]) -> Vec<u8> {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("v1\n");
+    for lm in landmarks {
+        let _ = writeln!(
+            out,
+            "{} {} {} {}",
+            lm.number, lm.tree_size, lm.expiry, lm.allocated_at
+        );
+    }
+    out.into_bytes()
+}
+
+fn load_landmarks(dir: &Path, tree_size: u64) -> Result<Vec<AllocatedLandmark>, LogError> {
+    let bytes = match fs::read(dir.join(LANDMARKS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| LogError::Diverged)?;
+    if !text.ends_with('\n') || text.contains('\r') {
+        return Err(LogError::Diverged);
+    }
+    let Some(rest) =
+        text.strip_prefix(std::str::from_utf8(LANDMARKS_HEADER).map_err(|_| LogError::Diverged)?)
+    else {
+        return Err(LogError::Diverged);
+    };
+    let mut landmarks = Vec::new();
+    let mut prev_size = 0u64;
+    let mut prev_expiry = 0u64;
+    let mut prev_allocated_at = 0u64;
+    for (offset, line) in rest.split_terminator('\n').enumerate() {
+        let mut parts = line.split(' ');
+        let number = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+        let lm_size = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+        let expiry = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+        let allocated_at = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+        if parts.next().is_some() {
+            return Err(LogError::Diverged);
+        }
+        let expected_number = u64::try_from(offset)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(LogError::Diverged)?;
+        if number != expected_number
+            || number > MAX_LANDMARK_VALUE
+            || lm_size == 0
+            || lm_size > MAX_LANDMARK_VALUE
+            || lm_size > tree_size
+            || lm_size <= prev_size
+            || expiry == 0
+            || expiry < prev_expiry
+            || allocated_at == 0
+            || allocated_at < prev_allocated_at
+        {
+            return Err(LogError::Diverged);
+        }
+        prev_size = lm_size;
+        prev_expiry = expiry;
+        prev_allocated_at = allocated_at;
+        landmarks.push(AllocatedLandmark {
+            number,
+            tree_size: lm_size,
+            expiry,
+            allocated_at,
+        });
+    }
+    Ok(landmarks)
+}
+
 fn parse_sig_token(subtree: &Subtree, token: &str) -> Result<Option<Vec<u8>>, LogError> {
     if subtree.lo() == subtree.hi() {
         return if token == "-" {
@@ -1495,6 +1803,76 @@ mod tests {
 
         assert!(matches!(reopened.append(&entry()), Err(LogError::Diverged)));
         assert_eq!(reopened.size(), 1);
+    }
+
+    #[test]
+    fn landmarks_log_persists_validates_and_rejects_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = signer_at(dir.path());
+        let log_dir = dir.path().join("log");
+        let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+        for _ in 0..13 {
+            log.append(&entry()).expect("append");
+        }
+        let now = 1_767_225_600u64;
+        // Allocate landmark 1 at size 5, then landmark 2 at size 13 (PLANTS-09 Figure 10).
+        let lm1 = log
+            .allocate_landmark_at(5, now, 604_799, CQRP_MAX_ACTIVE_LANDMARKS, now + 900_000)
+            .expect("lm1")
+            .expect("allocated");
+        assert_eq!(lm1.number, 1);
+        assert_eq!(lm1.tree_size, 5);
+        // Expiry honored extra_prefix_max_not_after > now + max_cert_lifetime.
+        assert_eq!(lm1.expiry, now + 900_000);
+
+        // Skipping duplicate tree size returns None.
+        assert_eq!(
+            log.allocate_landmark_at(5, now + 60, 604_799, CQRP_MAX_ACTIVE_LANDMARKS, 0)
+                .expect("idle"),
+            None
+        );
+
+        // Landmark 2 preserves monotonic expiry even when now + max_cert_lifetime < prev_expiry.
+        let lm2 = log
+            .allocate_landmark_at(13, now + 60, 604_799, CQRP_MAX_ACTIVE_LANDMARKS, 0)
+            .expect("lm2")
+            .expect("allocated");
+        assert_eq!(lm2.number, 2);
+        assert_eq!(lm2.tree_size, 13);
+        assert_eq!(lm2.expiry, lm1.expiry);
+
+        // Index 4 belongs to landmark 1 ([4, 5)); index 5 belongs to landmark 2 ([4, 8)).
+        let inc4 = log.landmark_inclusion(4).expect("inc4").expect("covered");
+        assert_eq!(inc4.landmark.number, 1);
+        assert_eq!((inc4.start, inc4.end), (4, 5));
+        let inc5 = log.landmark_inclusion(5).expect("inc5").expect("covered");
+        assert_eq!(inc5.landmark.number, 2);
+        assert_eq!((inc5.start, inc5.end), (4, 8));
+        let inc12 = log.landmark_inclusion(12).expect("inc12").expect("covered");
+        assert_eq!(inc12.landmark.number, 2);
+        assert_eq!((inc12.start, inc12.end), (8, 13));
+
+        // Reopen from disk preserves landmarks cleanly.
+        drop(log);
+        let reopened = IssuanceLog::open(&log_dir, &signer).expect("reopen");
+        assert_eq!(reopened.landmarks(), &[lm1, lm2]);
+        drop(reopened);
+
+        // Corrupted landmarks.log (duplicate tree size) fails closed on open.
+        fs::write(
+            log_dir.join(LANDMARKS_FILE),
+            format!(
+                "v1\n1 5 {} {now}\n2 5 {} {}\n",
+                lm1.expiry,
+                lm2.expiry,
+                now + 60
+            ),
+        )
+        .expect("corrupt");
+        assert!(matches!(
+            IssuanceLog::open(&log_dir, &signer),
+            Err(LogError::Diverged)
+        ));
     }
 
     #[test]

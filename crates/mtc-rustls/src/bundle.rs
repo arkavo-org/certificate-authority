@@ -1,14 +1,25 @@
 //! Version-1 relying-party trust bundle.
 
-use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
+use std::collections::HashSet;
+
+use aws_lc_rs::signature::{ML_DSA_44, ML_DSA_87, UnparsedPublicKey};
 use base64::Engine;
 use coset::{
     CoseSign1, CoseSign1Builder, RegisteredLabel, RegisteredLabelWithPrivate,
     TaggedCborSerializable, iana,
 };
 use der::{Decode, Encode};
-use mtc::{CaCertificate, MlDsaLevel, TrustAnchorId, ml_dsa_spki, require_ml_dsa};
+use mtc::{
+    CQRP_MAX_ACTIVE_LANDMARKS, CaCertificate, LandmarkDocument, MlDsaLevel, TrustAnchorId,
+    landmark_subtrees, ml_dsa_spki, require_ml_dsa,
+};
 use serde::Deserialize;
+use signed_note::{KeyName, Note, SignatureType, compute_key_id};
+use tlog_checkpoint::CheckpointText;
+use tlog_core::{
+    HASH_SIZE, Hash, HashReader, Subtree, subtree_consistency_proof, subtree_hash,
+    verify_subtree_consistency_proof,
+};
 use x509_cert::ext::pkix::SubjectKeyIdentifier;
 
 use crate::Error;
@@ -17,7 +28,10 @@ use crate::Error;
 pub const TRUST_BUNDLE_AAD: &[u8] = b"arkavo-mtc-trust-bundle-v1";
 const SERIAL_SPACE_END: u128 = 1u128 << 64;
 const MAX_BUNDLE_BYTES: usize = 256 * 1024;
+const ML_DSA_44_SIG_LEN: usize = 2420;
 const ML_DSA_87_SIG_LEN: usize = 4627;
+const MAX_FUTURE_CHECKPOINT_SECS: u64 = 60;
+const MAX_TRUSTED_SUBTREES: usize = CQRP_MAX_ACTIVE_LANDMARKS * 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +56,26 @@ struct MtcCaJson {
     cosigners: Vec<CosignerJson>,
     policy: PolicyJson,
     revoked_ranges: Vec<[String; 2]>,
+    #[serde(default)]
+    trusted_landmark_sets: Vec<TrustedLandmarkSetJson>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedLandmarkSetJson {
+    log_number: u16,
+    checkpoint_note: String,
+    subtrees: Vec<TrustedSubtreeProofJson>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedSubtreeProofJson {
+    start: u64,
+    end: u64,
+    hash_b64: String,
+    consistency_proof_b64: Vec<String>,
+    expires_at: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +130,60 @@ struct Range {
     end: u128,
 }
 
+/// A `PLANTS-09` §7.4-verified landmark subtree proven consistent with a
+/// quorum-cosigned checkpoint for a specific CA.
+///
+/// Fields are private so callers cannot construct a trusted subtree without
+/// passing cryptographic checkpoint quorum and `verify_subtree_consistency_proof`
+/// checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustedSubtree {
+    pub(crate) ca_id: TrustAnchorId,
+    pub(crate) log_number: u16,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) hash: Hash,
+    pub(crate) expires_at: u64,
+}
+
+impl TrustedSubtree {
+    /// CA trust anchor ID this subtree belongs to.
+    #[must_use]
+    pub fn ca_id(&self) -> &TrustAnchorId {
+        &self.ca_id
+    }
+
+    /// Issuance log number (`>= 1`).
+    #[must_use]
+    pub const fn log_number(&self) -> u16 {
+        self.log_number
+    }
+
+    /// Inclusive start index of the subtree.
+    #[must_use]
+    pub const fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Exclusive end index of the subtree.
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Verified SHA-256 subtree hash.
+    #[must_use]
+    pub const fn hash(&self) -> Hash {
+        self.hash
+    }
+
+    /// Expiration timestamp of the covering landmark (Unix seconds).
+    #[must_use]
+    pub const fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
 /// Trust anchors and revocation policy from one bundle.
 #[derive(Clone, Debug)]
 pub(crate) struct Trust {
@@ -111,6 +199,7 @@ pub(crate) struct Trust {
     pub(crate) quorum_of: Vec<TrustAnchorId>,
     pub(crate) quorum_min: usize,
     revoked: Vec<Range>,
+    pub(crate) trusted_subtrees: Vec<TrustedSubtree>,
 }
 
 impl Trust {
@@ -131,6 +220,245 @@ impl Trust {
         self.revoked
             .iter()
             .any(|range| range.start <= serial && serial < range.end)
+    }
+
+    /// Returns the verified subtree hash for `(log_number, start, end)` if
+    /// present and still active at `now_secs`.
+    pub(crate) fn trusted_subtree_hash(
+        &self,
+        log_number: u16,
+        start: u64,
+        end: u64,
+        now_secs: u64,
+    ) -> Option<Hash> {
+        self.trusted_subtrees
+            .iter()
+            .find(|sub| {
+                sub.log_number == log_number
+                    && sub.start == start
+                    && sub.end == end
+                    && now_secs <= sub.expires_at
+            })
+            .map(|sub| sub.hash)
+    }
+
+    /// Verifies a signed-note checkpoint for `log_number` against this bundle's
+    /// cosigner policy (`require` + `quorum_min` distinct `quorum_of` keys).
+    pub(crate) fn verify_checkpoint_note(
+        &self,
+        log_number: u16,
+        checkpoint_note: &[u8],
+        max_timestamp: Option<u64>,
+    ) -> Result<(u64, Hash), Error> {
+        if log_number == 0 {
+            return Err(Error::Bundle("checkpoint log number"));
+        }
+        let origin = format!("oid/1.3.6.1.4.1.{}.0.{log_number}", self.ca_id.dotted());
+        if origin.len() > 255 {
+            return Err(Error::Bundle("checkpoint origin"));
+        }
+        let note =
+            Note::from_bytes(checkpoint_note).map_err(|_| Error::Bundle("checkpoint note"))?;
+        let text = CheckpointText::from_bytes(note.text())
+            .map_err(|_| Error::Bundle("checkpoint text"))?;
+        if text.origin() != origin || !text.extension().is_empty() {
+            return Err(Error::Bundle("checkpoint origin"));
+        }
+        let size = text.size();
+        let root = *text.hash();
+        let mut satisfied = vec![false; self.require.len()];
+        let mut seen_quorum: HashSet<Vec<u8>> = HashSet::new();
+        for sig in note.signatures() {
+            let Some(dotted) = sig.name().as_str().strip_prefix("oid/1.3.6.1.4.1.") else {
+                continue;
+            };
+            let Ok(id) = TrustAnchorId::from_dotted(dotted) else {
+                continue;
+            };
+            let required_pos = self.require.iter().position(|req| req == &id);
+            let in_quorum = self.quorum_of.iter().any(|member| member == &id);
+            if required_pos.is_none() && !in_quorum {
+                continue;
+            }
+            let Some(raw_key) = self.raw_key(&id) else {
+                continue;
+            };
+            let key_name = KeyName::new(format!("oid/1.3.6.1.4.1.{}", id.dotted()))
+                .map_err(|_| Error::Bundle("cosigner key name"))?;
+            let expected_id = compute_key_id(&key_name, &[SignatureType::MlDsa44 as u8], raw_key);
+            if sig.id() != expected_id {
+                continue;
+            }
+            let blob = sig.signature();
+            if blob.len() != 8 + ML_DSA_44_SIG_LEN {
+                continue;
+            }
+            let mut ts_bytes = [0u8; 8];
+            ts_bytes.copy_from_slice(&blob[..8]);
+            let timestamp = u64::from_be_bytes(ts_bytes);
+            if timestamp == 0 {
+                continue;
+            }
+            if let Some(limit) = max_timestamp
+                && timestamp > limit
+            {
+                continue;
+            }
+            let msg = tlog_cosignature::subtree_v1::build_cosigned_message(
+                &key_name, timestamp, &origin, 0, size, &root,
+            );
+            if UnparsedPublicKey::new(&ML_DSA_44, raw_key)
+                .verify(&msg, &blob[8..])
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(pos) = required_pos {
+                satisfied[pos] = true;
+            }
+            if in_quorum {
+                seen_quorum.insert(id.contents().to_vec());
+            }
+        }
+        if satisfied.iter().any(|hit| !hit) || seen_quorum.len() < self.quorum_min {
+            return Err(Error::Bundle("checkpoint cosigner quorum"));
+        }
+        Ok((size, root))
+    }
+
+    /// Verifies a single subtree consistency proof against a quorum-cosigned
+    /// reference checkpoint (`PLANTS-09` §7.4).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_subtree_proof(
+        &self,
+        log_number: u16,
+        start: u64,
+        end: u64,
+        hash: Hash,
+        proof: &[Hash],
+        checkpoint_note: &[u8],
+        expires_at: u64,
+        now_secs: Option<u64>,
+    ) -> Result<TrustedSubtree, Error> {
+        let max_ts = now_secs.map(|now| now.saturating_add(MAX_FUTURE_CHECKPOINT_SECS));
+        let (size, root) = self.verify_checkpoint_note(log_number, checkpoint_note, max_ts)?;
+        self.verify_subtree_against_checkpoint(
+            log_number, size, root, start, end, hash, proof, expires_at, now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_subtree_against_checkpoint(
+        &self,
+        log_number: u16,
+        checkpoint_size: u64,
+        checkpoint_root: Hash,
+        start: u64,
+        end: u64,
+        hash: Hash,
+        proof: &[Hash],
+        expires_at: u64,
+        now_secs: Option<u64>,
+    ) -> Result<TrustedSubtree, Error> {
+        if expires_at == 0 || start >= end || end > checkpoint_size {
+            return Err(Error::Bundle("trusted subtree bounds"));
+        }
+        if let Some(now) = now_secs
+            && expires_at < now
+        {
+            return Err(Error::Bundle("expired landmark subtree"));
+        }
+        let subtree = Subtree::new(start, end).map_err(|_| Error::Bundle("invalid subtree"))?;
+        verify_subtree_consistency_proof(proof, checkpoint_size, checkpoint_root, &subtree, hash)
+            .map_err(|_| Error::Bundle("subtree consistency proof"))?;
+        Ok(TrustedSubtree {
+            ca_id: self.ca_id.clone(),
+            log_number,
+            start,
+            end,
+            hash,
+            expires_at,
+        })
+    }
+
+    /// Derives and verifies active landmark subtrees from an `mtc-tlog@v0.2.0`
+    /// `/landmarks` document, a quorum-cosigned checkpoint, and a tile/log
+    /// [`HashReader`] per `PLANTS-09` §7.4.
+    ///
+    /// Active landmarks exceeding `CQRP_MAX_ACTIVE_LANDMARKS` or with
+    /// `tree_size > checkpoint.size()` are discarded newest-first per §7.4.
+    /// Any cryptographic proof mismatch fails closed.
+    pub(crate) fn verify_landmarks_from_reader(
+        &self,
+        log_number: u16,
+        landmarks: &LandmarkDocument,
+        checkpoint_note: &[u8],
+        hashes: &impl HashReader,
+        now_secs: u64,
+        max_active_landmarks: usize,
+    ) -> Result<Vec<TrustedSubtree>, Error> {
+        if now_secs == 0 {
+            return Err(Error::Bundle("landmark verification clock"));
+        }
+        let (ref_size, ref_root) = self.verify_checkpoint_note(
+            log_number,
+            checkpoint_note,
+            Some(now_secs.saturating_add(MAX_FUTURE_CHECKPOINT_SECS)),
+        )?;
+        let cap = max_active_landmarks.min(CQRP_MAX_ACTIVE_LANDMARKS);
+        let intervals = landmarks.active_intervals(now_secs, cap);
+        let mut verified = Vec::with_capacity(intervals.len() * 2);
+        let mut seen: HashSet<(u16, u64, u64)> = HashSet::new();
+        for (landmark, prev_tree_size) in intervals {
+            if landmark.tree_size > ref_size {
+                // PLANTS-09 §7.4: discard this landmark and all newer landmarks
+                // when the reference checkpoint does not yet cover them.
+                break;
+            }
+            let subtrees = landmark_subtrees(prev_tree_size, landmark.tree_size)?;
+            for subtree in subtrees {
+                let sub_hash = subtree_hash(&subtree, hashes)
+                    .map_err(|_| Error::Bundle("landmark subtree hash"))?;
+                let proof = subtree_consistency_proof(ref_size, &subtree, hashes)
+                    .map_err(|_| Error::Bundle("landmark consistency proof"))?;
+                let trusted = self.verify_subtree_against_checkpoint(
+                    log_number,
+                    ref_size,
+                    ref_root,
+                    subtree.lo(),
+                    subtree.hi(),
+                    sub_hash,
+                    &proof,
+                    landmark.expiry,
+                    Some(now_secs),
+                )?;
+                if !seen.insert((trusted.log_number, trusted.start, trusted.end)) {
+                    return Err(Error::Bundle("duplicate trusted subtree"));
+                }
+                verified.push(trusted);
+            }
+        }
+        Ok(verified)
+    }
+
+    pub(crate) fn replace_trusted_subtrees(
+        &mut self,
+        subtrees: Vec<TrustedSubtree>,
+    ) -> Result<(), Error> {
+        if subtrees.len() > MAX_TRUSTED_SUBTREES {
+            return Err(Error::Bundle("too many trusted subtrees"));
+        }
+        let mut seen: HashSet<(u16, u64, u64)> = HashSet::with_capacity(subtrees.len());
+        for sub in &subtrees {
+            if sub.ca_id != self.ca_id || sub.log_number == 0 || sub.start >= sub.end {
+                return Err(Error::Bundle("trusted subtree mismatch"));
+            }
+            if !seen.insert((sub.log_number, sub.start, sub.end)) {
+                return Err(Error::Bundle("duplicate trusted subtree"));
+            }
+        }
+        self.trusted_subtrees = subtrees;
+        Ok(())
     }
 }
 
@@ -194,7 +522,11 @@ pub(crate) fn parse_signed(
     {
         return Err(Error::Bundle("cose protected header"));
     }
-    if header.alg != Some(RegisteredLabelWithPrivate::Assigned(iana::Algorithm::ML_DSA_87)) {
+    if header.alg
+        != Some(RegisteredLabelWithPrivate::Assigned(
+            iana::Algorithm::ML_DSA_87,
+        ))
+    {
         return Err(Error::Bundle("cose algorithm"));
     }
     match &header.content_type {
@@ -279,7 +611,7 @@ fn parse_ca(ca: MtcCaJson) -> Result<Trust, Error> {
             raw: cosigner.raw,
         })
         .collect();
-    Ok(Trust {
+    let mut trust = Trust {
         sequence: None,
         issued_at: None,
         expires_at: None,
@@ -292,7 +624,59 @@ fn parse_ca(ca: MtcCaJson) -> Result<Trust, Error> {
         quorum_of,
         quorum_min,
         revoked,
-    })
+        trusted_subtrees: Vec::new(),
+    };
+    if !ca.trusted_landmark_sets.is_empty() {
+        let verified = verify_bundle_landmark_sets(&trust, &ca.trusted_landmark_sets)?;
+        trust.replace_trusted_subtrees(verified)?;
+    }
+    Ok(trust)
+}
+
+fn verify_bundle_landmark_sets(
+    trust: &Trust,
+    sets: &[TrustedLandmarkSetJson],
+) -> Result<Vec<TrustedSubtree>, Error> {
+    let mut all = Vec::new();
+    for set in sets {
+        if set.subtrees.is_empty() {
+            return Err(Error::Bundle("empty trusted landmark set"));
+        }
+        let (size, root) =
+            trust.verify_checkpoint_note(set.log_number, set.checkpoint_note.as_bytes(), None)?;
+        for entry in &set.subtrees {
+            let hash = decode_hash_b64(&entry.hash_b64)?;
+            let mut proof = Vec::with_capacity(entry.consistency_proof_b64.len());
+            for item in &entry.consistency_proof_b64 {
+                proof.push(decode_hash_b64(item)?);
+            }
+            let verified = trust.verify_subtree_against_checkpoint(
+                set.log_number,
+                size,
+                root,
+                entry.start,
+                entry.end,
+                hash,
+                &proof,
+                entry.expires_at,
+                None,
+            )?;
+            all.push(verified);
+            if all.len() > MAX_TRUSTED_SUBTREES {
+                return Err(Error::Bundle("too many trusted subtrees"));
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn decode_hash_b64(encoded: &str) -> Result<Hash, Error> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| Error::Bundle("subtree hash base64"))?;
+    let bytes =
+        <[u8; HASH_SIZE]>::try_from(raw).map_err(|_| Error::Bundle("subtree hash length"))?;
+    Ok(Hash(bytes))
 }
 
 fn parse_cosigners(cosigners: &[CosignerJson]) -> Result<Vec<ParsedCosigner>, Error> {

@@ -172,6 +172,9 @@ async fn mtc_example_test_enrollment() {
         "https://127.0.0.1:8701".to_owned(),
         "--mirror-root".to_owned(),
         pki.server_root.display().to_string(),
+        "--landmark-interval-secs".to_owned(),
+        "2".to_owned(),
+        "--allow-short-landmark-interval".to_owned(),
     ];
     assert_eq!(flag(&ca_args, "--client-auth-root"), client_root_arg);
     assert_eq!(
@@ -390,9 +393,232 @@ async fn mtc_example_test_enrollment() {
     let ca_log = logs.ca.lock().expect("ca log").clone();
     assert_eq!(ca_log.matches("issuance.issued").count(), 1, "{ca_log}");
     assert_eq!(ca_log.matches("issuance.rejected").count(), 0, "{ca_log}");
+
+    // Exercise dns-01 / tls-alpn-01 DCV allowlist (#13), periodic landmark
+    // allocation, authenticated /landmarks publication, and §7.4 landmark-relative
+    // MTC TLS handshake verification (#12).
+    verify_landmarks_and_p1_dcv(&http, &pki, &signed_verifier, &logs).await;
+
+    let ca_log = logs.ca.lock().expect("ca log").clone();
+    assert!(
+        ca_log.matches("landmark.allocated").count() >= 1,
+        "expected landmark allocation log\n{ca_log}"
+    );
+    assert_eq!(ca_log.matches("issuance.issued").count(), 3, "{ca_log}");
+    assert_eq!(ca_log.matches("issuance.rejected").count(), 0, "{ca_log}");
     drop(activity);
     drop(ca);
     drop(ra);
+}
+
+async fn verify_landmarks_and_p1_dcv(
+    http: &PqHttpsClient,
+    pki: &Material,
+    signed_verifier: &Arc<MtcServerVerifier>,
+    logs: &Logs,
+) {
+    let mtls_http = infra_mtls_client(
+        &pki.server_root_pem,
+        &pki.ra_client_cert,
+        &pki.ra_client_key,
+    );
+    let cose_key = MlDsaKey::load_pem_file(&pki.cose_key).expect("load cose key");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+
+    let mut issued_cases = Vec::new();
+    for (req_id, domain, method) in [
+        ("testbed-dns01", "dns01.example.test", "dns-01"),
+        ("testbed-alpn01", "alpn01.example.test", "tls-alpn-01"),
+    ] {
+        let sub_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("sub key");
+        let mut params = CertificateParams::new(vec![domain.to_owned()]).expect("params");
+        params.distinguished_name = DistinguishedName::new();
+        let csr = params.serialize_request(&sub_key).expect("csr");
+        let issue_req = arkavo_ca_api::IssueRequest {
+            request_id: req_id.to_owned(),
+            profile: arkavo_ca_api::Profile::MtcTlsServer,
+            csr: URL_SAFE_NO_PAD.encode(csr.der()),
+            identifiers: vec![arkavo_ca_api::Identifier {
+                kind: "dns".to_owned(),
+                value: domain.to_owned(),
+                validation: arkavo_ca_api::Validation {
+                    method: method.to_owned(),
+                    validated_at: now_secs,
+                },
+            }],
+            validity_hint: arkavo_ca_api::ValidityHint::default(),
+        };
+        let env = arkavo_ca_api::envelope::sign_request(
+            &cose_key,
+            "ra-1",
+            CA_NAME,
+            arkavo_ca_api::Operation::Issue,
+            &issue_req,
+            now_secs,
+        )
+        .expect("sign issue");
+        let resp = mtls_http
+            .post(
+                "https://127.0.0.1:8445/v1/issue",
+                arkavo_ca_api::COSE_SIGN1_MEDIA_TYPE,
+                env,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("issue {method}: {err}\n{}", log_text(logs)));
+        assert_eq!(resp.status(), 202, "issue {method}");
+        let issued: arkavo_ca_api::IssueResponse =
+            serde_json::from_slice(resp.body()).expect("issue resp");
+        issued_cases.push((domain.to_owned(), sub_key, issued.issuance_id));
+    }
+
+    // Poll /v1/issue/status until both certs are issued AND covered by a landmark.
+    let mut landmark_certs = Vec::new();
+    for (domain, sub_key, issuance_id) in issued_cases {
+        let mut got_landmark: Option<(String, String)> = None;
+        for _ in 0..60 {
+            let poll_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let env = arkavo_ca_api::envelope::sign_request(
+                &cose_key,
+                "ra-1",
+                CA_NAME,
+                arkavo_ca_api::Operation::IssueStatus,
+                &arkavo_ca_api::StatusRequest {
+                    issuance_id: issuance_id.clone(),
+                },
+                poll_now,
+            )
+            .expect("sign status");
+            let resp = mtls_http
+                .post(
+                    "https://127.0.0.1:8445/v1/issue/status",
+                    arkavo_ca_api::COSE_SIGN1_MEDIA_TYPE,
+                    env,
+                )
+                .await
+                .expect("status");
+            assert_eq!(resp.status(), 200);
+            let st: arkavo_ca_api::StatusResponse =
+                serde_json::from_slice(resp.body()).expect("status json");
+            if st.state == arkavo_ca_api::IssuanceState::Issued
+                && let (Some(sa), Some(lm)) = (st.certificate_pem, st.landmark_certificate_pem)
+            {
+                got_landmark = Some((sa, lm));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let (sa_pem, lm_pem) = got_landmark.unwrap_or_else(|| {
+            panic!(
+                "timed out awaiting landmark cert for {domain}\n{}",
+                log_text(logs)
+            )
+        });
+        landmark_certs.push((domain, sub_key, sa_pem, lm_pem));
+    }
+
+    // Verify CA-signed /trust/landmarks.cose and /trust/landmarks (strict mtc-tlog@v0.2.0).
+    let op_pub = MlDsaPublicKey::from_spki_der(&pki.log_operator_spki).expect("op pub");
+    let raw_landmarks = get_bytes(http, "https://127.0.0.1:8443/trust/landmarks").await;
+    let cose_landmarks = get_bytes(http, "https://127.0.0.1:8443/trust/landmarks.cose").await;
+    let verified_landmarks = arkavo_ca_api::verify_landmarks(&cose_landmarks, ORIGIN, &op_pub)
+        .expect("verify landmarks");
+    assert_eq!(verified_landmarks, raw_landmarks);
+    let verify_now = rustls::pki_types::UnixTime::now();
+    let landmarks_doc = mtc::LandmarkDocument::parse(&verified_landmarks, verify_now.as_secs())
+        .expect("parse landmarks");
+    assert!(landmarks_doc.latest_landmark >= 1);
+    assert!(landmarks_doc.entries[0].tree_size >= 3);
+
+    // Check activity-mtcd's /landmarks endpoint strictly conforms to mtc-tlog@v0.2.0.
+    let mirror_landmarks =
+        get_bytes(http, "https://127.0.0.1:8700/mtc/ca/32473.1001/1/landmarks").await;
+    let _ = mtc::LandmarkDocument::parse(&mirror_landmarks, verify_now.as_secs())
+        .expect("activity /landmarks conforms to mtc-tlog@v0.2.0");
+
+    // Verify landmark subtrees via PLANTS-09 §7.4 against live activity-mtcd checkpoint + tiles.
+    let ca_checkpoint = get_bytes(
+        http,
+        "https://127.0.0.1:8700/mtc/ca/32473.1001/1/checkpoint",
+    )
+    .await;
+    let note = Note::from_bytes(&ca_checkpoint).expect("note");
+    let text = CheckpointText::from_bytes(note.text()).expect("checkpoint text");
+    let reader = ActivityTiles {
+        client: http.clone(),
+        base: "https://127.0.0.1:8700/mtc/ca/32473.1001/1".to_owned(),
+    };
+    let hashes = TileHashReader::new(text.size(), *text.hash(), &reader);
+    let landmark_verifier = Arc::new(
+        signed_verifier
+            .with_verified_landmarks(1, &landmarks_doc, &ca_checkpoint, &hashes, verify_now)
+            .expect("§7.4 landmark verifier"),
+    );
+    assert!(!landmark_verifier.trusted_subtrees().is_empty());
+
+    let no_landmark_client =
+        Arc::new(client_config(Arc::clone(signed_verifier)).expect("no landmark client"));
+    let landmark_client =
+        Arc::new(client_config(Arc::clone(&landmark_verifier)).expect("landmark client"));
+
+    for (domain, sub_key, sa_pem, lm_pem) in landmark_certs {
+        let sa_der = pem_decode(&sa_pem, "CERTIFICATE").expect("sa der");
+        let lm_der = pem_decode(&lm_pem, "CERTIFICATE").expect("lm der");
+        let sa_cert = SubscriberCertificate::from_der(&sa_der).expect("sa cert");
+        let lm_cert = SubscriberCertificate::from_der(&lm_der).expect("lm cert");
+        assert!(lm_cert.proof.signatures.is_empty());
+        assert_eq!(lm_cert.index, sa_cert.index);
+        assert_eq!(
+            lm_cert
+                .log_entry()
+                .expect("lm entry")
+                .encode()
+                .expect("enc"),
+            sa_cert
+                .log_entry()
+                .expect("sa entry")
+                .encode()
+                .expect("enc")
+        );
+
+        let lm_server = subscriber_server(&lm_der, &sub_key.serialize_der());
+        let lm_addr = serve_tls(lm_server).await;
+
+        // Without §7.4 trusted subtrees, the 0-cosignature landmark cert MUST fail closed.
+        let err = handshake(Arc::clone(&no_landmark_client), lm_addr, &domain)
+            .await
+            .expect_err("no trusted subtrees rejects landmark cert");
+        assert!(err.contains("BadSignature"), "{err}");
+
+        // With §7.4-verified landmark subtrees, TLS 1.3 X25519MLKEM768 handshake succeeds!
+        let group = handshake(Arc::clone(&landmark_client), lm_addr, &domain)
+            .await
+            .unwrap_or_else(|err| panic!("landmark handshake {domain}: {err}\n{}", log_text(logs)));
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+}
+
+fn infra_mtls_client(
+    server_root_pem: &str,
+    client_cert: &Path,
+    client_key: &Path,
+) -> PqHttpsClient {
+    let certs = pqtls::certs_from_pem(server_root_pem).expect("server root");
+    let mut roots = RootCertStore::empty();
+    for cert in &certs {
+        roots.add(cert.clone()).expect("add root");
+    }
+    let chain = pqtls::load_certs(client_cert).expect("client cert");
+    let key = pqtls::load_private_key(client_key).expect("client key");
+    let config = pqtls::client_config(roots, Some((chain, key))).expect("mtls client");
+    PqHttpsClient {
+        tls: Arc::new(config),
+    }
 }
 
 struct Material {

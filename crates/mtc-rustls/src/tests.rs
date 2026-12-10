@@ -522,9 +522,9 @@ fn rejects_wrong_name_and_expiry() {
     ));
     // RFC 5280 §4.1.2.5 validity is inclusive: `not_after` is valid, `not_after + 1` is expired.
     verify_at(&verifier, &fix.leaf, DNS_NAME, fix.not_after).expect("inclusive not_after");
-    let expired = UnixTime::since_unix_epoch(
-        std::time::Duration::from_secs(fix.not_after.as_secs().saturating_add(1)),
-    );
+    let expired = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+        fix.not_after.as_secs().saturating_add(1),
+    ));
     let err = verify_at(&verifier, &fix.leaf, DNS_NAME, expired).expect_err("expired");
     assert!(matches!(
         err,
@@ -634,18 +634,19 @@ fn signed_bundle_enforces_signature_freshness_and_rollback()
     value["expires_at"] = serde_json::json!(expires_at);
     let payload = serde_json::to_vec(&value)?;
 
-    let sign_bundle = |pair: &PqdsaKeyPair, bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let protected = HeaderBuilder::new()
-            .algorithm(iana::Algorithm::ML_DSA_87)
-            .content_type("application/json".to_owned())
-            .build();
-        let sign1 = CoseSign1Builder::new()
-            .protected(protected)
-            .payload(bytes.to_vec())
-            .try_create_signature(crate::TRUST_BUNDLE_AAD, |tbs| sign_message(pair, tbs))?
-            .build();
-        Ok(sign1.to_tagged_vec()?)
-    };
+    let sign_bundle =
+        |pair: &PqdsaKeyPair, bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let protected = HeaderBuilder::new()
+                .algorithm(iana::Algorithm::ML_DSA_87)
+                .content_type("application/json".to_owned())
+                .build();
+            let sign1 = CoseSign1Builder::new()
+                .protected(protected)
+                .payload(bytes.to_vec())
+                .try_create_signature(crate::TRUST_BUNDLE_AAD, |tbs| sign_message(pair, tbs))?
+                .build();
+            Ok(sign1.to_tagged_vec()?)
+        };
 
     let cose = sign_bundle(&trust_key, &payload)?;
 
@@ -679,5 +680,297 @@ fn signed_bundle_enforces_signature_freshness_and_rollback()
             .is_err()
     );
 
+    Ok(())
+}
+
+fn cosigned_checkpoint_note(
+    ca: &PqdsaKeyPair,
+    mirror: Option<&PqdsaKeyPair>,
+    size: u64,
+    root: Hash,
+    timestamp: u64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use signed_note::{KeyName, Note, NoteSignature, SignatureType, compute_key_id};
+    use tlog_checkpoint::CheckpointText;
+    use tlog_cosignature::subtree_v1::{build_cosigned_message, checkpoint_cosignature};
+
+    let text = CheckpointText::new(ORIGIN, size, root, &[])?;
+    let mut sigs = Vec::new();
+    let sign_one =
+        |id: &str, pair: &PqdsaKeyPair| -> Result<NoteSignature, Box<dyn std::error::Error>> {
+            let name = KeyName::new(format!("oid/1.3.6.1.4.1.{id}"))?;
+            let key_id = compute_key_id(
+                &name,
+                &[SignatureType::MlDsa44 as u8],
+                pair.public_key().as_ref(),
+            );
+            let msg = build_cosigned_message(&name, timestamp, ORIGIN, 0, size, &root);
+            let raw_sig = sign_message(pair, &msg)?;
+            Ok(NoteSignature::new(
+                name,
+                key_id,
+                checkpoint_cosignature(timestamp, &raw_sig),
+            ))
+        };
+    sigs.push(sign_one(CA_ID, ca)?);
+    if let Some(mirror_key) = mirror {
+        sigs.push(sign_one(MIRROR_ID, mirror_key)?);
+    }
+    let note = Note::new(&text.to_bytes(), &sigs)?;
+    Ok(note.to_bytes())
+}
+
+#[test]
+fn verifies_landmark_relative_certificate_via_section_7_4_without_cosignatures()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mtc::{Landmark, LandmarkDocument, covering_landmark_subtree};
+    use tlog_core::{subtree_consistency_proof, subtree_hash, tree_hash};
+
+    let ca = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)?;
+    let mirror = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)?;
+    let subscriber = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
+    let ca_cert = ca_certificate(&ca)?;
+    let bundle = bundle_bytes(&ca_cert, mirror.public_key().as_ref())?;
+    let base_verifier = MtcServerVerifier::from_bundle(&bundle)?;
+
+    // Build a 3-entry log where index 1 is our subscriber certificate.
+    let now_secs = time_on(2026, 6, 2)?.to_unix_duration().as_secs();
+    let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_secs));
+    let mut cert = SubscriberCertificate {
+        log_number: 1,
+        index: 1,
+        issuer: TrustAnchorId::from_dotted(CA_ID)?,
+        not_before: time_on(2026, 6, 1)?,
+        not_after: time_on(2026, 6, 8)?,
+        subject: x509_cert::name::Name::default(),
+        extensions: mtc::subscriber_extensions(&[DNS_NAME.to_owned()])?,
+        spki: ml_dsa_spki(MlDsaLevel::L65, subscriber.public_key().as_ref())?,
+        proof: MtcProof {
+            extensions: Vec::new(),
+            start: 0,
+            end: 2,
+            inclusion_proof: Vec::new(),
+            signatures: Vec::new(),
+        },
+    };
+    let leaf = cert.log_entry()?.record_hash()?;
+    let null = mtc::MtcLogEntry {
+        extensions: Vec::new(),
+        body: mtc::MtcLogEntryBody::Null,
+    }
+    .record_hash()?;
+    let mut storage = Mem { hashes: Vec::new() };
+    for (idx, hash) in [null, leaf, null].into_iter().enumerate() {
+        let i = u64::try_from(idx)?;
+        storage
+            .hashes
+            .extend(stored_hashes_for_record_hash(i, hash, &storage)?);
+    }
+
+    // Landmark 1 covers [0, 3) -> subtrees [0, 2) and [2, 3). Index 1 is in [0, 2).
+    let covering = covering_landmark_subtree(0, 3, 1)?;
+    assert_eq!((covering.lo(), covering.hi()), (0, 2));
+    cert.proof.start = covering.lo();
+    cert.proof.end = covering.hi();
+    cert.proof.inclusion_proof = subtree_inclusion_proof(&covering, 1, &storage)?;
+    cert.proof.signatures.clear();
+    let landmark_der = cert.to_der()?;
+
+    // Without trusted subtrees, the landmark-relative MTC (0 cosignatures) fails closed.
+    assert!(matches!(
+        verify_at(&base_verifier, &landmark_der, DNS_NAME, now),
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::BadSignature
+        ))
+    ));
+
+    // Build quorum-cosigned checkpoint at size 3 and mtc-tlog /landmarks document.
+    let root3 = tree_hash(3, &storage)?;
+    let checkpoint_note = cosigned_checkpoint_note(&ca, Some(&mirror), 3, root3, now_secs)?;
+    let landmark_expiry = time_on(2026, 6, 9)?.to_unix_duration().as_secs();
+    let landmarks = LandmarkDocument::from_history(
+        &[Landmark {
+            number: 1,
+            tree_size: 3,
+            expiry: landmark_expiry,
+        }],
+        now_secs,
+    )?;
+
+    // Checkpoint missing mirror cosignature MUST be rejected by §7.4 verification.
+    let ca_only_note = cosigned_checkpoint_note(&ca, None, 3, root3, now_secs)?;
+    assert!(
+        base_verifier
+            .with_verified_landmarks(1, &landmarks, &ca_only_note, &storage, now)
+            .is_err()
+    );
+
+    // Future-dated checkpoint (> now + 60s) MUST be rejected.
+    let future_note = cosigned_checkpoint_note(&ca, Some(&mirror), 3, root3, now_secs + 120)?;
+    assert!(
+        base_verifier
+            .with_verified_landmarks(1, &landmarks, &future_note, &storage, now)
+            .is_err()
+    );
+
+    // Valid quorum-cosigned checkpoint + tiles verifies landmark subtrees via §7.4.
+    let landmark_verifier =
+        base_verifier.with_verified_landmarks(1, &landmarks, &checkpoint_note, &storage, now)?;
+    assert_eq!(landmark_verifier.trusted_subtrees().len(), 2);
+    verify_at(&landmark_verifier, &landmark_der, DNS_NAME, now)?;
+
+    // Tampered inclusion proof in landmark-relative cert fails closed.
+    let mut tampered = cert.clone();
+    tampered.proof.inclusion_proof[0].0[0] ^= 0x01;
+    assert!(matches!(
+        verify_at(&landmark_verifier, &tampered.to_der()?, DNS_NAME, now),
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::BadSignature
+        ))
+    ));
+
+    // Tampered tile storage fails §7.4 verify_subtree_consistency_proof.
+    // Index 2 in stored_hashes is the internal node `[0, 2)` hash; tampering it
+    // breaks consistency against the cosigned checkpoint root at size 3.
+    let mut bad_storage = Mem {
+        hashes: storage.hashes.clone(),
+    };
+    bad_storage.hashes[2].0[0] ^= 0xff;
+    assert!(
+        base_verifier
+            .with_verified_landmarks(1, &landmarks, &checkpoint_note, &bad_storage, now)
+            .is_err()
+    );
+
+    // Bundle-embedded trusted_landmark_sets: verified via §7.4 on bundle load.
+    let sub02 = Subtree::new(0, 2)?;
+    let hash02 = subtree_hash(&sub02, &storage)?;
+    let proof02 = subtree_consistency_proof(3, &sub02, &storage)?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut bundle_doc: serde_json::Value = serde_json::from_slice(&bundle)?;
+    bundle_doc["mtc_cas"][0]["trusted_landmark_sets"] = serde_json::json!([{
+        "log_number": 1,
+        "checkpoint_note": std::str::from_utf8(&checkpoint_note)?,
+        "subtrees": [{
+            "start": 0,
+            "end": 2,
+            "hash_b64": b64.encode(hash02.0),
+            "consistency_proof_b64": proof02.iter().map(|h| b64.encode(h.0)).collect::<Vec<_>>(),
+            "expires_at": landmark_expiry,
+        }],
+    }]);
+    let bundle_verifier = MtcServerVerifier::from_bundle(&serde_json::to_vec(&bundle_doc)?)?;
+    verify_at(&bundle_verifier, &landmark_der, DNS_NAME, now)?;
+
+    // Tampered consistency proof in bundle_doc MUST fail bundle load.
+    let mut bad_bundle = bundle_doc.clone();
+    let mut bad_hash = hash02.0;
+    bad_hash[0] ^= 0x80;
+    bad_bundle["mtc_cas"][0]["trusted_landmark_sets"][0]["subtrees"][0]["hash_b64"] =
+        serde_json::json!(b64.encode(bad_hash));
+    assert!(MtcServerVerifier::from_bundle(&serde_json::to_vec(&bad_bundle)?).is_err());
+
+    // Partial reference checkpoint (§7.4): landmark 2 (size 5) ahead of
+    // checkpoint size 3 is discarded while landmark 1 (size 3 <= 3, subtrees
+    // [0, 2) and [2, 3)) is still accepted.
+    let ahead_landmarks = LandmarkDocument::from_history(
+        &[
+            Landmark {
+                number: 1,
+                tree_size: 3,
+                expiry: landmark_expiry,
+            },
+            Landmark {
+                number: 2,
+                tree_size: 5,
+                expiry: landmark_expiry,
+            },
+        ],
+        now_secs,
+    )?;
+    let partial = base_verifier.with_verified_landmarks(
+        1,
+        &ahead_landmarks,
+        &checkpoint_note,
+        &storage,
+        now,
+    )?;
+    assert_eq!(partial.trusted_subtrees().len(), 2);
+    assert_eq!(
+        (
+            partial.trusted_subtrees()[0].start(),
+            partial.trusted_subtrees()[0].end()
+        ),
+        (0, 2)
+    );
+    assert_eq!(
+        (
+            partial.trusted_subtrees()[1].start(),
+            partial.trusted_subtrees()[1].end()
+        ),
+        (2, 3)
+    );
+    verify_at(&partial, &landmark_der, DNS_NAME, now)?;
+
+    Ok(())
+}
+
+#[test]
+fn section_7_2_step_11_mismatch_never_falls_back_to_standalone_cosignatures()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mtc::{Landmark, LandmarkDocument};
+    use tlog_core::tree_hash;
+
+    // Build a valid standalone cert (CA + mirror cosigned) for (log=1, start=0, end=1),
+    // AND build a DIFFERENT valid tree of size 1 for the same CA + mirror so we can
+    // register a §7.4-verified trusted subtree for (1, 0, 1) with a DIFFERENT hash
+    // (simulating a split-view attack). PLANTS-09 §7.2 step 11 MUST reject immediately
+    // without falling back to step 12's valid standalone cosignatures!
+    let ca = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)?;
+    let mirror = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)?;
+    let subscriber = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
+    let ca_cert = ca_certificate(&ca)?;
+    let bundle = bundle_bytes(&ca_cert, mirror.public_key().as_ref())?;
+    let (standalone_der, now, _) = subscriber_certificate(&ca, &mirror, &subscriber)?;
+
+    let base_verifier = MtcServerVerifier::from_bundle(&bundle)?;
+    verify_at(&base_verifier, &standalone_der, DNS_NAME, now)?;
+
+    // Different tree of size 1 containing a Null entry at index 0.
+    let other_leaf = mtc::MtcLogEntry {
+        extensions: Vec::new(),
+        body: mtc::MtcLogEntryBody::Null,
+    }
+    .record_hash()?;
+    let mut alt_storage = Mem { hashes: Vec::new() };
+    alt_storage
+        .hashes
+        .extend(stored_hashes_for_record_hash(0, other_leaf, &alt_storage)?);
+    let alt_root = tree_hash(1, &alt_storage)?;
+    let now_secs = now.as_secs();
+    let alt_checkpoint = cosigned_checkpoint_note(&ca, Some(&mirror), 1, alt_root, now_secs)?;
+    let alt_landmarks = LandmarkDocument::from_history(
+        &[Landmark {
+            number: 1,
+            tree_size: 1,
+            expiry: now_secs + 86_400,
+        }],
+        now_secs,
+    )?;
+
+    let split_view_verifier = base_verifier.with_verified_landmarks(
+        1,
+        &alt_landmarks,
+        &alt_checkpoint,
+        &alt_storage,
+        now,
+    )?;
+    assert_eq!(split_view_verifier.trusted_subtrees().len(), 1);
+    assert!(matches!(
+        verify_at(&split_view_verifier, &standalone_der, DNS_NAME, now),
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::BadSignature
+        ))
+    ));
     Ok(())
 }

@@ -1182,6 +1182,7 @@ dependencies = [
  "serde_json",
  "signed_note",
  "thiserror",
+ "tlog_checkpoint",
  "tlog_core",
  "tlog_cosignature",
  "x509-cert",
