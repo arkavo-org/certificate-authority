@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
@@ -27,7 +26,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use der::{Decode, Encode};
 use http::{Method, Request, Response, Uri};
-use http_body::Body;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use instant_acme::{
@@ -698,9 +696,7 @@ async fn fetch_bundle(http: &PqHttpsClient, dir: &Path, pki: &Material) -> Vec<u
     let path = dir.join("bundle.json");
     std::fs::write(&path, &bytes).expect("write bundle");
     assert_eq!(std::fs::read(&path).expect("read bundle"), bytes);
-    let text = std::str::from_utf8(&bytes).expect("bundle utf8");
-    assert!(!text.contains(&pki.server_root_pem));
-    assert!(!text.contains(&pki.client_root_pem));
+    assert_no_root_pem_leakage(&bytes, None, pki);
     let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("bundle json");
     assert!(doc.get("x509_roots_pem").is_none());
     assert!(doc["mtc_cas"][0].get("crl_urls").is_none());
@@ -744,17 +740,88 @@ async fn fetch_signed_bundle(http: &PqHttpsClient, pki: &Material) -> Vec<u8> {
     );
     let bytes = response.into_body();
     assert!(!bytes.is_empty());
-    assert!(
-        !bytes
-            .windows(pki.server_root_pem.len())
-            .any(|w| w == pki.server_root_pem.as_bytes())
-    );
-    assert!(
-        !bytes
-            .windows(pki.client_root_pem.len())
-            .any(|w| w == pki.client_root_pem.as_bytes())
-    );
+    let sign1 = <coset::CoseSign1 as coset::TaggedCborSerializable>::from_tagged_slice(&bytes)
+        .expect("cose sign1");
+    let payload = sign1.payload.as_deref().expect("cose payload");
+    assert_no_root_pem_leakage(payload, Some(&bytes), pki);
     bytes
+}
+
+fn pem_body_compact(pem: &str) -> String {
+    pem.lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect()
+}
+
+fn assert_text_clean(text: &str, forbidden_pems: &[&str], forbidden_b64: &[&str]) {
+    let normalized = text.replace("\r\n", "\n");
+    let compact: String = text
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    for pem in forbidden_pems {
+        assert!(!normalized.contains(pem), "bundle JSON leaked root PEM");
+    }
+    for body in forbidden_b64 {
+        assert!(
+            !compact.contains(body),
+            "bundle JSON leaked root certificate body"
+        );
+    }
+}
+
+fn assert_json_strings_clean(
+    value: &serde_json::Value,
+    forbidden_pems: &[&str],
+    forbidden_b64: &[&str],
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            assert_text_clean(text, forbidden_pems, forbidden_b64);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                assert_json_strings_clean(item, forbidden_pems, forbidden_b64);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                assert_text_clean(key, forbidden_pems, forbidden_b64);
+                assert_json_strings_clean(item, forbidden_pems, forbidden_b64);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn assert_no_root_pem_leakage(json_bytes: &[u8], raw_envelope: Option<&[u8]>, pki: &Material) {
+    let server_b64 = pem_body_compact(&pki.server_root_pem);
+    let client_b64 = pem_body_compact(&pki.client_root_pem);
+    assert!(!server_b64.is_empty());
+    assert!(!client_b64.is_empty());
+    let server_der = pem_decode(&pki.server_root_pem, "CERTIFICATE").expect("server root der");
+    let client_der = pem_decode(&pki.client_root_pem, "CERTIFICATE").expect("client root der");
+    for blob in std::iter::once(json_bytes).chain(raw_envelope) {
+        assert!(!blob.windows(server_der.len()).any(|w| w == server_der));
+        assert!(!blob.windows(client_der.len()).any(|w| w == client_der));
+        assert!(
+            !blob
+                .windows(pki.server_root_pem.len())
+                .any(|w| w == pki.server_root_pem.as_bytes())
+        );
+        assert!(
+            !blob
+                .windows(pki.client_root_pem.len())
+                .any(|w| w == pki.client_root_pem.as_bytes())
+        );
+    }
+    let doc: serde_json::Value = serde_json::from_slice(json_bytes).expect("bundle payload json");
+    assert_json_strings_clean(
+        &doc,
+        &[&pki.server_root_pem, &pki.client_root_pem],
+        &[&server_b64, &client_b64],
+    );
 }
 
 async fn audit_log(http: &PqHttpsClient, cert: &SubscriberCertificate, pki: &Material) {
@@ -1049,7 +1116,25 @@ impl PqHttpsClient {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(raw_host)
             .to_owned();
-        let port = authority.port_u16().unwrap_or(443);
+        let port_suffix = authority
+            .as_str()
+            .strip_prefix(raw_host)
+            .ok_or_else(|| format!("invalid authority: {url}"))?;
+        let port = if port_suffix.is_empty() {
+            443
+        } else if let Some(raw_port) = port_suffix.strip_prefix(':') {
+            if raw_port.is_empty()
+                || raw_port.starts_with('0')
+                || !raw_port.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(format!("invalid port: {url}"));
+            }
+            raw_port
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port: {url}"))?
+        } else {
+            return Err(format!("invalid authority: {url}"));
+        };
         let path_and_query = uri
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str);
@@ -1083,25 +1168,26 @@ impl PqHttpsClient {
                 hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
                     .await
                     .map_err(|err| err.to_string())?;
-            let conn_task = tokio::spawn(async move {
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _conn_task = AbortOnDrop(tokio::spawn(async move {
                 let _ = conn.await;
-            });
-            let response = match sender.send_request(request).await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    conn_task.abort();
-                    return Err(err.to_string());
-                }
-            };
+            }));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|err| err.to_string())?;
             let (parts, body) = response.into_parts();
-            let collected = match body.collect().await {
-                Ok(collected) => collected.to_bytes().to_vec(),
-                Err(err) => {
-                    conn_task.abort();
-                    return Err(err.to_string());
-                }
-            };
-            conn_task.abort();
+            let collected = body
+                .collect()
+                .await
+                .map_err(|err| err.to_string())?
+                .to_bytes()
+                .to_vec();
             Ok(Response::from_parts(parts, collected))
         })
         .await
@@ -1154,13 +1240,12 @@ impl HttpClient for PqHttp {
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>> {
         let client = self.client.clone();
         Box::pin(async move {
-            let (parts, mut body) = req.into_parts();
-            let bytes = match Pin::new(&mut body)
-                .poll_frame(&mut Context::from_waker(std::task::Waker::noop()))
-            {
-                Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
-                _ => bytes::Bytes::new(),
-            };
+            let (parts, body) = req.into_parts();
+            let bytes = body
+                .collect()
+                .await
+                .unwrap_or_else(|never| match never {})
+                .to_bytes();
             let mut extra = Vec::new();
             for (name, value) in &parts.headers {
                 if name == http::header::HOST

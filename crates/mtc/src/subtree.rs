@@ -64,7 +64,7 @@ pub fn evaluate_inclusion(
 
 #[cfg(test)]
 mod tests {
-    use aws_lc_rs::digest::{Context, SHA256};
+    use sha2::{Digest, Sha256};
     use tlog_core::{
         HASH_SIZE, Hash, HashReader, Subtree, TlogError, record_hash, stored_hashes,
         subtree_consistency_proof, subtree_hash, subtree_inclusion_proof, tree_hash,
@@ -111,16 +111,16 @@ mod tests {
         Ok((storage, leaves))
     }
 
-    fn update_hash_hex(hasher: &mut Context, hash: Hash) {
+    fn update_hash_hex(hasher: &mut Sha256, hash: Hash) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in hash.0 {
-            hasher.update(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]]);
+            hasher.update([HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]]);
         }
     }
 
-    fn hex_digest(hasher: Context) -> String {
+    fn hex_digest(hasher: Sha256) -> String {
         let mut out = String::with_capacity(HASH_SIZE * 2);
-        for &byte in hasher.finish().as_ref() {
+        for byte in hasher.finalize() {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             out.push(char::from(HEX[usize::from(byte >> 4)]));
             out.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -150,7 +150,7 @@ mod tests {
     fn appendix_c_subtree_hashes() -> Result<(), Error> {
         const MAX: u64 = 130;
         let (storage, _) = build_vector_tree(MAX)?;
-        let mut hasher = Context::new(&SHA256);
+        let mut hasher = Sha256::new();
         for end in 0..=MAX {
             for start in 0..=end {
                 let Ok(subtree) = Subtree::new(start, end) else {
@@ -172,7 +172,7 @@ mod tests {
     fn appendix_c_inclusion_proofs() -> Result<(), Error> {
         const MAX: u64 = 130;
         let (storage, leaves) = build_vector_tree(MAX)?;
-        let mut hasher = Context::new(&SHA256);
+        let mut hasher = Sha256::new();
         for end in 0..=MAX {
             for start in 0..=end {
                 let Ok(subtree) = Subtree::new(start, end) else {
@@ -218,7 +218,7 @@ mod tests {
     fn appendix_c_consistency_and_covering() -> Result<(), Error> {
         const MAX: u64 = 130;
         let (storage, _) = build_vector_tree(MAX)?;
-        let mut consistency = Context::new(&SHA256);
+        let mut consistency = Sha256::new();
         for tree_size in 0..=MAX {
             let root = tree_hash(tree_size, &storage)?;
             for end in 0..=tree_size {
@@ -243,7 +243,7 @@ mod tests {
             "10fa99b37bf9bf9ffa26b412fbd98bd75363256d0b75d61bc4538b9c9c5a0a74"
         );
 
-        let mut covering = Context::new(&SHA256);
+        let mut covering = Sha256::new();
         for end in 0..=MAX {
             for start in 0..=end {
                 let (left, right) = Subtree::split_interval(start, end)?;

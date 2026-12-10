@@ -62,6 +62,10 @@ const RESTRICTED_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 const HTTP1_MAX_HEADERS: usize = 32;
 const HTTP1_MAX_BUF_SIZE: usize = 32 * 1024;
 const MAX_ISSUANCE_ID_LEN: usize = 128;
@@ -160,10 +164,10 @@ impl CaHttp {
                 "bundle signer must be the log operator (ML-DSA-87)",
             ));
         }
-        let origin = config.public_origin.trim_end_matches('/').to_owned();
-        if !origin.starts_with("https://") {
-            return Err(CaHttpError::Config("public origin must be https"));
-        }
+        let origin = parse_https_base_url(&config.public_origin)
+            .map_err(|_| CaHttpError::Config("public origin must be https"))?
+            .as_str()
+            .to_owned();
         let log_prefix = validate_log_prefix(
             config
                 .log_prefix_url
@@ -285,9 +289,13 @@ pub async fn serve_tls(
 
 /// Same as [`serve_tls`], stopping cleanly when `shutdown` resolves.
 ///
+/// Tracks accepted connections and waits for them to terminate (with a bounded
+/// graceful drain followed by abort) before returning.
+///
 /// # Errors
 ///
-/// Returns an I/O error if `listener.accept` fails non-transiently.
+/// Returns an I/O error only if `listener.accept` fails with a fatal
+/// listener-invalidating error.
 pub async fn serve_tls_until<F>(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
@@ -300,18 +308,52 @@ where
 {
     let acceptor = TlsAcceptor::from(tls);
     let permits = Arc::new(Semaphore::new(max_connections));
+    let mut connections = tokio::task::JoinSet::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown = std::pin::pin!(shutdown);
+    let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
+    let mut last_accept_warn: Option<tokio::time::Instant> = None;
+    let mut suppressed_accept_errors: u64 = 0;
     loop {
         let stream = tokio::select! {
             biased;
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(err) if is_transient_accept_error(&err) => {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
+                Ok((stream, _)) => {
+                    accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                    stream
                 }
-                Err(err) => return Err(err),
+                Err(err) if is_fatal_accept_error(&err) => {
+                    drop(listener);
+                    shutdown_connections(&shutdown_tx, &mut connections).await;
+                    return Err(err);
+                }
+                Err(err) if is_connection_accept_error(&err) => continue,
+                Err(err) => {
+                    let now = tokio::time::Instant::now();
+                    let should_warn = last_accept_warn
+                        .is_none_or(|prev| now.duration_since(prev) >= ACCEPT_WARN_INTERVAL);
+                    if should_warn {
+                        tracing::warn!(
+                            error = %err,
+                            suppressed = suppressed_accept_errors,
+                            backoff_ms = accept_backoff.as_millis(),
+                            "accept error; backing off"
+                        );
+                        last_accept_warn = Some(now);
+                        suppressed_accept_errors = 0;
+                    } else {
+                        suppressed_accept_errors = suppressed_accept_errors.saturating_add(1);
+                    }
+                    let delay = accept_backoff;
+                    accept_backoff = accept_backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break,
+                        () = tokio::time::sleep(delay) => continue,
+                    }
+                }
             },
         };
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -320,12 +362,18 @@ where
         };
         let acceptor = acceptor.clone();
         let router = router.clone();
-        tokio::spawn(async move {
+        let mut conn_shutdown = shutdown_rx.clone();
+        connections.spawn(async move {
             let _permit = permit;
-            let Ok(Ok(tls_stream)) =
-                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-            else {
-                return;
+            let tls_stream = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut conn_shutdown) => return,
+                accepted = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                    let Ok(Ok(tls_stream)) = accepted else {
+                        return;
+                    };
+                    tls_stream
+                }
             };
             let io = hyper_util::rt::TokioIo::new(tls_stream);
             let service = hyper_util::service::TowerToHyperService::new(router);
@@ -336,12 +384,54 @@ where
                 .keep_alive(true)
                 .max_headers(HTTP1_MAX_HEADERS)
                 .max_buf_size(HTTP1_MAX_BUF_SIZE);
-            let _ = builder.serve_connection(io, service).await;
+            let mut conn = std::pin::pin!(builder.serve_connection(io, service));
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut conn_shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, conn.as_mut()).await;
+                }
+                _ = conn.as_mut() => {}
+            }
         });
+    }
+    drop(listener);
+    shutdown_connections(&shutdown_tx, &mut connections).await;
+    Ok(())
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
+}
+
+async fn shutdown_connections(
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    connections: &mut tokio::task::JoinSet<()>,
+) {
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+}
+
+fn is_fatal_accept_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EFAULT)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(err.kind(), io::ErrorKind::InvalidInput)
     }
 }
 
-fn is_transient_accept_error(err: &io::Error) -> bool {
+fn is_connection_accept_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
         io::ErrorKind::ConnectionRefused
@@ -349,11 +439,31 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
     ) {
         return true;
     }
     #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::EPIPE
+                | libc::ETIMEDOUT
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(err.raw_os_error(), Some(libc::ENONET)) {
         return true;
     }
     false
@@ -1831,5 +1941,120 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_error_classification_keeps_listener_alive_on_network_errors() {
+        for code in [
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::ENETDOWN,
+            libc::EHOSTDOWN,
+            libc::ECONNRESET,
+            libc::ECONNABORTED,
+            libc::EPROTO,
+            libc::ETIMEDOUT,
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(
+                !is_fatal_accept_error(&err),
+                "code {code} must not be fatal"
+            );
+            assert!(
+                is_connection_accept_error(&err),
+                "code {code} should be classified as a connection error"
+            );
+        }
+        for code in [libc::EMFILE, libc::ENFILE] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(!is_fatal_accept_error(&err));
+            assert!(!is_connection_accept_error(&err));
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(is_fatal_accept_error(&err), "code {code} must be fatal");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_tls_until_stops_keep_alive_connections_on_shutdown() {
+        use http_body_util::{BodyExt, Empty};
+
+        let fixture = fixture();
+        let now = test_time();
+        let server_root = root_issuer("arkavo-testbed-shutdown-root", now);
+        let public = leaf(
+            "arkavo-testbed-shutdown-public",
+            &server_root,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &["127.0.0.1"],
+            now,
+        );
+        let public_tls = server_config(vec![cert_der(&public.cert)], key_der(&public.key), None)
+            .expect("public tls");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_tls_until(
+            listener,
+            Arc::new(public_tls),
+            public_router(fixture.app.clone()),
+            MAX_PUBLIC_CONNECTIONS,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        let server_roots = root_store(&[cert_der(server_root.as_ref())]).expect("server roots");
+        let client_tls = client_config(server_roots, None).expect("client tls");
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(client_tls))
+            .connect(ServerName::try_from("127.0.0.1").expect("name"), tcp)
+            .await
+            .expect("tls");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                .await
+                .expect("handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("/trust")
+            .header(header::HOST, "127.0.0.1")
+            .body(Empty::<Bytes>::new())
+            .expect("req");
+        let resp = sender.send_request(req).await.expect("first request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.expect("body");
+
+        // Trigger shutdown and wait for serve_tls_until to finish.
+        let _ = shutdown_tx.send(());
+        server
+            .await
+            .expect("server join")
+            .expect("server clean shutdown");
+
+        // The previously established keep-alive connection must no longer accept requests.
+        let req2 = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("/trust")
+            .header(header::HOST, "127.0.0.1")
+            .body(Empty::<Bytes>::new())
+            .expect("req2");
+        let second = match sender.ready().await {
+            Ok(()) => sender.send_request(req2).await,
+            Err(err) => Err(err),
+        };
+        assert!(
+            second.is_err(),
+            "keep-alive connection remained usable after shutdown returned"
+        );
+        conn_task.abort();
     }
 }
