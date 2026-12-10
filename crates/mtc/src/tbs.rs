@@ -4,10 +4,10 @@ use std::collections::HashSet;
 
 use der::asn1::{BitString, OctetString};
 use der::{Encode, Sequence};
-use spki::AlgorithmIdentifierOwned;
 use x509_cert::certificate::Version;
 use x509_cert::ext::Extension;
 use x509_cert::name::Name;
+use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::time::Validity;
 
 use crate::Error;

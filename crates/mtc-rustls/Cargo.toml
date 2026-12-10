@@ -13,7 +13,6 @@ tlog_core.workspace = true
 tlog_cosignature.workspace = true
 signed_note.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 webpki.workspace = true
 aws-lc-rs.workspace = true
 coset.workspace = true

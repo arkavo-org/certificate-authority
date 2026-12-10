@@ -11,6 +11,8 @@ use std::time::Duration;
 use arkavo_ca_api::{
     Identifier, IssuanceState, IssueRequest, MlDsaPublicKey, Profile, ValidityHint, format_serial,
 };
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use const_oid::AssociatedOid;
@@ -21,7 +23,6 @@ use const_oid::db::rfc5280::{
 use der::asn1::OctetString;
 use der::flagset::FlagSet;
 use der::{Decode, Encode, Reader};
-use sha2::{Digest, Sha256};
 use x509_cert::certificate::Version;
 use x509_cert::ext::Extension;
 use x509_cert::ext::pkix::name::GeneralName;
@@ -365,8 +366,8 @@ impl Issuer {
             mtc::pack_serial(crate::LOG_NUMBER, index).map_err(|_| LogError::Serial)?,
         );
         let bytes = decision.entry.encode().map_err(|_| policy(LINT))?;
-        let entry_digest = Sha256::digest(&bytes);
-        let issuance_id = uuid::Uuid::new_v4().to_string();
+        let entry_digest = digest(&SHA256, &bytes);
+        let issuance_id = new_uuid_v4()?;
         self.store.reserve(
             &NewIssuance {
                 issuance_id: &issuance_id,
@@ -382,7 +383,7 @@ impl Issuer {
                 not_before,
                 not_after,
                 created_at,
-                entry_sha256: entry_digest.as_slice(),
+                entry_sha256: entry_digest.as_ref(),
             },
             &bytes,
         )?;
@@ -458,8 +459,8 @@ impl Issuer {
 
 fn verify_stored_row(row: &IssuanceRecord, stored: &[u8]) -> Result<(), IssueError> {
     if let Some(expected_digest) = row.entry_sha256 {
-        let actual = Sha256::digest(stored);
-        if actual.as_slice() != expected_digest.as_slice() {
+        let actual = digest(&SHA256, stored);
+        if actual.as_ref() != expected_digest.as_slice() {
             return Err(LogError::Diverged.into());
         }
     }
@@ -486,10 +487,13 @@ fn verify_stored_row(row: &IssuanceRecord, stored: &[u8]) -> Result<(), IssueErr
     let san_ext = tbs
         .extensions
         .as_deref()
-        .and_then(|exts| exts.iter().find(|ext| ext.extn_id == ID_CE_SUBJECT_ALT_NAME))
+        .and_then(|exts| {
+            exts.iter()
+                .find(|ext| ext.extn_id == ID_CE_SUBJECT_ALT_NAME)
+        })
         .ok_or(LogError::Diverged)?;
-    let san = SubjectAltName::from_der(san_ext.extn_value.as_bytes())
-        .map_err(|_| LogError::Diverged)?;
+    let san =
+        SubjectAltName::from_der(san_ext.extn_value.as_bytes()).map_err(|_| LogError::Diverged)?;
     let mut got = Vec::with_capacity(san.0.len());
     for name in &san.0 {
         let GeneralName::DnsName(dns) = name else {
@@ -515,11 +519,30 @@ fn logged_from(record: &IssuanceRecord) -> LoggedIssuance {
     }
 }
 
+fn new_uuid_v4() -> Result<String, IssueError> {
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| IssueError::Encoding)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    for (idx, byte) in bytes.iter().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 fn body_sha256(request: &IssueRequest) -> Result<[u8; 32], IssueError> {
     let bytes = serde_json::to_vec(request).map_err(|_| IssueError::Encoding)?;
-    let digest = Sha256::digest(&bytes);
+    let hash_bytes = digest(&SHA256, &bytes);
     let mut hash = [0u8; 32];
-    hash.copy_from_slice(&digest);
+    hash.copy_from_slice(hash_bytes.as_ref());
     Ok(hash)
 }
 
@@ -584,10 +607,7 @@ fn allow_profile(client: &Client, profile: Profile) -> Result<(), IssueError> {
 }
 
 fn proof_of_possession(csr_b64: &str) -> Result<(Vec<u8>, CertReq), IssueError> {
-    if csr_b64.is_empty()
-        || csr_b64.len() > MAX_CSR_B64_LEN
-        || !csr_b64.bytes().all(is_base64url)
-    {
+    if csr_b64.is_empty() || csr_b64.len() > MAX_CSR_B64_LEN || !csr_b64.bytes().all(is_base64url) {
         return Err(policy(POP_FAILED));
     }
     let der = URL_SAFE_NO_PAD
@@ -710,10 +730,7 @@ fn is_ldh(value: &str) -> bool {
         return false;
     }
     value.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
     })
 }
 
@@ -884,8 +901,8 @@ fn lint(
         return Err(policy(LINT));
     }
     let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).map_err(|_| policy(LINT))?;
-    let aki =
-        AuthorityKeyIdentifier::from_der(exts[4].extn_value.as_bytes()).map_err(|_| policy(LINT))?;
+    let aki = AuthorityKeyIdentifier::from_der(exts[4].extn_value.as_bytes())
+        .map_err(|_| policy(LINT))?;
     if aki.key_identifier.as_ref().map(OctetString::as_bytes) != Some(ca_id.contents())
         || aki.authority_cert_issuer.is_some()
         || aki.authority_cert_serial_number.is_some()
@@ -1304,7 +1321,7 @@ mod tests {
         let appended = log.append(&legacy_entry).expect("append");
         drop(log);
         let mut store = Store::open(&db_path).expect("open store");
-        let entry_digest = Sha256::digest(&legacy_bytes);
+        let entry_digest = digest(&SHA256, &legacy_bytes);
         let body_hash = body_sha256(&request).expect("body hash");
         let identifiers_json = serde_json::to_string(&request.identifiers).expect("json");
         let serial = format_serial(appended.serial);
@@ -1324,7 +1341,7 @@ mod tests {
                     not_before: i64::try_from(NOW).expect("i64"),
                     not_after: i64::try_from(NOW + SEVEN_DAYS_INCLUSIVE).expect("i64"),
                     created_at: i64::try_from(NOW).expect("i64"),
-                    entry_sha256: entry_digest.as_slice(),
+                    entry_sha256: entry_digest.as_ref(),
                 },
                 &legacy_bytes,
             )
@@ -1403,5 +1420,32 @@ mod tests {
             Some(POP_FAILED)
         );
         assert_eq!(issuer.log().size(), 0);
+    }
+
+    #[test]
+    fn new_uuid_v4_is_valid_rfc9562_v4_and_unique() {
+        let first = new_uuid_v4().expect("uuid 1");
+        let second = new_uuid_v4().expect("uuid 2");
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.len(), 5, "{id}");
+            assert_eq!(
+                parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
+                vec![8, 4, 4, 4, 12],
+                "{id}"
+            );
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+                "{id}"
+            );
+            assert!(parts[2].starts_with('4'), "version nibble: {id}");
+            assert!(
+                matches!(parts[3].as_bytes().first(), Some(b'8' | b'9' | b'a' | b'b')),
+                "variant nibble: {id}"
+            );
+        }
     }
 }

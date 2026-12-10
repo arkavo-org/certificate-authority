@@ -26,8 +26,10 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use der::{Decode, Encode};
-use http::Response;
+use http::{Method, Request, Response, Uri};
 use http_body::Body;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use instant_acme::{
     Account, AccountCredentials, BodyWrapper, BytesResponse, ChallengeType, Error, HttpClient,
     Identifier, NewAccount, NewOrder, RetryPolicy,
@@ -152,6 +154,8 @@ async fn mtc_example_test_enrollment() {
         pki.mirror_spki.display().to_string(),
         "--ra-client-spki".to_owned(),
         pki.cose_spki.display().to_string(),
+        "--bundle-signer".to_owned(),
+        pki.log_operator.display().to_string(),
         "--restricted-listen".to_owned(),
         "127.0.0.1:8445".to_owned(),
         "--public-listen".to_owned(),
@@ -289,6 +293,41 @@ async fn mtc_example_test_enrollment() {
         .unwrap_or_else(|err| panic!("handshake: {err}\n{}", log_text(&logs)));
     assert_eq!(group, NamedGroup::X25519MLKEM768);
 
+    // Also verify the COSE_Sign1-signed trust bundle (`/trust/bundle.cose`) via
+    // `MtcServerVerifier::from_signed_bundle`, plus fail-closed wrong-key,
+    // rollback, and tampered-bundle checks.
+    let signed_bundle = fetch_signed_bundle(&http, &pki).await;
+    let now = rustls::pki_types::UnixTime::now();
+    let signed_verifier = Arc::new(
+        MtcServerVerifier::from_signed_bundle(&signed_bundle, &pki.log_operator_spki, 1, now)
+            .expect("signed bundle verifier"),
+    );
+    assert_eq!(signed_verifier.bundle_sequence(), Some(1));
+    let signed_client =
+        Arc::new(client_config(Arc::clone(&signed_verifier)).expect("signed mtc client"));
+    let signed_group = handshake(signed_client, addr, "mtc.example.test")
+        .await
+        .unwrap_or_else(|err| panic!("signed bundle handshake: {err}\n{}", log_text(&logs)));
+    assert_eq!(signed_group, NamedGroup::X25519MLKEM768);
+    assert!(
+        MtcServerVerifier::from_signed_bundle(&signed_bundle, &pki.cose_spki_der, 1, now).is_err(),
+        "signed bundle must reject untrusted signer key"
+    );
+    assert!(
+        MtcServerVerifier::from_signed_bundle(&signed_bundle, &pki.log_operator_spki, 2, now)
+            .is_err(),
+        "signed bundle must reject sequence rollback"
+    );
+    let mut tampered_bundle = signed_bundle;
+    if let Some(last) = tampered_bundle.last_mut() {
+        *last ^= 0x01;
+    }
+    assert!(
+        MtcServerVerifier::from_signed_bundle(&tampered_bundle, &pki.log_operator_spki, 1, now)
+            .is_err(),
+        "signed bundle must reject tampered COSE signature"
+    );
+
     let cert_url = order.state().certificate.clone().expect("certificate url");
     let response = signed_empty(&http, &account, &creds, &cert_url).await;
     assert_eq!(response.status(), 200);
@@ -372,11 +411,14 @@ struct Material {
     ca_log: PathBuf,
     ca_sqlite: PathBuf,
     cosigner: PathBuf,
+    log_operator: PathBuf,
+    log_operator_spki: Vec<u8>,
     ca_restricted_cert: PathBuf,
     ca_restricted_key: PathBuf,
     ca_public_cert: PathBuf,
     ca_public_key: PathBuf,
     cose_spki: PathBuf,
+    cose_spki_der: Vec<u8>,
     cose_key: PathBuf,
     ra_sqlite: PathBuf,
     ra_cert: PathBuf,
@@ -479,8 +521,9 @@ fn bootstrap(dir: &Path) -> Material {
     cosigner
         .write_pem_file(&cosigner_path)
         .expect("cosigner pem");
+    let log_operator_path = ca_dir.join("log-operator.pem");
     operator
-        .write_pem_file(&ca_dir.join("log-operator.pem"))
+        .write_pem_file(&log_operator_path)
         .expect("operator pem");
     let cose_path = ra.join("cose.pem");
     cose.write_pem_file(&cose_path).expect("cose pem");
@@ -523,10 +566,12 @@ fn bootstrap(dir: &Path) -> Material {
         cert_spki(&ra_client_cert.pem()),
     ];
     let cosigner_spki = cosigner.public_key().spki_der();
+    let log_operator_spki = operator.public_key().spki_der();
     let mirror_spki_der = mirror_public.spki_der();
     let cose_spki_der = cose.public_key().spki_der();
     for root_spki in [&server_spki, &client_spki] {
         assert_ne!(root_spki, &cosigner_spki);
+        assert_ne!(root_spki, &log_operator_spki);
         assert_ne!(root_spki, &mirror_spki_der);
         assert_ne!(root_spki, &cose_spki_der);
     }
@@ -534,8 +579,9 @@ fn bootstrap(dir: &Path) -> Material {
         server_spki,
         client_spki,
         cosigner_spki,
+        log_operator_spki.clone(),
         mirror_spki_der,
-        cose_spki_der,
+        cose_spki_der.clone(),
     ];
     all.extend(leaves);
     for (left, right) in all
@@ -560,11 +606,14 @@ fn bootstrap(dir: &Path) -> Material {
         ca_log: ca_dir.join("log"),
         ca_sqlite: ca_dir.join("index.sqlite"),
         cosigner: cosigner_path,
+        log_operator: log_operator_path,
+        log_operator_spki,
         ca_restricted_cert: ca_restricted_cert_path,
         ca_restricted_key: ca_restricted_key_path,
         ca_public_cert: ca_public_cert_path,
         ca_public_key: ca_public_key_path,
         cose_spki,
+        cose_spki_der,
         cose_key: cose_path,
         ra_sqlite: ra.join("ra.sqlite"),
         ra_cert: ra_cert_path,
@@ -639,14 +688,13 @@ fn cert_spki(pem: &str) -> Vec<u8> {
         .expect("spki")
 }
 
-async fn fetch_bundle(http: &reqwest::Client, dir: &Path, pki: &Material) -> Vec<u8> {
+async fn fetch_bundle(http: &PqHttpsClient, dir: &Path, pki: &Material) -> Vec<u8> {
     let response = http
         .get("https://127.0.0.1:8443/trust/bundle.json")
-        .send()
         .await
         .expect("bundle");
     assert_eq!(response.status(), 200);
-    let bytes = response.bytes().await.expect("bundle bytes").to_vec();
+    let bytes = response.into_body();
     let path = dir.join("bundle.json");
     std::fs::write(&path, &bytes).expect("write bundle");
     assert_eq!(std::fs::read(&path).expect("read bundle"), bytes);
@@ -670,7 +718,46 @@ async fn fetch_bundle(http: &reqwest::Client, dir: &Path, pki: &Material) -> Vec
     bytes
 }
 
-async fn audit_log(http: &reqwest::Client, cert: &SubscriberCertificate, pki: &Material) {
+async fn fetch_signed_bundle(http: &PqHttpsClient, pki: &Material) -> Vec<u8> {
+    let index_resp = http
+        .get("https://127.0.0.1:8443/trust")
+        .await
+        .expect("trust index");
+    assert_eq!(index_resp.status(), 200);
+    let index: serde_json::Value =
+        serde_json::from_slice(index_resp.body()).expect("trust index json");
+    assert_eq!(
+        index["signed_bundle_url"],
+        "https://127.0.0.1:8443/trust/bundle.cose"
+    );
+    let response = http
+        .get("https://127.0.0.1:8443/trust/bundle.cose")
+        .await
+        .expect("signed bundle");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(arkavo_ca_api::COSE_SIGN1_MEDIA_TYPE)
+    );
+    let bytes = response.into_body();
+    assert!(!bytes.is_empty());
+    assert!(
+        !bytes
+            .windows(pki.server_root_pem.len())
+            .any(|w| w == pki.server_root_pem.as_bytes())
+    );
+    assert!(
+        !bytes
+            .windows(pki.client_root_pem.len())
+            .any(|w| w == pki.client_root_pem.as_bytes())
+    );
+    bytes
+}
+
+async fn audit_log(http: &PqHttpsClient, cert: &SubscriberCertificate, pki: &Material) {
     let origin_hash = sha256_hex(ORIGIN.as_bytes());
     let ca_url = "https://127.0.0.1:8700/mtc/ca/32473.1001/1/checkpoint";
     let monitor_url = format!("https://127.0.0.1:8700/mtc/{origin_hash}/checkpoint");
@@ -741,7 +828,7 @@ fn entry_at(tile: &[u8], offset: usize) -> Vec<u8> {
 }
 
 struct ActivityTiles {
-    client: reqwest::Client,
+    client: PqHttpsClient,
     base: String,
 }
 
@@ -759,15 +846,13 @@ impl TileReader for ActivityTiles {
                 let mut out = Vec::with_capacity(paths.len());
                 for path in paths {
                     let response = client
-                        .get(format!("{base}/{path}"))
-                        .send()
+                        .get(&format!("{base}/{path}"))
                         .await
                         .map_err(|_| TlogError::InvalidTile)?;
                     if !response.status().is_success() {
                         return Err(TlogError::InvalidTile);
                     }
-                    let bytes = response.bytes().await.map_err(|_| TlogError::InvalidTile)?;
-                    out.push(bytes.to_vec());
+                    out.push(response.into_body());
                 }
                 Ok(out)
             })
@@ -872,14 +957,13 @@ fn decode_vk(raw: &[u8]) -> VerifyingKey<MlDsa44> {
     VerifyingKey::decode(&encoded)
 }
 
-async fn get_bytes(http: &reqwest::Client, url: &str) -> Vec<u8> {
+async fn get_bytes(http: &PqHttpsClient, url: &str) -> Vec<u8> {
     let response = http
         .get(url)
-        .send()
         .await
         .unwrap_or_else(|err| panic!("{url}: {err}"));
     assert_eq!(response.status(), 200, "{url}");
-    response.bytes().await.expect("body").to_vec()
+    response.into_body()
 }
 
 async fn serve_http01(token: String, body: Vec<u8>) {
@@ -939,7 +1023,114 @@ async fn answer_http01(stream: &mut TcpStream, token: &str, body: &[u8]) -> std:
     Ok(())
 }
 
-fn infra_client(server_root_pem: &str) -> reqwest::Client {
+#[derive(Clone)]
+struct PqHttpsClient {
+    tls: Arc<ClientConfig>,
+}
+
+impl PqHttpsClient {
+    async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(http::HeaderName, http::HeaderValue)],
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>, String> {
+        let uri: Uri = url.parse().map_err(|err| format!("uri {url}: {err}"))?;
+        if uri.scheme_str() != Some("https") {
+            return Err(format!("non-https url: {url}"));
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| format!("missing authority: {url}"))?;
+        let raw_host = authority.host();
+        let connect_host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .to_owned();
+        let port = authority.port_u16().unwrap_or(443);
+        let path_and_query = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header(http::header::HOST, authority.as_str())
+            .header(http::header::CONNECTION, "close");
+        if !body.is_empty() {
+            builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(name.clone(), value.clone());
+        }
+        let request = builder
+            .body(Full::new(bytes::Bytes::from(body)))
+            .map_err(|err| err.to_string())?;
+        let tls = Arc::clone(&self.tls);
+
+        tokio::time::timeout(Duration::from_secs(20), async move {
+            let tcp = TcpStream::connect((connect_host.as_str(), port))
+                .await
+                .map_err(|err| err.to_string())?;
+            let server_name = ServerName::try_from(connect_host).map_err(|err| err.to_string())?;
+            let tls_stream = tokio_rustls::TlsConnector::from(tls)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|err| err.to_string())?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+                    .await
+                    .map_err(|err| err.to_string())?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let response = match sender.send_request(request).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    conn_task.abort();
+                    return Err(err.to_string());
+                }
+            };
+            let (parts, body) = response.into_parts();
+            let collected = match body.collect().await {
+                Ok(collected) => collected.to_bytes().to_vec(),
+                Err(err) => {
+                    conn_task.abort();
+                    return Err(err.to_string());
+                }
+            };
+            conn_task.abort();
+            Ok(Response::from_parts(parts, collected))
+        })
+        .await
+        .map_err(|_| format!("timeout: {url}"))?
+    }
+
+    async fn get(&self, url: &str) -> Result<Response<Vec<u8>>, String> {
+        self.send(Method::GET, url, &[], Vec::new()).await
+    }
+
+    async fn head(&self, url: &str) -> Result<Response<Vec<u8>>, String> {
+        self.send(Method::HEAD, url, &[], Vec::new()).await
+    }
+
+    async fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Response<Vec<u8>>, String> {
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_str(content_type).map_err(|err| err.to_string())?,
+        )];
+        self.send(Method::POST, url, &headers, body).await
+    }
+}
+
+fn infra_client(server_root_pem: &str) -> PqHttpsClient {
     let certs = pqtls::certs_from_pem(server_root_pem).expect("server root");
     let mut roots = RootCertStore::empty();
     for cert in &certs {
@@ -947,16 +1138,13 @@ fn infra_client(server_root_pem: &str) -> reqwest::Client {
     }
     assert_eq!(roots.len(), 1);
     let config = pqtls::client_config(roots, None).expect("infra client");
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(config)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .expect("reqwest")
+    PqHttpsClient {
+        tls: Arc::new(config),
+    }
 }
 
 struct PqHttp {
-    client: reqwest::Client,
+    client: PqHttpsClient,
 }
 
 impl HttpClient for PqHttp {
@@ -973,53 +1161,40 @@ impl HttpClient for PqHttp {
                 Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
                 _ => bytes::Bytes::new(),
             };
-            let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let mut builder = client.request(method, parts.uri.to_string());
+            let mut extra = Vec::new();
             for (name, value) in &parts.headers {
                 if name == http::header::HOST
                     || name == http::header::CONTENT_LENGTH
                     || name == http::header::TRANSFER_ENCODING
+                    || name == http::header::CONNECTION
                 {
                     continue;
                 }
-                if let Ok(header) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                    builder = builder.header(name.clone(), header);
-                }
+                extra.push((name.clone(), value.clone()));
             }
-            let response = builder
-                .body(bytes.to_vec())
-                .send()
+            let response = client
+                .send(parts.method, &parts.uri.to_string(), &extra, bytes.to_vec())
                 .await
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let payload = response
-                .bytes()
-                .await
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            let mut out = Response::builder().status(status.as_u16());
-            for (name, value) in headers.iter() {
-                if let Ok(header) = http::HeaderValue::from_bytes(value.as_bytes()) {
-                    out = out.header(name.clone(), header);
-                }
+                .map_err(|err| Error::Other(Box::new(std::io::Error::other(err))))?;
+            let (resp_parts, payload) = response.into_parts();
+            let mut out = Response::builder().status(resp_parts.status);
+            for (name, value) in &resp_parts.headers {
+                out = out.header(name.clone(), value.clone());
             }
-            let response = out
-                .body(BodyWrapper::from(payload.to_vec()))
-                .map_err(Error::Http)?;
+            let response = out.body(BodyWrapper::from(payload)).map_err(Error::Http)?;
             Ok(BytesResponse::from(response))
         })
     }
 }
 
 async fn signed_empty(
-    http: &reqwest::Client,
+    http: &PqHttpsClient,
     account: &Account,
     creds: &AccountCredentials,
     url: &str,
-) -> reqwest::Response {
+) -> Response<Vec<u8>> {
     let nonce_url = "https://127.0.0.1:8444/acme/new-nonce";
-    let nonce_response = http.head(nonce_url).send().await.expect("nonce");
+    let nonce_response = http.head(nonce_url).await.expect("nonce");
     assert_eq!(nonce_response.status(), 200);
     let nonce = nonce_response
         .headers()
@@ -1048,12 +1223,13 @@ async fn signed_empty(
         "payload": "",
         "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
     });
-    http.post(url)
-        .header(http::header::CONTENT_TYPE, "application/jose+json")
-        .body(serde_json::to_vec(&body).expect("body"))
-        .send()
-        .await
-        .expect("certificate download")
+    http.post(
+        url,
+        "application/jose+json",
+        serde_json::to_vec(&body).expect("body"),
+    )
+    .await
+    .expect("certificate download")
 }
 
 fn spawn(bin: &Path, args: &[&str], log: Arc<Mutex<String>>) -> Proc {
