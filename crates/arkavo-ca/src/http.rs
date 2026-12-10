@@ -38,8 +38,12 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
+use crate::caa::{self, CaaResolver, CaaVerdict, CaaVerdicts};
 use crate::log::AllocatedLandmark;
 use crate::mirror::{MirrorClient, parse_https_base_url, sign_landmarks_document};
+use crate::policy::{
+    caa_lookup_names, namespace_is_test, validate_issuer_domain, validate_namespace_suffix,
+};
 use crate::{Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod};
 
 const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
@@ -124,6 +128,26 @@ pub struct CaHttpConfig {
     pub allowed_validation_methods: Option<Vec<ValidationMethod>>,
     /// Active and rolling 7-day landmark cap (`None` defaults to `CQRP_MAX_ACTIVE_LANDMARKS`).
     pub max_active_landmarks: Option<usize>,
+    /// RA client namespace suffix (`None` defaults to `.test`). A suffix outside `.test`
+    /// requires [`CaHttpConfig::caa`].
+    pub namespace_suffix: Option<String>,
+    /// CAA (RFC 8659) checking for names outside `.test`. `None` keeps every such name
+    /// refused with `caa-unsupported`.
+    pub caa: Option<CaaConfig>,
+}
+
+/// CAA checking for names outside `.test`.
+#[derive(Clone)]
+pub struct CaaConfig {
+    /// Issuer domain this CA accepts in an `issue` property, such as `ca.arkavo.net`.
+    pub issuer_domain: String,
+    /// Resolver used for the RFC 8659 §3 tree climb.
+    pub resolver: Arc<dyn CaaResolver>,
+}
+
+struct CaaState {
+    issuer_domain: String,
+    resolver: Arc<dyn CaaResolver>,
 }
 
 /// Shared CA HTTP state. Cheap to clone.
@@ -145,6 +169,7 @@ struct Inner {
     log_operator: Option<Arc<dyn Signer>>,
     mirror: MlDsaPublicKey,
     client: Client,
+    caa: Option<CaaState>,
     client_key: MlDsaPublicKey,
     guard: ReplayGuard,
     origin: String,
@@ -204,6 +229,23 @@ impl CaHttp {
             }
             None => ValidationMethod::ALL.to_vec(),
         };
+        let namespace_suffix = match config.namespace_suffix.as_deref() {
+            Some(raw) => validate_namespace_suffix(raw).map_err(CaHttpError::Config)?,
+            None => ".test".to_owned(),
+        };
+        let caa = match config.caa {
+            Some(caa) => Some(CaaState {
+                issuer_domain: validate_issuer_domain(&caa.issuer_domain)
+                    .map_err(CaHttpError::Config)?,
+                resolver: caa.resolver,
+            }),
+            None => None,
+        };
+        if caa.is_none() && !namespace_is_test(&namespace_suffix) {
+            return Err(CaHttpError::Config(
+                "a namespace suffix outside .test requires a CAA issuer domain",
+            ));
+        }
         let mut issuer = Issuer::open(&config.log_dir, config.signer.as_ref(), &config.database)?;
         if let Some(max_active) = config.max_active_landmarks {
             issuer
@@ -223,7 +265,7 @@ impl CaHttp {
         let client = Client {
             kid: config.client_key.key_id(),
             profiles: vec![Profile::MtcTlsServer],
-            namespace_suffix: ".test".to_owned(),
+            namespace_suffix,
             allowed_validation_methods,
         };
         let initial_landmarks = issuer.log().landmarks().to_vec();
@@ -239,6 +281,7 @@ impl CaHttp {
                 log_operator: config.bundle_signer,
                 mirror: config.mirror,
                 client,
+                caa,
                 client_key: config.client_key,
                 guard: ReplayGuard::default(),
                 origin,
@@ -886,9 +929,16 @@ impl CaHttp {
         let validation_methods = summarize_validation_methods(&request.identifiers);
         let client = self.inner.client.clone();
         let kid = verified.kid.clone();
+        // CAA lookups happen before the issuer lock so DNS latency never blocks other
+        // issuances or landmark work. Policy consumes only the verdicts.
+        let caa = self
+            .resolve_caa(&client, &request, &verified.kid, &request_id)
+            .await;
         let mut guard = Arc::clone(&self.inner.issuer).lock_owned().await;
-        let result =
-            tokio::task::spawn_blocking(move || guard.issue(&client, &kid, &request, now)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            guard.issue_with_caa(&client, &kid, &request, now, &caa)
+        })
+        .await;
         let logged = match result {
             Ok(Ok(logged)) => logged,
             Ok(Err(err)) => {
@@ -933,6 +983,45 @@ impl CaHttp {
                 retry_after: 1,
             },
         )
+    }
+
+    async fn resolve_caa(
+        &self,
+        client: &Client,
+        request: &IssueRequest,
+        kid: &str,
+        request_id: &str,
+    ) -> CaaVerdicts {
+        let Some(state) = &self.inner.caa else {
+            return CaaVerdicts::disabled();
+        };
+        let names = caa_lookup_names(client, request);
+        if names.is_empty() {
+            return CaaVerdicts::enabled([]);
+        }
+        let verdicts = caa::check_all(
+            Arc::clone(&state.resolver),
+            &state.issuer_domain,
+            names.clone(),
+            caa::REQUEST_BUDGET,
+        )
+        .await;
+        for name in &names {
+            let verdict = match verdicts.verdict(name) {
+                Some(CaaVerdict::Permitted) => "permitted",
+                Some(CaaVerdict::Forbidden) => "forbidden",
+                Some(CaaVerdict::LookupFailed) => "lookup-failed",
+                None => "timeout",
+            };
+            tracing::info!(
+                client_kid = %kid,
+                request_id = %request_id,
+                name = %name,
+                verdict,
+                "caa.checked"
+            );
+        }
+        verdicts
     }
 
     async fn handle_status(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
@@ -1508,6 +1597,13 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(None, None).expect("ca http")
+    }
+
+    fn fixture_with(
+        namespace_suffix: Option<&str>,
+        caa: Option<CaaConfig>,
+    ) -> Result<Fixture, CaHttpError> {
         let dir = tempfile::tempdir().expect("tempdir");
         let pem = dir.path().join("cosigner.pem");
         let signing = MlDsaKey::generate(MlDsaLevel::L44).expect("cosigner");
@@ -1538,16 +1634,17 @@ mod tests {
             blocked_spkis: Vec::new(),
             allowed_validation_methods: None,
             max_active_landmarks: None,
-        })
-        .expect("ca http");
+            namespace_suffix: namespace_suffix.map(str::to_owned),
+            caa,
+        })?;
         assert!(dir.path().join("ca.db").is_file());
-        Fixture {
+        Ok(Fixture {
             dir,
             app,
             ra,
             cosigner,
             operator_spki,
-        }
+        })
     }
 
     fn unix_secs() -> u64 {
@@ -1729,6 +1826,179 @@ mod tests {
         assert_ne!(problem["detail"], "rejected");
         assert!(!String::from_utf8_lossy(&body).contains("rejected"));
         assert_eq!(fixture.app.log_size().await.expect("size"), before);
+    }
+
+    /// Records every CAA query so tests can assert which names were looked up.
+    struct Recording {
+        zone: crate::MapCaaResolver,
+        queried: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CaaResolver for Recording {
+        fn query_caa<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> caa::BoxFuture<'a, Result<Vec<caa::CaaRecord>, caa::CaaError>> {
+            if let Ok(mut queried) = self.queried.lock() {
+                queried.push(name.to_owned());
+            }
+            self.zone.query_caa(name)
+        }
+    }
+
+    async fn issue_detail(fixture: &Fixture, id: &str, name: &str) -> (StatusCode, String) {
+        let request = issue_request(id, Profile::MtcTlsServer, name);
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &request),
+        )
+        .await;
+        let detail = if status == StatusCode::ACCEPTED {
+            String::new()
+        } else {
+            problem_of(&body)["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        (status, detail)
+    }
+
+    #[tokio::test]
+    async fn http_real_domain_needs_suffix_and_permitting_caa() {
+        let zone = crate::MapCaaResolver::new();
+        zone.set(
+            "arkavo.net",
+            vec![caa::CaaRecord::new(0, "issue", b"ca.arkavo.net")],
+        );
+        zone.set(
+            "deny.arkavo.net",
+            vec![caa::CaaRecord::new(0, "issue", b"letsencrypt.org")],
+        );
+        zone.set(
+            "critical.arkavo.net",
+            vec![
+                caa::CaaRecord::new(0, "issue", b"ca.arkavo.net"),
+                caa::CaaRecord::new(0x80, "tbs", b"x"),
+            ],
+        );
+        zone.fail("broken.arkavo.net", caa::CaaError::ServFail);
+        let recording = Arc::new(Recording {
+            zone,
+            queried: std::sync::Mutex::new(Vec::new()),
+        });
+        let fixture = fixture_with(
+            Some(".arkavo.net"),
+            Some(CaaConfig {
+                issuer_domain: "ca.arkavo.net".to_owned(),
+                resolver: Arc::clone(&recording) as Arc<dyn CaaResolver>,
+            }),
+        )
+        .expect("ca http");
+
+        let (status, _) = issue_detail(&fixture, "ok", "svc.arkavo.net").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(fixture.app.log_size().await.expect("size"), 1);
+        for (id, name, want) in [
+            ("deny", "x.deny.arkavo.net", "caa-forbidden"),
+            ("crit", "critical.arkavo.net", "caa-forbidden"),
+            ("fail", "a.broken.arkavo.net", "caa-lookup-failed"),
+            ("out", "example.com", "namespace"),
+            ("apex", "arkavo.net", "namespace"),
+            ("test", "mtc.example.test", "namespace"),
+        ] {
+            let (status, detail) = issue_detail(&fixture, id, name).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}");
+            assert_eq!(detail, want, "{name}");
+        }
+        assert_eq!(fixture.app.log_size().await.expect("size"), 1);
+        let queried = recording.queried.lock().expect("queried").clone();
+        // Names outside the suffix, the apex, and `.test` names are never looked up.
+        assert!(
+            queried
+                .iter()
+                .all(|name| name.ends_with("arkavo.net") || name == "net"),
+            "{queried:?}"
+        );
+        assert!(!queried.iter().any(|name| name == "example.com"));
+        assert!(!queried.iter().any(|name| name.ends_with(".test")));
+        assert!(queried.iter().any(|name| name == "svc.arkavo.net"));
+    }
+
+    #[tokio::test]
+    async fn http_test_suffix_with_caa_configured_is_unchanged_for_test_names() {
+        let fixture = fixture_with(
+            None,
+            Some(CaaConfig {
+                issuer_domain: "ca.arkavo.net".to_owned(),
+                resolver: Arc::new(crate::MapCaaResolver::new()),
+            }),
+        )
+        .expect("ca http");
+        let (status, _) = issue_detail(&fixture, "ok", "mtc.example.test").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // With CAA configured but a `.test` suffix, public names fail the namespace.
+        let (status, detail) = issue_detail(&fixture, "pub", "example.com").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(detail, "namespace");
+    }
+
+    #[test]
+    fn http_namespace_and_caa_startup_validation() {
+        let caa = || CaaConfig {
+            issuer_domain: "ca.arkavo.net".to_owned(),
+            resolver: Arc::new(crate::MapCaaResolver::new()),
+        };
+        for bad in [
+            "",
+            ".",
+            ".net",
+            "com",
+            ".*.arkavo.net",
+            "*.arkavo.net",
+            ".Arkavo.net",
+            ".arkavo.net.",
+            ".ark_avo.net",
+            ".-arkavo.net",
+            ".co.uk",
+            ".corp.local",
+            ".x.localhost",
+            "..arkavo.net",
+        ] {
+            assert!(
+                matches!(
+                    fixture_with(Some(bad), Some(caa())),
+                    Err(CaHttpError::Config(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        // A real-domain suffix without a CAA issuer is refused at startup.
+        assert!(matches!(
+            fixture_with(Some(".arkavo.net"), None),
+            Err(CaHttpError::Config(_))
+        ));
+        for bad_issuer in ["", "net", "*.arkavo.net", "CA.arkavo.net", "ca.arkavo.net."] {
+            let config = CaaConfig {
+                issuer_domain: bad_issuer.to_owned(),
+                ..caa()
+            };
+            assert!(
+                matches!(
+                    fixture_with(Some(".arkavo.net"), Some(config)),
+                    Err(CaHttpError::Config(_))
+                ),
+                "{bad_issuer:?}"
+            );
+        }
+        // Accepted forms.
+        assert!(fixture_with(Some(".arkavo.net"), Some(caa())).is_ok());
+        assert!(fixture_with(Some("arkavo.net"), Some(caa())).is_ok());
+        assert!(fixture_with(Some(".lab.test"), None).is_ok());
+        assert!(fixture_with(Some("test"), None).is_ok());
     }
 
     #[test]
