@@ -1,0 +1,1858 @@
+//! Restricted COSE API and public MTC trust endpoints.
+//!
+//! Request handlers leave a row `logged`. [`CaHttp::publish_once`] promotes rows the mirror accepts.
+
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+
+use arkavo_ca_api::envelope::verify_request;
+use arkavo_ca_api::keys::{hex_lower, pem_encode};
+use arkavo_ca_api::{
+    COSE_SIGN1_MEDIA_TYPE, EnvelopeError, IssuanceState, IssueRequest, IssueResponse, MlDsaLevel,
+    MlDsaPublicKey, Operation, PROBLEM_MEDIA_TYPE, Problem, Profile, ReplayGuard, StatusRequest,
+    StatusResponse, VerifierPolicy,
+};
+use axum::Router;
+use axum::body::Bytes;
+use axum::error_handling::HandleErrorLayer;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum_server::accept::Accept;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use coset::{CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
+use der::Encode;
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::Serialize;
+use tower::ServiceBuilder;
+use tower::limit::ConcurrencyLimitLayer;
+use tower::load_shed::LoadShedLayer;
+use tower::timeout::TimeoutLayer;
+
+use crate::mirror::MirrorClient;
+use crate::{Client, IssueError, Issuer, Signer, SignerRole};
+
+const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
+const CA_ID: &str = "32473.1001";
+const MIRROR_ID: &str = "32473.1002";
+/// Default log prefix URL used when [`CaHttpConfig::log_prefix_url`] is omitted.
+pub const DEFAULT_LOG_PREFIX: &str = "https://127.0.0.1:8700/mtc/ca/32473.1001";
+/// Domain-separation external AAD matching `mtc_rustls::TRUST_BUNDLE_AAD`.
+pub const TRUST_BUNDLE_AAD: &[u8] = b"arkavo-mtc-trust-bundle-v1";
+/// Maximum concurrent TLS connections on the restricted listener.
+pub const MAX_RESTRICTED_CONNECTIONS: usize = 64;
+/// Maximum concurrent TLS connections on the public trust listener.
+pub const MAX_PUBLIC_CONNECTIONS: usize = 128;
+
+const DEFAULT_BUNDLE_LIFETIME_SECS: u64 = 7 * 86_400;
+const RESTRICTED_BODY_LIMIT: usize = 128 * 1024;
+const PUBLIC_BODY_LIMIT: usize = 4 * 1024;
+const RESTRICTED_CONCURRENCY_LIMIT: usize = 64;
+const PUBLIC_CONCURRENCY_LIMIT: usize = 128;
+const RESTRICTED_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP1_MAX_HEADERS: usize = 32;
+const HTTP1_MAX_BUF_SIZE: usize = 32 * 1024;
+const MAX_ISSUANCE_ID_LEN: usize = 128;
+
+const MIRROR_OPERATOR: &str = "Arkavo Activity; same operator; not independent";
+const UNAUTHORIZED: &str = "urn:arkavo:ca:error:unauthorized";
+const REPLAY: &str = "urn:arkavo:ca:error:replay";
+const MALFORMED: &str = "urn:arkavo:ca:error:malformed";
+const NOT_FOUND: &str = "urn:arkavo:ca:error:not-found";
+const OVERLOADED: &str = "urn:arkavo:ca:error:overloaded";
+const TIMEOUT: &str = "urn:arkavo:ca:error:timeout";
+const INTERNAL: &str = "urn:arkavo:ca:error:internal";
+const CACHE_CONTROL_PUBLIC: &str = "public, max-age=300";
+const CACHE_CONTROL_NO_STORE: &str = "no-store";
+const X_CONTENT_TYPE_OPTIONS_NOSNIFF: &str = "nosniff";
+
+/// Why the HTTP service could not be constructed.
+#[derive(Debug, thiserror::Error)]
+pub enum CaHttpError {
+    /// The issuance log or index could not be opened.
+    #[error(transparent)]
+    Issue(#[from] IssueError),
+    /// The CA certificate or a trust anchor id could not be encoded.
+    #[error(transparent)]
+    Mtc(#[from] mtc::Error),
+    /// A configured key or origin is not usable.
+    #[error("{0}")]
+    Config(&'static str),
+}
+
+/// Inputs for [`CaHttp::open`]. The mirror key is a public key, not a [`Signer`].
+pub struct CaHttpConfig {
+    /// Issuance log directory.
+    pub log_dir: PathBuf,
+    /// SQLite index, created mode `0600`.
+    pub database: PathBuf,
+    /// CA cosigner. Signs log checkpoints and covering subtrees.
+    pub signer: Arc<dyn Signer>,
+    /// Mirror cosigner public key. Not wrapped in [`Signer`].
+    pub mirror: MlDsaPublicKey,
+    /// Registered RA COSE public key. ML-DSA-87.
+    pub client_key: MlDsaPublicKey,
+    /// Origin used in trust URLs, without a trailing slash.
+    pub public_origin: String,
+    /// Optional trust-distribution signer (`SignerRole::LogOperator`, ML-DSA-87)
+    /// used to sign `/trust/bundle.cose`.
+    pub bundle_signer: Option<Arc<dyn Signer>>,
+    /// Log prefix URL placed in the CA certificate and bundle (defaults to [`DEFAULT_LOG_PREFIX`]).
+    pub log_prefix_url: Option<String>,
+    /// Optional CA anchor validity `(not_before, not_after)` in Unix seconds.
+    pub ca_validity: Option<(u64, u64)>,
+    /// Additional infrastructure SPKI DERs (TLS leaves/roots) blocked from subscriber issuance.
+    pub blocked_spkis: Vec<Vec<u8>>,
+}
+
+/// Shared CA HTTP state. Cheap to clone.
+#[derive(Clone)]
+pub struct CaHttp {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    issuer: Arc<Mutex<Issuer>>,
+    publish_lock: Mutex<()>,
+    signer: Arc<dyn Signer>,
+    mirror: MlDsaPublicKey,
+    client: Client,
+    client_key: MlDsaPublicKey,
+    guard: ReplayGuard,
+    origin: String,
+    bundle_json: Vec<u8>,
+    bundle_cose: Option<Vec<u8>>,
+    ca_pem: String,
+}
+
+impl CaHttp {
+    /// Opens the log and index and builds the MTC trust bundle.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log, database, cosigner role, or trust material is unusable.
+    pub fn open(config: CaHttpConfig) -> Result<Self, CaHttpError> {
+        if config.signer.role() != SignerRole::CaCosigner {
+            return Err(CaHttpError::Config("signer must be the CA cosigner"));
+        }
+        if config.mirror.level() != MlDsaLevel::L44 {
+            return Err(CaHttpError::Config("mirror public key must be ML-DSA-44"));
+        }
+        if config.client_key.level() != MlDsaLevel::L87 {
+            return Err(CaHttpError::Config("RA client key must be ML-DSA-87"));
+        }
+        if let Some(bundle_signer) = &config.bundle_signer
+            && bundle_signer.role() != SignerRole::LogOperator
+        {
+            return Err(CaHttpError::Config(
+                "bundle signer must be the log operator (ML-DSA-87)",
+            ));
+        }
+        let origin = config.public_origin.trim_end_matches('/').to_owned();
+        if !origin.starts_with("https://") {
+            return Err(CaHttpError::Config("public origin must be https"));
+        }
+        let log_prefix = validate_log_prefix(
+            config
+                .log_prefix_url
+                .as_deref()
+                .unwrap_or(DEFAULT_LOG_PREFIX),
+        )?;
+        let docs = trust_documents(
+            config.signer.as_ref(),
+            &config.mirror,
+            config.bundle_signer.as_deref(),
+            &log_prefix,
+            config.ca_validity,
+        )?;
+        let mut issuer = Issuer::open(&config.log_dir, config.signer.as_ref(), &config.database)?;
+        let mut blocked = vec![
+            config.signer.public_key().spki_der(),
+            config.mirror.spki_der(),
+            config.client_key.spki_der(),
+        ];
+        if let Some(bundle_signer) = &config.bundle_signer {
+            blocked.push(bundle_signer.public_key().spki_der());
+        }
+        blocked.extend(config.blocked_spkis);
+        issuer.block_spkis(blocked);
+        let client = Client {
+            kid: config.client_key.key_id(),
+            profiles: vec![Profile::MtcTlsServer],
+            namespace_suffix: ".test".to_owned(),
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                issuer: Arc::new(Mutex::new(issuer)),
+                publish_lock: Mutex::new(()),
+                signer: config.signer,
+                mirror: config.mirror,
+                client,
+                client_key: config.client_key,
+                guard: ReplayGuard::default(),
+                origin,
+                bundle_json: docs.bundle_json,
+                bundle_cose: docs.bundle_cose,
+                ca_pem: docs.ca_pem,
+            }),
+        })
+    }
+
+    /// Entries currently in the issuance log.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the issuance log cannot be read.
+    pub async fn log_size(&self) -> Result<u64, IssueError> {
+        let issuer = self.inner.issuer.lock().await;
+        Ok(issuer.log().size())
+    }
+
+    /// One mirror handshake. Releases the issuer lock across network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mirror error. A failure leaves rows `logged`.
+    pub async fn publish_once(
+        &self,
+        mirror_url: &str,
+        mirror_root: Option<&str>,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        let _publish = self.inner.publish_lock.lock().await;
+        crate::mirror::publish_locked(
+            &self.inner.issuer,
+            self.inner.signer.as_ref(),
+            &self.inner.mirror,
+            mirror_url,
+            mirror_root,
+        )
+        .await
+    }
+
+    /// One mirror handshake reusing a pre-built [`MirrorClient`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the mirror error. A failure leaves rows `logged`.
+    pub async fn publish_with_client(
+        &self,
+        client: &MirrorClient,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        let _publish = self.inner.publish_lock.lock().await;
+        crate::mirror::publish_locked_with_client(
+            &self.inner.issuer,
+            self.inner.signer.as_ref(),
+            &self.inner.mirror,
+            client,
+        )
+        .await
+    }
+}
+
+/// Applies HTTP/1.1-only enforcement and header/buffer limits to an `axum-server` instance.
+///
+/// Must be called after any `.map(...)` acceptor wrapping because
+/// `axum_server::Server::map` resets `http_version`.
+pub fn configure_http1_server<A: axum_server::Address, Acc>(
+    server: axum_server::Server<A, Acc>,
+) -> axum_server::Server<A, Acc> {
+    let mut server = server.http1_only();
+    server
+        .http_builder()
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+        .keep_alive(true)
+        .max_headers(HTTP1_MAX_HEADERS)
+        .max_buf_size(HTTP1_MAX_BUF_SIZE);
+    server
+}
+
+/// Wraps an `axum-server` instance with [`BoundedAcceptor`] and HTTP/1.1-only timeouts/limits.
+pub fn hardened_server<A: axum_server::Address, Acc>(
+    server: axum_server::Server<A, Acc>,
+    max_connections: usize,
+) -> axum_server::Server<A, BoundedAcceptor<Acc>> {
+    configure_http1_server(server.map(|acceptor| BoundedAcceptor::new(acceptor, max_connections)))
+}
+
+/// Stream wrapper that holds a connection semaphore permit until dropped.
+pub struct PermittedStream<S> {
+    inner: S,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PermittedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PermittedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Acceptor wrapper enforcing a hard concurrent-connection cap and TLS
+/// handshake timeout so unauthenticated connection floods or Slowloris
+/// ClientHellos cannot exhaust file descriptors or starve issuance.
+#[derive(Clone)]
+pub struct BoundedAcceptor<A> {
+    inner: A,
+    permits: Arc<Semaphore>,
+    handshake_timeout: Duration,
+}
+
+impl<A> BoundedAcceptor<A> {
+    /// Wraps `inner` with a maximum concurrent connection count and default handshake timeout.
+    pub fn new(inner: A, max_connections: usize) -> Self {
+        Self {
+            inner,
+            permits: Arc::new(Semaphore::new(max_connections)),
+            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
+impl<I, S, A> Accept<I, S> for BoundedAcceptor<A>
+where
+    A: Accept<I, S> + Clone + Send + Sync + 'static,
+    A::Stream: Send + Unpin + 'static,
+    A::Service: Send + 'static,
+    A::Future: Send + 'static,
+    I: Send + 'static,
+    S: Send + 'static,
+{
+    type Stream = PermittedStream<A::Stream>;
+    type Service = A::Service;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let inner = self.inner.clone();
+        let permits = Arc::clone(&self.permits);
+        let timeout = self.handshake_timeout;
+        Box::pin(async move {
+            let Ok(permit) = permits.try_acquire_owned() else {
+                return Err(io::Error::other("connection limit exceeded"));
+            };
+            match tokio::time::timeout(timeout, inner.accept(stream, service)).await {
+                Ok(Ok((tls_stream, svc))) => Ok((
+                    PermittedStream {
+                        inner: tls_stream,
+                        _permit: permit,
+                    },
+                    svc,
+                )),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tls handshake timed out",
+                )),
+            }
+        })
+    }
+}
+
+/// `POST /v1/issue` and `/v1/issue/status`.
+pub fn restricted_router(state: CaHttp) -> Router {
+    Router::new()
+        .route("/v1/issue", post(issue))
+        .route("/v1/issue/status", post(issue_status))
+        .layer(DefaultBodyLimit::max(RESTRICTED_BODY_LIMIT))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(middleware_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(RESTRICTED_CONCURRENCY_LIMIT))
+                .layer(TimeoutLayer::new(RESTRICTED_REQUEST_TIMEOUT)),
+        )
+        .with_state(state)
+}
+
+/// Public MTC trust routes.
+pub fn public_router(state: CaHttp) -> Router {
+    Router::new()
+        .route("/trust", get(trust_index))
+        .route("/trust/bundle.json", get(trust_bundle))
+        .route("/trust/bundle.cose", get(trust_bundle_cose))
+        .route("/trust/mtc-ca-1001.pem", get(ca_pem))
+        .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(middleware_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(PUBLIC_CONCURRENCY_LIMIT))
+                .layer(TimeoutLayer::new(PUBLIC_REQUEST_TIMEOUT)),
+        )
+        .with_state(state)
+}
+
+async fn middleware_error(err: tower::BoxError) -> axum::response::Response {
+    if err.is::<tower::timeout::error::Elapsed>() {
+        problem(StatusCode::REQUEST_TIMEOUT, TIMEOUT, Some("timeout"))
+    } else if err.is::<tower::load_shed::error::Overloaded>() {
+        problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            OVERLOADED,
+            Some("overloaded"),
+        )
+    } else {
+        problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None)
+    }
+}
+
+async fn issue(
+    State(state): State<CaHttp>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    state.handle_issue(&headers, &body).await
+}
+
+async fn issue_status(
+    State(state): State<CaHttp>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    state.handle_status(&headers, &body).await
+}
+
+async fn trust_index(State(state): State<CaHttp>) -> axum::response::Response {
+    let origin = &state.inner.origin;
+    let signed_bundle_url = state
+        .inner
+        .bundle_cose
+        .as_ref()
+        .map(|_| format!("{origin}/trust/bundle.cose"));
+    public_json_response(
+        StatusCode::OK,
+        &TrustIndex {
+            bundle_url: format!("{origin}/trust/bundle.json"),
+            signed_bundle_url,
+            ca_certificate_url: format!("{origin}/trust/mtc-ca-1001.pem"),
+        },
+    )
+}
+
+async fn trust_bundle(State(state): State<CaHttp>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        state.inner.bundle_json.clone(),
+    )
+        .into_response()
+}
+
+async fn trust_bundle_cose(State(state): State<CaHttp>) -> axum::response::Response {
+    let Some(cose) = &state.inner.bundle_cose else {
+        return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(COSE_SIGN1_MEDIA_TYPE),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        cose.clone(),
+    )
+        .into_response()
+}
+
+async fn ca_pem(State(state): State<CaHttp>) -> axum::response::Response {
+    pem_response(&state.inner.ca_pem)
+}
+
+impl CaHttp {
+    async fn handle_issue(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
+        let verified = match self.verify(headers, body, Operation::Issue) {
+            Ok(verified) => verified,
+            Err(response) => return response,
+        };
+        let req_hash = hex_lower(&verified.request_sha256);
+        let request = match verified.body::<IssueRequest>() {
+            Ok(request) => request,
+            Err(_) => {
+                tracing::warn!(
+                    client_kid = %verified.kid,
+                    request_sha256 = %req_hash,
+                    "issuance.malformed"
+                );
+                return problem(StatusCode::BAD_REQUEST, MALFORMED, Some("malformed"));
+            }
+        };
+        let now = match unix_now() {
+            Ok(now) => now,
+            Err(response) => {
+                tracing::error!(
+                    op = "issue",
+                    client_kid = %verified.kid,
+                    request_sha256 = %req_hash,
+                    "issuance.error"
+                );
+                return response;
+            }
+        };
+        let request_id = request.request_id.clone();
+        let client = self.inner.client.clone();
+        let kid = verified.kid.clone();
+        let mut guard = Arc::clone(&self.inner.issuer).lock_owned().await;
+        let result =
+            tokio::task::spawn_blocking(move || guard.issue(&client, &kid, &request, now)).await;
+        let logged = match result {
+            Ok(Ok(logged)) => logged,
+            Ok(Err(err)) => {
+                return issue_problem("issue", &verified.kid, &request_id, &req_hash, &err);
+            }
+            Err(_) => {
+                tracing::error!(
+                    op = "issue",
+                    client_kid = %verified.kid,
+                    request_id = %request_id,
+                    request_sha256 = %req_hash,
+                    "issuance.error"
+                );
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+            }
+        };
+        tracing::info!(
+            client_kid = %verified.kid,
+            request_id = %request_id,
+            issuance_id = %logged.issuance_id,
+            serial = %logged.serial,
+            log_index = logged.index,
+            request_sha256 = %req_hash,
+            "issuance.logged"
+        );
+        json_response(
+            StatusCode::ACCEPTED,
+            &IssueResponse {
+                issuance_id: logged.issuance_id,
+                state: logged.state,
+                serial: logged.serial,
+                log_number: Some(logged.log_number),
+                index: Some(logged.index),
+                retry_after: 1,
+            },
+        )
+    }
+
+    async fn handle_status(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
+        let verified = match self.verify(headers, body, Operation::IssueStatus) {
+            Ok(verified) => verified,
+            Err(response) => return response,
+        };
+        let req_hash = hex_lower(&verified.request_sha256);
+        let request = match verified.body::<StatusRequest>() {
+            Ok(request) => request,
+            Err(_) => {
+                tracing::warn!(
+                    client_kid = %verified.kid,
+                    request_sha256 = %req_hash,
+                    "issuance.status.malformed"
+                );
+                return problem(StatusCode::BAD_REQUEST, MALFORMED, Some("malformed"));
+            }
+        };
+        if request.issuance_id.is_empty() || request.issuance_id.len() > MAX_ISSUANCE_ID_LEN {
+            return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
+        }
+        let issuance_id = request.issuance_id.clone();
+        let kid = verified.kid.clone();
+        let guard = Arc::clone(&self.inner.issuer).lock_owned().await;
+        let result =
+            tokio::task::spawn_blocking(move || guard.status_for_client(&kid, &issuance_id)).await;
+        let record = match result {
+            Ok(Ok(record)) => record,
+            Ok(Err(err)) => {
+                return issue_problem(
+                    "issue-status",
+                    &verified.kid,
+                    &request.issuance_id,
+                    &req_hash,
+                    &err,
+                );
+            }
+            Err(_) => {
+                tracing::error!(
+                    op = "issue-status",
+                    client_kid = %verified.kid,
+                    issuance_id = %request.issuance_id,
+                    request_sha256 = %req_hash,
+                    "issuance.error"
+                );
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+            }
+        };
+        if record.state == IssuanceState::Rejected {
+            return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
+        }
+        let certificate_pem = if record.state == IssuanceState::Issued {
+            record.certificate_pem
+        } else {
+            None
+        };
+        json_response(
+            StatusCode::OK,
+            &StatusResponse {
+                state: record.state,
+                serial: record.serial,
+                certificate_pem,
+                landmark_certificate_pem: None,
+                not_before: Some(record.not_before),
+                not_after: Some(record.not_after),
+                detail: None,
+            },
+        )
+    }
+
+    fn verify(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+        op: Operation,
+    ) -> Result<arkavo_ca_api::VerifiedRequest, axum::response::Response> {
+        let op_name = operation_name(op);
+        if !is_cose(headers) {
+            tracing::warn!(op = op_name, reason = "content-type", "auth.failed");
+            return Err(problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None));
+        }
+        let now = unix_now()?;
+        let key = &self.inner.client_key;
+        verify_request(
+            body,
+            |kid| {
+                if kid == key.key_id() {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            },
+            &VerifierPolicy::new(AUDIENCE),
+            &self.inner.guard,
+            op,
+            now,
+        )
+        .map_err(|err| envelope_problem(op_name, &err))
+    }
+
+    #[cfg(test)]
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, Issuer> {
+        self.inner.issuer.lock().await
+    }
+}
+
+fn operation_name(op: Operation) -> &'static str {
+    match op {
+        Operation::Issue => "issue",
+        Operation::IssueStatus => "issue-status",
+    }
+}
+
+fn is_cose(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        == Some(COSE_SIGN1_MEDIA_TYPE)
+}
+
+fn unix_now() -> Result<u64, axum::response::Response> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None))?;
+    if secs == 0 {
+        return Err(problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None));
+    }
+    Ok(secs)
+}
+
+fn envelope_problem(op: &str, err: &EnvelopeError) -> axum::response::Response {
+    match err {
+        EnvelopeError::Replay => {
+            tracing::warn!(op = op, "auth.replay");
+            problem(StatusCode::UNAUTHORIZED, REPLAY, Some("replay"))
+        }
+        EnvelopeError::Malformed(reason) => {
+            tracing::warn!(op = op, reason = *reason, "auth.failed");
+            problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
+        }
+        EnvelopeError::UnknownKey => {
+            tracing::warn!(op = op, reason = "unknown-key", "auth.failed");
+            problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
+        }
+        EnvelopeError::BadSignature => {
+            tracing::warn!(op = op, reason = "bad-signature", "auth.failed");
+            problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
+        }
+        EnvelopeError::Rejected(reason) => {
+            tracing::warn!(op = op, reason = *reason, "auth.failed");
+            problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
+        }
+        EnvelopeError::Key(_) => {
+            tracing::warn!(op = op, reason = "key", "auth.failed");
+            problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
+        }
+    }
+}
+
+fn issue_problem(
+    op: &str,
+    client_kid: &str,
+    request_id: &str,
+    request_sha256: &str,
+    err: &IssueError,
+) -> axum::response::Response {
+    match err {
+        IssueError::Policy { .. } => {
+            tracing::warn!(
+                client_kid = client_kid,
+                request_id = request_id,
+                request_sha256 = request_sha256,
+                problem_type = err.problem_type(),
+                reason = err.detail().unwrap_or("policy"),
+                "issuance.rejected"
+            );
+        }
+        IssueError::Conflict => {
+            tracing::warn!(
+                client_kid = client_kid,
+                request_id = request_id,
+                request_sha256 = request_sha256,
+                "issuance.conflict"
+            );
+        }
+        IssueError::NotFound => {}
+        IssueError::Encoding | IssueError::Log(_) | IssueError::Sqlite(_) | IssueError::Io(_) => {
+            tracing::error!(
+                op = op,
+                client_kid = client_kid,
+                request_id = request_id,
+                request_sha256 = request_sha256,
+                error = %err,
+                "issuance.error"
+            );
+        }
+    }
+    let status =
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    problem(status, err.problem_type(), err.detail())
+}
+
+fn problem(status: StatusCode, kind: &str, detail: Option<&str>) -> axum::response::Response {
+    let body = Problem {
+        kind: kind.to_owned(),
+        title: problem_title(status).to_owned(),
+        status: status.as_u16(),
+        detail: detail.map(str::to_owned),
+    };
+    match serde_json::to_vec(&body) {
+        Ok(bytes) => (
+            status,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(PROBLEM_MEDIA_TYPE),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn problem_title(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "Malformed",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+fn json_response(status: StatusCode, body: &impl Serialize) -> axum::response::Response {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => (
+            status,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+    }
+}
+
+fn public_json_response(status: StatusCode, body: &impl Serialize) -> axum::response::Response {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => (
+            status,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+    }
+}
+
+fn pem_response(pem: &str) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-pem-file"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        pem.as_bytes().to_vec(),
+    )
+        .into_response()
+}
+
+fn validate_log_prefix(url: &str) -> Result<String, CaHttpError> {
+    if url.is_empty() || url != url.trim() || !url.starts_with("https://") {
+        return Err(CaHttpError::Config("log prefix url must be https"));
+    }
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| CaHttpError::Config("invalid log prefix url"))?;
+    if parsed.scheme() != "https"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return Err(CaHttpError::Config("invalid log prefix url"));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+struct TrustDocuments {
+    bundle_json: Vec<u8>,
+    bundle_cose: Option<Vec<u8>>,
+    ca_pem: String,
+}
+
+fn trust_documents(
+    signer: &dyn Signer,
+    mirror: &MlDsaPublicKey,
+    bundle_signer: Option<&dyn Signer>,
+    log_prefix: &str,
+    ca_validity: Option<(u64, u64)>,
+) -> Result<TrustDocuments, CaHttpError> {
+    let spki = mtc::ml_dsa_spki(mtc::MlDsaLevel::L44, signer.public_key().raw())?;
+    let built = spki
+        .to_der()
+        .map_err(|_| CaHttpError::Config("cosigner spki"))?;
+    if built != signer.public_key().spki_der() {
+        return Err(CaHttpError::Config("cosigner spki mismatch"));
+    }
+    let (not_before, not_after) = match ca_validity {
+        Some((nb, na)) => {
+            if nb == 0 || nb >= na {
+                return Err(CaHttpError::Config("ca validity window"));
+            }
+            (unix_cert_time(nb)?, unix_cert_time(na)?)
+        }
+        None => (cert_time(2026)?, cert_time(2036)?),
+    };
+    let certificate = mtc::CaCertificate {
+        serial: vec![1],
+        id: mtc::TrustAnchorId::from_dotted(CA_ID)?,
+        not_before,
+        not_after,
+        spki,
+        min_serial: mtc::MIN_SERIAL,
+        max_serial: mtc::MAX_SERIAL,
+        prefix_urls: vec![log_prefix.to_owned()],
+    };
+    let pem = pem_encode("CERTIFICATE", &certificate.to_der()?);
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| CaHttpError::Config("system clock"))?;
+    if issued_at == 0 {
+        return Err(CaHttpError::Config("system clock"));
+    }
+    let expires_at = issued_at
+        .checked_add(DEFAULT_BUNDLE_LIFETIME_SECS)
+        .ok_or(CaHttpError::Config("bundle expiry"))?;
+    let bundle = BundleDocument {
+        version: 1,
+        sequence: 1,
+        issued_at,
+        expires_at,
+        mtc_cas: vec![BundleCa {
+            ca_id: CA_ID.to_owned(),
+            hash: "sha256".to_owned(),
+            ca_certificate_pem: pem.clone(),
+            log_prefix_urls: vec![log_prefix.to_owned()],
+            cosigners: vec![
+                BundleCosigner {
+                    id: CA_ID.to_owned(),
+                    role: "ca".to_owned(),
+                    algorithm: MlDsaLevel::L44.name().to_owned(),
+                    public_key_spki_b64: STANDARD.encode(built),
+                    operator: None,
+                },
+                BundleCosigner {
+                    id: MIRROR_ID.to_owned(),
+                    role: "mirror".to_owned(),
+                    algorithm: MlDsaLevel::L44.name().to_owned(),
+                    public_key_spki_b64: STANDARD.encode(mirror.spki_der()),
+                    operator: Some(MIRROR_OPERATOR.to_owned()),
+                },
+            ],
+            policy: BundlePolicy {
+                require: vec![CA_ID.to_owned()],
+                quorum: BundleQuorum {
+                    min: 1,
+                    of: vec![MIRROR_ID.to_owned()],
+                },
+            },
+            revoked_ranges: vec![
+                ["0".to_owned(), "281474976710656".to_owned()],
+                [
+                    "1688849860263936".to_owned(),
+                    "18446744073709551616".to_owned(),
+                ],
+            ],
+        }],
+    };
+    let json = serde_json::to_vec(&bundle).map_err(|_| CaHttpError::Config("bundle json"))?;
+    let cose = match bundle_signer {
+        Some(signer) => Some(sign_bundle(signer, &json)?),
+        None => None,
+    };
+    Ok(TrustDocuments {
+        bundle_json: json,
+        bundle_cose: cose,
+        ca_pem: pem,
+    })
+}
+
+fn sign_bundle(signer: &dyn Signer, bundle_json: &[u8]) -> Result<Vec<u8>, CaHttpError> {
+    if signer.role() != SignerRole::LogOperator || signer.public_key().level() != MlDsaLevel::L87 {
+        return Err(CaHttpError::Config("bundle signer must be ML-DSA-87"));
+    }
+    let protected = HeaderBuilder::new()
+        .algorithm(iana::Algorithm::ML_DSA_87)
+        .key_id(signer.public_key().key_id().into_bytes())
+        .content_type("application/json".to_owned())
+        .build();
+    let sign1 = CoseSign1Builder::new()
+        .protected(protected)
+        .payload(bundle_json.to_vec())
+        .try_create_signature(TRUST_BUNDLE_AAD, |tbs| {
+            signer
+                .sign(tbs)
+                .map_err(|_| CaHttpError::Config("bundle sign"))
+        })?
+        .build();
+    sign1
+        .to_tagged_vec()
+        .map_err(|_| CaHttpError::Config("bundle cose"))
+}
+
+fn cert_time(year: u16) -> Result<x509_cert::time::Time, CaHttpError> {
+    let date =
+        der::DateTime::new(year, 1, 1, 0, 0, 0).map_err(|_| CaHttpError::Config("ca time"))?;
+    Ok(x509_cert::time::Time::from(date))
+}
+
+fn unix_cert_time(unix: u64) -> Result<x509_cert::time::Time, CaHttpError> {
+    let date = der::DateTime::from_unix_duration(Duration::from_secs(unix))
+        .map_err(|_| CaHttpError::Config("ca time"))?;
+    Ok(x509_cert::time::Time::from(date))
+}
+
+#[derive(Serialize)]
+struct TrustIndex {
+    bundle_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_bundle_url: Option<String>,
+    ca_certificate_url: String,
+}
+
+#[derive(Serialize)]
+struct BundleDocument {
+    version: u32,
+    sequence: u64,
+    issued_at: u64,
+    expires_at: u64,
+    mtc_cas: Vec<BundleCa>,
+}
+
+#[derive(Serialize)]
+struct BundleCa {
+    ca_id: String,
+    hash: String,
+    ca_certificate_pem: String,
+    log_prefix_urls: Vec<String>,
+    cosigners: Vec<BundleCosigner>,
+    policy: BundlePolicy,
+    revoked_ranges: Vec<[String; 2]>,
+}
+
+#[derive(Serialize)]
+struct BundleCosigner {
+    id: String,
+    role: String,
+    algorithm: String,
+    public_key_spki_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operator: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BundlePolicy {
+    require: Vec<String>,
+    quorum: BundleQuorum,
+}
+
+#[derive(Serialize)]
+struct BundleQuorum {
+    min: u32,
+    of: Vec<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use arkavo_ca_api::envelope::sign_request;
+    use arkavo_ca_api::keys::MlDsaKey;
+    use arkavo_ca_api::pqtls::{client_config, root_store, server_config};
+    use arkavo_ca_api::{Identifier, Profile, StatusRequest, Validation, ValidityHint};
+    use axum::body::Body;
+    use axum_server::tls_rustls::RustlsConfig;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use http::{HeaderMap, Request, StatusCode};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, PKCS_ML_DSA_87,
+    };
+    use rustls::ClientConfig;
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{SignerRole, SoftwareSigner};
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        app: CaHttp,
+        ra: MlDsaKey,
+        cosigner: MlDsaPublicKey,
+        operator_spki: Vec<u8>,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pem = dir.path().join("cosigner.pem");
+        let signing = MlDsaKey::generate(MlDsaLevel::L44).expect("cosigner");
+        signing.write_pem_file(&pem).expect("write cosigner");
+        let signer = SoftwareSigner::open(SignerRole::CaCosigner, &pem).expect("open cosigner");
+        let cosigner = signer.public_key().clone();
+        let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("mirror")
+            .public_key()
+            .clone();
+        let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+        let op_pem = dir.path().join("operator.pem");
+        let op_key = MlDsaKey::generate(MlDsaLevel::L87).expect("operator");
+        let operator_spki = op_key.public_key().spki_der();
+        op_key.write_pem_file(&op_pem).expect("write operator");
+        let bundle_signer =
+            SoftwareSigner::open(SignerRole::LogOperator, &op_pem).expect("open operator");
+        let app = CaHttp::open(CaHttpConfig {
+            log_dir: dir.path().join("log"),
+            database: dir.path().join("ca.db"),
+            signer: Arc::new(signer),
+            mirror,
+            client_key: ra.public_key().clone(),
+            public_origin: "https://127.0.0.1:8443".to_owned(),
+            bundle_signer: Some(Arc::new(bundle_signer)),
+            log_prefix_url: None,
+            ca_validity: None,
+            blocked_spkis: Vec::new(),
+        })
+        .expect("ca http");
+        assert!(dir.path().join("ca.db").is_file());
+        Fixture {
+            dir,
+            app,
+            ra,
+            cosigner,
+            operator_spki,
+        }
+    }
+
+    fn unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+    }
+
+    fn csr_b64(names: &[&str]) -> String {
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("ml-dsa-65");
+        let owned: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let params = CertificateParams::new(owned).expect("params");
+        let csr = params.serialize_request(&key).expect("csr");
+        URL_SAFE_NO_PAD.encode(csr.der())
+    }
+
+    fn issue_request(id: &str, profile: Profile, name: &str) -> IssueRequest {
+        let now = unix_secs();
+        IssueRequest {
+            request_id: id.to_owned(),
+            profile,
+            csr: csr_b64(&[name]),
+            identifiers: vec![Identifier {
+                kind: "dns".to_owned(),
+                value: name.to_owned(),
+                validation: Validation {
+                    method: "http-01".to_owned(),
+                    validated_at: now,
+                },
+            }],
+            validity_hint: ValidityHint::default(),
+        }
+    }
+
+    fn cose(key: &MlDsaKey, op: Operation, body: &impl serde::Serialize) -> Vec<u8> {
+        sign_request(key, "ra", AUDIENCE, op, body, unix_secs()).expect("sign")
+    }
+
+    async fn oneshot(
+        router: Router,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let request = builder.body(Body::from(body)).expect("request");
+        let response = router.oneshot(request).await.expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("body");
+        (status, headers, bytes)
+    }
+
+    fn content_type(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    fn problem_of(bytes: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(bytes).expect("problem")
+    }
+
+    #[tokio::test]
+    async fn http_unregistered_cose_key_is_unauthorized() {
+        let fixture = fixture();
+        let stranger = MlDsaKey::generate(MlDsaLevel::L87).expect("stranger");
+        let request = issue_request("req-stranger", Profile::MtcTlsServer, "mtc.example.test");
+        let (status, headers, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&stranger, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(content_type(&headers), Some(PROBLEM_MEDIA_TYPE));
+        let problem = problem_of(&body);
+        assert_eq!(problem["type"], UNAUTHORIZED);
+        assert!(
+            !body
+                .windows(request.csr.len())
+                .any(|window| window == request.csr.as_bytes())
+        );
+        assert_eq!(fixture.app.log_size().await.expect("size"), 0);
+    }
+
+    #[tokio::test]
+    async fn http_mtc_issue_is_logged_without_pem() {
+        let fixture = fixture();
+        let request = issue_request("req-ok", Profile::MtcTlsServer, "mtc.example.test");
+        let (status, headers, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(content_type(&headers), Some("application/json"));
+        let issued: serde_json::Value = serde_json::from_slice(&body).expect("issue");
+        assert_eq!(issued["state"], "logged");
+        assert_eq!(issued["retry_after"], 1);
+        assert!(issued.get("certificate_pem").is_none());
+        assert!(
+            issued["serial"]
+                .as_str()
+                .is_some_and(|serial| serial.starts_with("0x"))
+        );
+        let issuance_id = issued["issuance_id"].as_str().expect("id").to_owned();
+        let status_body = StatusRequest { issuance_id };
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue/status",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::IssueStatus, &status_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let polled: serde_json::Value = serde_json::from_slice(&body).expect("status");
+        assert_eq!(polled["state"], "logged");
+        assert_eq!(polled["serial"], issued["serial"]);
+        assert!(polled.get("certificate_pem").is_none());
+        assert!(
+            !body
+                .windows(request.csr.len())
+                .any(|window| window == request.csr.as_bytes())
+        );
+        assert_eq!(fixture.app.log_size().await.expect("size"), 1);
+    }
+
+    #[tokio::test]
+    async fn http_example_com_is_caa_unsupported_and_unknown_status_is_404() {
+        let fixture = fixture();
+        let before = fixture.app.log_size().await.expect("size");
+        let request = issue_request("req-com", Profile::MtcTlsServer, "example.com");
+        let (status, headers, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(content_type(&headers), Some(PROBLEM_MEDIA_TYPE));
+        let problem = problem_of(&body);
+        assert_eq!(problem["type"], "urn:arkavo:ca:error:policy");
+        assert_eq!(problem["detail"], "caa-unsupported");
+        assert!(
+            !body
+                .windows(request.csr.len())
+                .any(|window| window == request.csr.as_bytes())
+        );
+        let status_body = StatusRequest {
+            issuance_id: "fresh-after-403".to_owned(),
+        };
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue/status",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::IssueStatus, &status_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let problem = problem_of(&body);
+        assert_eq!(problem["type"], NOT_FOUND);
+        assert_ne!(problem["detail"], "rejected");
+        assert!(!String::from_utf8_lossy(&body).contains("rejected"));
+        assert_eq!(fixture.app.log_size().await.expect("size"), before);
+    }
+
+    #[test]
+    fn policy_rejection_logs_issuance_rejected() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Capture::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let policy_resp = issue_problem(
+                "issue",
+                "kid-1",
+                "req-1",
+                "deadbeef",
+                &IssueError::Policy {
+                    detail: "caa-unsupported",
+                },
+            );
+            assert_eq!(policy_resp.status(), StatusCode::FORBIDDEN);
+            let conflict_resp =
+                issue_problem("issue", "kid-1", "req-2", "cafebabe", &IssueError::Conflict);
+            assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+            let auth_resp = envelope_problem("issue", &EnvelopeError::BadSignature);
+            assert_eq!(auth_resp.status(), StatusCode::UNAUTHORIZED);
+            let replay_resp = envelope_problem("issue", &EnvelopeError::Replay);
+            assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+        });
+        let logged = String::from_utf8(
+            buf.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("utf8");
+        assert_eq!(logged.matches("issuance.rejected").count(), 1, "{logged}");
+        assert_eq!(logged.matches("issuance.conflict").count(), 1, "{logged}");
+        assert_eq!(logged.matches("auth.failed").count(), 1, "{logged}");
+        assert_eq!(logged.matches("auth.replay").count(), 1, "{logged}");
+        assert!(logged.contains("caa-unsupported"), "{logged}");
+        assert!(logged.contains("deadbeef"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn http_trust_bundle_and_index_are_mtc_only() {
+        let fixture = fixture();
+        let (status, headers, body) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/bundle.json",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(CACHE_CONTROL_PUBLIC)
+        );
+        let bundle: serde_json::Value = serde_json::from_slice(&body).expect("bundle");
+        assert_eq!(bundle["version"], 1);
+        assert_eq!(bundle["sequence"], 1);
+        assert!(bundle["issued_at"].as_u64().is_some_and(|v| v > 0));
+        assert!(
+            bundle["expires_at"]
+                .as_u64()
+                .is_some_and(|v| v > bundle["issued_at"].as_u64().unwrap_or(0))
+        );
+        assert!(bundle.get("x509_roots_pem").is_none());
+        let ca = &bundle["mtc_cas"][0];
+        assert_eq!(ca["ca_id"], CA_ID);
+        assert_eq!(ca["hash"], "sha256");
+        assert_eq!(ca["log_prefix_urls"], serde_json::json!([DEFAULT_LOG_PREFIX]));
+        assert!(ca.get("crl_urls").is_none());
+        assert_eq!(
+            ca["revoked_ranges"],
+            serde_json::json!([
+                ["0", "281474976710656"],
+                ["1688849860263936", "18446744073709551616"]
+            ])
+        );
+        assert_eq!(ca["policy"]["require"], serde_json::json!([CA_ID]));
+        assert_eq!(ca["policy"]["quorum"]["min"], 1);
+        assert_eq!(ca["policy"]["quorum"]["of"], serde_json::json!([MIRROR_ID]));
+        assert_eq!(ca["cosigners"][0]["role"], "ca");
+        assert_eq!(ca["cosigners"][0]["algorithm"], "ML-DSA-44");
+        assert!(ca["cosigners"][0].get("operator").is_none());
+        assert_eq!(ca["cosigners"][1]["role"], "mirror");
+        assert_eq!(ca["cosigners"][1]["id"], MIRROR_ID);
+        assert_eq!(ca["cosigners"][1]["operator"], MIRROR_OPERATOR);
+        let ca_spki = STANDARD
+            .decode(
+                ca["cosigners"][0]["public_key_spki_b64"]
+                    .as_str()
+                    .expect("spki"),
+            )
+            .expect("b64");
+        assert_eq!(ca_spki, fixture.cosigner.spki_der());
+        let mirror = MlDsaPublicKey::from_spki_der(
+            &STANDARD
+                .decode(
+                    ca["cosigners"][1]["public_key_spki_b64"]
+                        .as_str()
+                        .expect("mirror"),
+                )
+                .expect("mirror b64"),
+        )
+        .expect("mirror key");
+        assert_eq!(mirror.level(), MlDsaLevel::L44);
+        assert_ne!(mirror.spki_der(), fixture.cosigner.spki_der());
+        let (status, _, pem) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/mtc-ca-1001.pem",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            pem,
+            ca["ca_certificate_pem"].as_str().expect("pem").as_bytes()
+        );
+        let (status, _, index) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let index: serde_json::Value = serde_json::from_slice(&index).expect("index");
+        assert_eq!(
+            index["bundle_url"],
+            "https://127.0.0.1:8443/trust/bundle.json"
+        );
+        assert_eq!(
+            index["signed_bundle_url"],
+            "https://127.0.0.1:8443/trust/bundle.cose"
+        );
+        let (status, cose_headers, cose_bytes) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/bundle.cose",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type(&cose_headers), Some(COSE_SIGN1_MEDIA_TYPE));
+        assert!(!cose_bytes.is_empty());
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(unix_secs()));
+        let verifier = mtc_rustls::MtcServerVerifier::from_signed_bundle(
+            &cose_bytes,
+            &fixture.operator_spki,
+            1,
+            now,
+        )
+        .expect("signed bundle verifies in mtc-rustls");
+        assert_eq!(verifier.bundle_sequence(), Some(1));
+        assert_eq!(
+            index["ca_certificate_url"],
+            "https://127.0.0.1:8443/trust/mtc-ca-1001.pem"
+        );
+        assert!(index.get("x509_roots_url").is_none());
+        assert!(index.get("mtc_crl_url").is_none());
+        for removed in ["/trust/x509-roots.pem", "/crl/mtc-1001.crl", "/ocsp"] {
+            let (status, _, _) = oneshot(
+                public_router(fixture.app.clone()),
+                "GET",
+                removed,
+                None,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{removed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_idempotent_issue_replay_preserves_issued_state() {
+        let fixture = fixture();
+        let request = issue_request("req-replay", Profile::MtcTlsServer, "replay.example.test");
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let first: serde_json::Value = serde_json::from_slice(&body).expect("first");
+        let id = first["issuance_id"].as_str().expect("id");
+        fixture
+            .app
+            .lock()
+            .await
+            .mark_issued(id, "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
+            .expect("mark issued");
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let second: serde_json::Value = serde_json::from_slice(&body).expect("second");
+        assert_eq!(second["state"], "issued");
+    }
+
+    struct IssuedLeaf {
+        cert: rcgen::Certificate,
+        key: KeyPair,
+    }
+
+    fn test_time() -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    fn root_issuer(
+        cn: &str,
+        now: time::OffsetDateTime,
+    ) -> rcgen::CertifiedIssuer<'static, KeyPair> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("root params");
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.not_before = now - time::Duration::minutes(1);
+        params.not_after = now + time::Duration::days(2);
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("root key");
+        rcgen::CertifiedIssuer::self_signed(params, key).expect("root")
+    }
+
+    fn leaf(
+        cn: &str,
+        issuer: &rcgen::CertifiedIssuer<'_, KeyPair>,
+        eku: ExtendedKeyUsagePurpose,
+        sans: &[&str],
+        now: time::OffsetDateTime,
+    ) -> IssuedLeaf {
+        let names: Vec<String> = sans.iter().map(|name| (*name).to_owned()).collect();
+        let mut params = CertificateParams::new(names).expect("leaf params");
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![eku];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = now - time::Duration::minutes(1);
+        params.not_after = now + time::Duration::days(2);
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("leaf key");
+        let cert = params.signed_by(&key, issuer).expect("leaf");
+        IssuedLeaf { cert, key }
+    }
+
+    fn cert_der(cert: &rcgen::Certificate) -> CertificateDer<'static> {
+        CertificateDer::from(cert.der().to_vec())
+    }
+
+    fn key_der(key: &KeyPair) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))
+    }
+
+    struct TlsGuard {
+        handle: axum_server::Handle<SocketAddr>,
+        done: mpsc::Receiver<()>,
+    }
+
+    impl Drop for TlsGuard {
+        fn drop(&mut self) {
+            self.handle.shutdown();
+            let _ = self.done.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    fn spawn_tls(listener: TcpListener, config: ServerConfig, router: Router) -> TlsGuard {
+        listener.set_nonblocking(true).expect("nonblocking");
+        let handle = axum_server::Handle::new();
+        let thread_handle = handle.clone();
+        let (tx, done) = mpsc::channel();
+        let rustls = RustlsConfig::from_config(Arc::new(config));
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async move {
+                let server = axum_server::from_tcp_rustls(listener, rustls).expect("from tcp");
+                let server = hardened_server(server, MAX_RESTRICTED_CONNECTIONS);
+                let _ = server
+                    .handle(thread_handle)
+                    .serve(router.into_make_service())
+                    .await;
+            });
+            let _ = tx.send(());
+        });
+        TlsGuard { handle, done }
+    }
+
+    fn http_over_tls(
+        addr: SocketAddr,
+        config: ClientConfig,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), String> {
+        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|err| err.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| err.to_string())?;
+        tcp.set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| err.to_string())?;
+        let name = ServerName::try_from("127.0.0.1")
+            .map_err(|_| "server name".to_owned())?
+            .to_owned();
+        let mut conn =
+            rustls::ClientConnection::new(Arc::new(config), name).map_err(|err| err.to_string())?;
+        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+        let header = format!(
+            "POST /v1/issue HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {COSE_SIGN1_MEDIA_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(header.as_bytes())
+            .map_err(|err| err.to_string())?;
+        tls.write_all(body).map_err(|err| err.to_string())?;
+        tls.flush().map_err(|err| err.to_string())?;
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf).map_err(|err| err.to_string())?;
+        let text = String::from_utf8_lossy(&buf);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| "status line".to_owned())?
+            .parse::<u16>()
+            .map_err(|err| err.to_string())?;
+        Ok((status, buf))
+    }
+
+    #[test]
+    fn http_mtls_accepts_only_the_client_auth_root() {
+        let fixture = fixture();
+        let now = test_time();
+        let server_root = root_issuer("arkavo-testbed-server-root", now);
+        let client_root = root_issuer("arkavo-testbed-client-root", now);
+        let restricted = leaf(
+            "arkavo-testbed-restricted",
+            &server_root,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &["127.0.0.1"],
+            now,
+        );
+        let public = leaf(
+            "arkavo-testbed-public",
+            &server_root,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &["127.0.0.1"],
+            now,
+        );
+        let good = leaf(
+            "arkavo-testbed-ra",
+            &client_root,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            &[],
+            now,
+        );
+        let bad = leaf(
+            "arkavo-testbed-wrong-client",
+            &server_root,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            &[],
+            now,
+        );
+        let client_roots = root_store(&[cert_der(client_root.as_ref())]).expect("client roots");
+        let restricted_tls = server_config(
+            vec![cert_der(&restricted.cert)],
+            key_der(&restricted.key),
+            Some(client_roots),
+        )
+        .expect("restricted tls");
+        let public_tls = server_config(vec![cert_der(&public.cert)], key_der(&public.key), None)
+            .expect("public tls");
+        let restricted_listener = TcpListener::bind("127.0.0.1:0").expect("restricted bind");
+        let public_listener = TcpListener::bind("127.0.0.1:0").expect("public bind");
+        let restricted_addr = restricted_listener.local_addr().expect("restricted addr");
+        let _public_addr = public_listener.local_addr().expect("public addr");
+        let _restricted_guard = spawn_tls(
+            restricted_listener,
+            restricted_tls,
+            restricted_router(fixture.app.clone()),
+        );
+        let _public_guard = spawn_tls(
+            public_listener,
+            public_tls,
+            public_router(fixture.app.clone()),
+        );
+        let server_roots = root_store(&[cert_der(server_root.as_ref())]).expect("server roots");
+        let good_config = client_config(
+            server_roots.clone(),
+            Some((vec![cert_der(&good.cert)], key_der(&good.key))),
+        )
+        .expect("good client");
+        let request = issue_request("req-mtls", Profile::MtcTlsServer, "mtls.example.test");
+        let signed = cose(&fixture.ra, Operation::Issue, &request);
+        let mut last = String::new();
+        let mut posted = None;
+        for _ in 0..40 {
+            match http_over_tls(restricted_addr, good_config.clone(), &signed) {
+                Ok(response) => {
+                    posted = Some(response);
+                    break;
+                }
+                Err(err) => {
+                    last = err;
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        let (status, raw) = posted.expect(&last);
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&raw));
+        let bad_config = client_config(
+            server_roots,
+            Some((vec![cert_der(&bad.cert)], key_der(&bad.key))),
+        )
+        .expect("bad client");
+        let bad_body = cose(
+            &fixture.ra,
+            Operation::Issue,
+            &issue_request("req-mtls-bad", Profile::MtcTlsServer, "bad.example.test"),
+        );
+        let err = http_over_tls(restricted_addr, bad_config, &bad_body).expect_err("bad handshake");
+        assert!(
+            !err.to_ascii_lowercase().contains("refused"),
+            "server was down: {err}"
+        );
+        assert!(fixture.dir.path().join("ca.db").is_file());
+    }
+
+    #[tokio::test]
+    async fn restricted_router_enforces_body_limit() {
+        let fixture = fixture();
+        let oversized = vec![0x42u8; RESTRICTED_BODY_LIMIT + 1];
+        let (status, _, _) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            oversized,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}

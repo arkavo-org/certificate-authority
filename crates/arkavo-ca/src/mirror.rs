@@ -1,0 +1,1340 @@
+//! One mirror handshake. Rows stay `logged` until a subtree signature verifies.
+//!
+//! This is not a second sequencer. [`IssuanceLog::checkpoint`](crate::IssuanceLog::checkpoint)
+//! signs new entries once; a later call with nothing new returns the stored note.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use arkavo_ca_api::keys::pem_encode;
+use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use der::Decode;
+use http::StatusCode;
+use http::header::CONTENT_TYPE;
+use mtc::{Cosignature, MtcProof, SubscriberCertificate, TrustAnchorId};
+use signed_note::{KeyName, Note, NoteSignature, NoteVerifier, SignatureType, compute_key_id};
+use tlog_checkpoint::CheckpointText;
+use tlog_core::{Subtree, consistency_proof, subtree_consistency_proof};
+use tlog_cosignature::subtree_v1::SubtreeV1NoteVerifier;
+use tlog_mirror::{
+    AddEntriesRequestHeader, EntryPackage, MIRROR_INFO_CONTENT_TYPE, MirrorInfo, PACKAGE_ALIGNMENT,
+    package_ranges,
+};
+use tlog_witness::{
+    parse_sign_subtree_response, serialize_add_checkpoint_request, serialize_sign_subtree_request,
+};
+use x509_cert::request::CertReq;
+use x509_cert::time::Time;
+
+use crate::log::{Inclusion, IssuanceLog, LOG_NUMBER, LOG_ORIGIN, LogError};
+use crate::policy::{IssuanceRecord, IssueError, Issuer};
+use crate::signer::Signer;
+
+/// Signed-note name of the mirror cosigner, trust anchor `32473.1002`.
+pub const MIRROR_COSIGNER_NAME: &str = "oid/1.3.6.1.4.1.32473.1002";
+
+const CA_ANCHOR: &str = "32473.1001";
+const MIRROR_ANCHOR: &str = "32473.1002";
+const MAX_FUTURE_SECS: u64 = 60;
+const MAX_ADD_ENTRY_ATTEMPTS: u32 = 8;
+const MAX_TOTAL_ADD_ENTRY_REQUESTS: u32 = 256;
+const MAX_MIRROR_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// The mirror handshake or publication of a pending issuance failed.
+#[derive(Debug, thiserror::Error)]
+pub enum MirrorError {
+    /// The mirror rejected the body, or a signature did not verify.
+    #[error("{0}")]
+    Protocol(String),
+    /// The issuance index could not be read or updated.
+    #[error(transparent)]
+    Issue(#[from] IssueError),
+    /// The issuance log could not be read.
+    #[error(transparent)]
+    Log(#[from] LogError),
+    /// A signed note could not be encoded.
+    #[error(transparent)]
+    Note(#[from] signed_note::NoteError),
+    /// A witness body could not be encoded or parsed.
+    #[error(transparent)]
+    Witness(#[from] tlog_witness::TlogWitnessError),
+    /// A Merkle proof could not be built.
+    #[error(transparent)]
+    Tree(#[from] tlog_core::TlogError),
+    /// A mirror-info body could not be parsed.
+    #[error(transparent)]
+    Mirror(#[from] tlog_mirror::ParseError),
+    /// The subscriber certificate could not be encoded.
+    #[error(transparent)]
+    Certificate(#[from] mtc::Error),
+    /// The checkpoint text was not a checkpoint.
+    #[error(transparent)]
+    Checkpoint(#[from] tlog_checkpoint::MalformedCheckpointTextError),
+    /// The HTTP call failed.
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    /// The mirror TLS client could not be built.
+    #[error(transparent)]
+    Tls(#[from] arkavo_ca_api::pqtls::TlsError),
+    /// An entry package could not be framed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn protocol(message: impl Into<String>) -> MirrorError {
+    MirrorError::Protocol(message.into())
+}
+
+struct CosignedHalf {
+    start: u64,
+    end: u64,
+    signature: Vec<u8>,
+}
+
+enum IssuerAccess<'a> {
+    Direct(&'a mut Issuer),
+    Locked(&'a tokio::sync::Mutex<Issuer>),
+}
+
+impl IssuerAccess<'_> {
+    async fn with<T>(&mut self, f: impl FnOnce(&mut Issuer) -> T) -> T {
+        match self {
+            Self::Direct(issuer) => f(issuer),
+            Self::Locked(mutex) => {
+                let mut guard = mutex.lock().await;
+                f(&mut guard)
+            }
+        }
+    }
+}
+
+/// Reusable PQ-TLS HTTP client targeting a validated mirror base URL.
+#[derive(Clone)]
+pub struct MirrorClient {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl MirrorClient {
+    /// Validates `mirror_url` and builds a reusable PQ-TLS client.
+    ///
+    /// In non-test builds only `https://` with a `mirror_root` PEM is accepted.
+    /// Rejects whitespace, credentials, query strings, and fragments.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the URL, trust root PEM, or PQ-TLS client configuration is invalid.
+    pub fn new(mirror_url: &str, mirror_root: Option<&str>) -> Result<Self, MirrorError> {
+        let (client, base_url) = http_client(mirror_url, mirror_root)?;
+        Ok(Self { client, base_url })
+    }
+
+    /// Normalized mirror base URL without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+/// Validates a mirror base URL and its trust-root pairing.
+///
+/// # Errors
+///
+/// Rejects empty/untrimmed strings, credentials (`user:pass@`), query strings,
+/// fragments, missing hosts, `https://` without `mirror_root`, and non-`https`
+/// schemes (except loopback `http://` in test builds).
+pub fn validate_mirror_url(
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+) -> Result<reqwest::Url, MirrorError> {
+    if mirror_url.is_empty() || mirror_url != mirror_url.trim() {
+        return Err(protocol("mirror url"));
+    }
+    let parsed = reqwest::Url::parse(mirror_url).map_err(|_| protocol("mirror url"))?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(protocol("mirror url"));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(protocol("mirror url"));
+    };
+    match parsed.scheme() {
+        "https" => {
+            if mirror_root.is_none() {
+                return Err(protocol("mirror root"));
+            }
+        }
+        #[cfg(test)]
+        "http" => {
+            if mirror_root.is_some() {
+                return Err(protocol("mirror root requires https"));
+            }
+            if !matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost") {
+                return Err(protocol("http mirror requires loopback in tests"));
+            }
+        }
+        _ => {
+            let _ = host;
+            return Err(protocol("mirror url scheme"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Runs the mirror handshake once and issues certificates whose subtree signature verified.
+///
+/// `mirror_public` is the ML-DSA-44 SPKI the CA verifies with. It is not a [`Signer`].
+/// An empty `add-checkpoint` 200 is not a mirror signature. Rows stay `logged`, with
+/// `certificate_pem` empty, when the mirror refuses or a signature does not verify.
+///
+/// `mirror_root` is a PEM trust anchor required when `mirror_url` is `https`.
+///
+/// # Errors
+///
+/// Each row is published only after its own verified subtree signature. Fails if the mirror is unreachable,
+/// rejects a body, or no subtree signature verifies. `403` and `422` are not retried.
+pub async fn publish(
+    issuer: &mut Issuer,
+    cosigner: &dyn Signer,
+    mirror_public: &MlDsaPublicKey,
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+) -> Result<(), MirrorError> {
+    let client = MirrorClient::new(mirror_url, mirror_root)?;
+    publish_inner(
+        IssuerAccess::Direct(issuer),
+        cosigner,
+        mirror_public,
+        &client,
+    )
+    .await
+}
+
+/// Runs one mirror handshake against a shared `Mutex<Issuer>`, releasing the
+/// lock before every HTTP call so mirror latency never stalls CA handlers.
+///
+/// # Errors
+///
+/// See [`publish`].
+pub(crate) async fn publish_locked(
+    issuer: &tokio::sync::Mutex<Issuer>,
+    cosigner: &dyn Signer,
+    mirror_public: &MlDsaPublicKey,
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+) -> Result<(), MirrorError> {
+    let client = MirrorClient::new(mirror_url, mirror_root)?;
+    publish_locked_with_client(issuer, cosigner, mirror_public, &client).await
+}
+
+/// Same as [`publish_locked`], reusing a pre-built [`MirrorClient`] across ticks.
+pub(crate) async fn publish_locked_with_client(
+    issuer: &tokio::sync::Mutex<Issuer>,
+    cosigner: &dyn Signer,
+    mirror_public: &MlDsaPublicKey,
+    client: &MirrorClient,
+) -> Result<(), MirrorError> {
+    publish_inner(IssuerAccess::Locked(issuer), cosigner, mirror_public, client).await
+}
+
+async fn publish_inner(
+    mut issuer: IssuerAccess<'_>,
+    cosigner: &dyn Signer,
+    mirror_public: &MlDsaPublicKey,
+    mirror_client: &MirrorClient,
+) -> Result<(), MirrorError> {
+    let snapshot = issuer
+        .with(|issuer| {
+            let checkpoint = match issuer.checkpoint(cosigner) {
+                Ok(checkpoint) => checkpoint,
+                Err(IssueError::Log(LogError::Refused)) if issuer.log().size() == 0 => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(MirrorError::from(err)),
+            };
+            let logged = issuer.list_logged()?;
+            if checkpoint.inclusions.is_empty() && logged.is_empty() {
+                return Ok(None);
+            }
+            let mut items = Vec::with_capacity(logged.len());
+            for row in logged {
+                let inclusion = issuer.log().inclusion(row.index)?;
+                let entry_bytes = issuer.log().entry(row.index)?;
+                items.push((row, inclusion, entry_bytes));
+            }
+            Ok(Some((checkpoint, items)))
+        })
+        .await?;
+    let Some((checkpoint, items)) = snapshot else {
+        return Ok(());
+    };
+    let verifier = verifier_for(MIRROR_COSIGNER_NAME, mirror_public)?;
+    let note = Note::from_bytes(&checkpoint.note)?;
+    let text = CheckpointText::from_bytes(note.text())?;
+    if text.size() != checkpoint.size || text.origin() != LOG_ORIGIN {
+        return Err(protocol("checkpoint"));
+    }
+    let client = &mirror_client.client;
+    let base_url = &mirror_client.base_url;
+    let acknowledged = post_checkpoint(
+        client,
+        base_url,
+        &mut issuer,
+        checkpoint.size,
+        previous_size(&checkpoint),
+        &note,
+    )
+    .await?;
+    let (cosigned_size, cosigned_text, mirror_sig) = upload_entries(
+        client,
+        base_url,
+        &mut issuer,
+        acknowledged,
+        checkpoint.size,
+        &note,
+        &verifier,
+    )
+    .await?;
+    // The reference note carries this one mirror signature. The CA line is not included.
+    let reference = Note::new(&cosigned_text, std::slice::from_ref(&mirror_sig))?;
+    // Rows are ordered by index. Reuse one signature for all rows covered by
+    // the same historical subtree, including intervals from earlier runs.
+    let mut previous: Option<CosignedHalf> = None;
+    for (row, inclusion, entry_bytes) in items {
+        let half = match previous.as_ref() {
+            Some(half) if (half.start, half.end) == (inclusion.start, inclusion.end) => half,
+            _ => previous.insert(
+                sign_half(
+                    client,
+                    base_url,
+                    &mut issuer,
+                    cosigned_size,
+                    &inclusion,
+                    &reference,
+                    &verifier,
+                )
+                .await?,
+            ),
+        };
+        let pem = assemble(&entry_bytes, &row, &inclusion, &half.signature)?;
+        issuer
+            .with(|issuer| issuer.mark_issued(&row.issuance_id, &pem))
+            .await?;
+        tracing::info!(
+            issuance_id = %row.issuance_id,
+            serial = %row.serial,
+            log_index = row.index,
+            "issuance.issued"
+        );
+    }
+    Ok(())
+}
+
+fn verifier_for(name: &str, public: &MlDsaPublicKey) -> Result<SubtreeV1NoteVerifier, MirrorError> {
+    if public.level() != MlDsaLevel::L44 {
+        return Err(protocol("mirror key"));
+    }
+    let name = KeyName::new(name.to_owned())?;
+    let mut material = Vec::with_capacity(1 + public.raw().len());
+    material.push(SignatureType::MlDsa44 as u8);
+    material.extend_from_slice(public.raw());
+    let id = compute_key_id(&name, &material[..1], &material[1..]);
+    let encoded = format!("{name}+{id:08x}+{}", STANDARD.encode(&material));
+    Ok(SubtreeV1NoteVerifier::new_from_encoded_key(&encoded)?)
+}
+
+fn http_client(
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+) -> Result<(reqwest::Client, String), MirrorError> {
+    let parsed = validate_mirror_url(mirror_url, mirror_root)?;
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = arkavo_ca_api::pqtls::provider().install_default();
+    }
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        return Err(protocol("rustls"));
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30));
+    if parsed.scheme() == "https" {
+        let pem = mirror_root.ok_or_else(|| protocol("mirror root"))?;
+        let roots =
+            arkavo_ca_api::pqtls::root_store(&arkavo_ca_api::pqtls::certs_from_pem(pem)?)?;
+        let config = arkavo_ca_api::pqtls::client_config(roots, None)?;
+        builder = builder.tls_backend_preconfigured(config);
+    }
+    let normalized = parsed.as_str().trim_end_matches('/').to_owned();
+    Ok((builder.build()?, normalized))
+}
+
+fn endpoint(base: &str, name: &str) -> String {
+    format!("{base}/mtc/mirror/{name}")
+}
+
+async fn post_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
+    let mut request = client.post(url);
+    if let Some(content_type) = content_type {
+        request = request.header(CONTENT_TYPE, content_type);
+    }
+    let mut response = request.body(body).send().await?;
+    let status = response.status();
+    let mime = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .map(str::to_owned);
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_MIRROR_RESPONSE_BYTES as u64)
+    {
+        return Err(protocol("mirror response too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_MIRROR_RESPONSE_BYTES {
+            return Err(protocol("mirror response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, mime, bytes))
+}
+
+fn previous_size(checkpoint: &crate::Checkpoint) -> u64 {
+    checkpoint
+        .inclusions
+        .first()
+        .map_or(checkpoint.size, |inclusion| inclusion.index)
+}
+
+async fn post_checkpoint(
+    client: &reqwest::Client,
+    mirror_url: &str,
+    issuer: &mut IssuerAccess<'_>,
+    checkpoint_size: u64,
+    initial_old_size: u64,
+    note: &Note,
+) -> Result<u64, MirrorError> {
+    let mut old_size = initial_old_size;
+    for attempt in 0..2 {
+        let body = issuer
+            .with(|issuer| {
+                let proof = if old_size == 0 || old_size == checkpoint_size {
+                    Vec::new()
+                } else {
+                    consistency_proof(checkpoint_size, old_size, issuer.log())?
+                };
+                Ok::<_, MirrorError>(serialize_add_checkpoint_request(old_size, &proof, note)?)
+            })
+            .await?;
+        let (status, mime, bytes) =
+            post_bytes(client, &endpoint(mirror_url, "add-checkpoint"), None, body).await?;
+        if status == StatusCode::OK {
+            return Ok(old_size);
+        }
+        let is_tlog_size = mime
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(tlog_witness::CONTENT_TYPE_TLOG_SIZE));
+        if attempt != 0 || status != StatusCode::CONFLICT || !is_tlog_size {
+            return Err(protocol(format!("add-checkpoint {status}")));
+        }
+        let size = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n'))
+            .and_then(|digits| {
+                digits
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| n.to_string() == digits)
+            })
+            .ok_or_else(|| protocol("mirror checkpoint size"))?;
+        if size > checkpoint_size || size == old_size {
+            return Err(protocol("inconsistent mirror checkpoint size"));
+        }
+        old_size = size;
+    }
+    Err(protocol("checkpoint negotiation"))
+}
+
+async fn upload_entries(
+    client: &reqwest::Client,
+    mirror_url: &str,
+    issuer: &mut IssuerAccess<'_>,
+    acknowledged: u64,
+    initial_tree_size: u64,
+    initial_note: &Note,
+    verifier: &SubtreeV1NoteVerifier,
+) -> Result<(u64, Vec<u8>, NoteSignature), MirrorError> {
+    let mut tree_size = initial_tree_size;
+    let mut checkpoint_text = initial_note.text().to_vec();
+    let mut active_note = Note::from_bytes(&initial_note.to_bytes())?;
+    let mut start = acknowledged;
+    let mut furthest = 0;
+    let mut stalled = 0;
+    let mut attempts = 0;
+    let mut ticket = Vec::new();
+    while stalled < MAX_ADD_ENTRY_ATTEMPTS && attempts < MAX_TOTAL_ADD_ENTRY_REQUESTS {
+        attempts += 1;
+        let body = issuer
+            .with(|issuer| upload_body(issuer.log(), start, tree_size, &ticket))
+            .await?;
+        let (status, mime, bytes) = post_bytes(
+            client,
+            &endpoint(mirror_url, "add-entries"),
+            Some("application/octet-stream"),
+            body,
+        )
+        .await?;
+        if status == StatusCode::OK {
+            let now = posix_now()?;
+            let sig = select_mirror_signature(&bytes, &checkpoint_text, verifier, now)?;
+            return Ok((tree_size, checkpoint_text, sig));
+        }
+        if matches!(status, StatusCode::ACCEPTED | StatusCode::CONFLICT)
+            && is_mirror_info(mime.as_deref())
+        {
+            let info = MirrorInfo::parse(&bytes)?;
+            if info.next_entry > info.tree_size {
+                return Err(protocol("unexpected mirror upload range"));
+            }
+            if info.tree_size < tree_size {
+                // Mirror's pending checkpoint is behind ours (e.g., mirror restarted);
+                // re-submit our checkpoint from the mirror's advertised size.
+                let _ = post_checkpoint(
+                    client,
+                    mirror_url,
+                    issuer,
+                    tree_size,
+                    info.tree_size,
+                    &active_note,
+                )
+                .await?;
+                start = info.next_entry;
+                ticket = Vec::new();
+                stalled += 1;
+                continue;
+            }
+            if info.tree_size > tree_size {
+                // Mirror's pending checkpoint advanced (e.g., another checkpoint ran while
+                // we released the issuer lock). Adopt our stored checkpoint if it matches.
+                let adopted = issuer
+                    .with(|issuer| {
+                        let Some(note_bytes) = issuer.log().checkpoint_note() else {
+                            return Ok::<_, MirrorError>(None);
+                        };
+                        let latest_note = Note::from_bytes(note_bytes)?;
+                        let parsed = CheckpointText::from_bytes(latest_note.text())?;
+                        if parsed.origin() == LOG_ORIGIN && parsed.size() == info.tree_size {
+                            Ok(Some((latest_note.text().to_vec(), latest_note)))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .await?;
+                let Some((latest_text, latest_note)) = adopted else {
+                    return Err(protocol("mirror pending checkpoint ahead"));
+                };
+                tree_size = info.tree_size;
+                checkpoint_text = latest_text;
+                active_note = latest_note;
+                start = info.next_entry;
+                furthest = start;
+                stalled = 0;
+                ticket = info.ticket;
+                continue;
+            }
+            start = info.next_entry;
+            if start > furthest {
+                furthest = start;
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            ticket = info.ticket;
+            continue;
+        }
+        return Err(protocol(format!("add-entries {status}")));
+    }
+    Err(protocol("add-entries retries"))
+}
+
+fn is_mirror_info(mime: Option<&str>) -> bool {
+    mime.is_some_and(|value| value.eq_ignore_ascii_case(MIRROR_INFO_CONTENT_TYPE))
+}
+
+fn upload_body(
+    log: &IssuanceLog,
+    start: u64,
+    end: u64,
+    ticket: &[u8],
+) -> Result<Vec<u8>, MirrorError> {
+    if start > end {
+        return Err(protocol("upload range"));
+    }
+    let mut body = Vec::new();
+    AddEntriesRequestHeader {
+        log_origin: LOG_ORIGIN.to_owned(),
+        upload_start: start,
+        upload_end: end,
+        ticket: ticket.to_vec(),
+    }
+    .write_to(&mut body)?;
+    // One canonical package fits the mirror body limit even at maximum entry size.
+    if let Some((range_start, range_end)) = package_ranges(start, end).next() {
+        let aligned = range_start / PACKAGE_ALIGNMENT * PACKAGE_ALIGNMENT;
+        let subtree = Subtree::new(aligned, range_end)?;
+        let proof = subtree_consistency_proof(end, &subtree, log)?;
+        let mut entries = Vec::new();
+        for index in range_start..range_end {
+            entries.push(log.entry(index)?);
+        }
+        EntryPackage { entries, proof }.write_to(&mut body)?;
+    }
+    Ok(body)
+}
+
+fn select_mirror_signature(
+    body: &[u8],
+    checkpoint_text: &[u8],
+    verifier: &SubtreeV1NoteVerifier,
+    now: u64,
+) -> Result<NoteSignature, MirrorError> {
+    let text = std::str::from_utf8(body).map_err(|_| protocol("signature lines"))?;
+    if text.is_empty() || !text.ends_with('\n') || text.contains('\r') {
+        return Err(protocol("malformed signature response"));
+    }
+    let mut best: Option<(u64, NoteSignature)> = None;
+    for line in text.split_terminator('\n') {
+        if !line.starts_with('\u{2014}') {
+            return Err(protocol("malformed signature line"));
+        }
+        let signature =
+            NoteSignature::from_bytes(line.as_bytes()).map_err(|_| protocol("signature line"))?;
+        if signature.name().as_str() != MIRROR_COSIGNER_NAME || signature.id() != verifier.key_id()
+        {
+            continue;
+        }
+        let timestamp = checkpoint_timestamp(signature.signature())
+            .filter(|ts| *ts != 0)
+            .ok_or_else(|| protocol("invalid mirror checkpoint timestamp"))?;
+        if !verifier.verify(checkpoint_text, signature.signature()) {
+            return Err(protocol("invalid mirror checkpoint signature"));
+        }
+        if timestamp > now.saturating_add(MAX_FUTURE_SECS) {
+            return Err(protocol("future mirror checkpoint timestamp"));
+        }
+        if best.as_ref().is_none_or(|(seen, _)| timestamp > *seen) {
+            best = Some((timestamp, signature));
+        }
+    }
+    best.map(|(_, signature)| signature)
+        .ok_or_else(|| protocol("no mirror checkpoint signature"))
+}
+
+fn checkpoint_timestamp(blob: &[u8]) -> Option<u64> {
+    let bytes = blob.get(..8)?;
+    let mut head = [0u8; 8];
+    head.copy_from_slice(bytes);
+    Some(u64::from_be_bytes(head))
+}
+
+fn posix_now() -> Result<u64, MirrorError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| protocol("clock"))?
+        .as_secs();
+    if secs == 0 {
+        return Err(protocol("clock"));
+    }
+    Ok(secs)
+}
+
+async fn sign_half(
+    client: &reqwest::Client,
+    mirror_url: &str,
+    issuer: &mut IssuerAccess<'_>,
+    checkpoint_size: u64,
+    half: &Inclusion,
+    reference: &Note,
+    verifier: &SubtreeV1NoteVerifier,
+) -> Result<CosignedHalf, MirrorError> {
+    let subtree = Subtree::new(half.start, half.end)?;
+    let body = issuer
+        .with(|issuer| {
+            let proof = subtree_consistency_proof(checkpoint_size, &subtree, issuer.log())?;
+            Ok::<_, MirrorError>(serialize_sign_subtree_request(
+                half.start,
+                half.end,
+                &half.hash,
+                &proof,
+                reference,
+            )?)
+        })
+        .await?;
+    let (status, _, bytes) =
+        post_bytes(client, &endpoint(mirror_url, "sign-subtree"), None, body).await?;
+    // 403 is a client bug. Do not retry this body and do not send the CA note again.
+    if status == StatusCode::FORBIDDEN {
+        return Err(protocol("sign-subtree forbidden"));
+    }
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        return Err(protocol("sign-subtree proof"));
+    }
+    if status != StatusCode::OK {
+        return Err(protocol(format!("sign-subtree {status}")));
+    }
+    let raw = parse_sign_subtree_response(&bytes)?;
+    if !verifier.verify_subtree(LOG_ORIGIN, &subtree, &half.hash, &raw) {
+        return Err(protocol("subtree signature"));
+    }
+    Ok(CosignedHalf {
+        start: half.start,
+        end: half.end,
+        signature: raw,
+    })
+}
+
+fn assemble(
+    entry_bytes: &[u8],
+    row: &IssuanceRecord,
+    inclusion: &Inclusion,
+    mirror_signature: &[u8],
+) -> Result<String, MirrorError> {
+    if row.log_number != LOG_NUMBER {
+        return Err(protocol("log number"));
+    }
+    let csr = CertReq::from_der(&row.csr_der).map_err(|_| protocol("csr"))?;
+    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR)?;
+    let mirror_id = TrustAnchorId::from_dotted(MIRROR_ANCHOR)?;
+    let mut signatures = vec![
+        Cosignature {
+            cosigner_id: ca_id.clone(),
+            signature: inclusion.signature.clone(),
+        },
+        Cosignature {
+            cosigner_id: mirror_id,
+            signature: mirror_signature.to_vec(),
+        },
+    ];
+    signatures.sort_by(|left, right| anchor_order(&left.cosigner_id, &right.cosigner_id));
+    let logged_entry = mtc::MtcLogEntry::decode(entry_bytes)?;
+    let mtc::MtcLogEntryBody::Tbs(tbs) = logged_entry.body else {
+        return Err(protocol("expected subscriber entry"));
+    };
+    let certificate = SubscriberCertificate {
+        log_number: row.log_number,
+        index: row.index,
+        issuer: ca_id,
+        not_before: unix_time(row.not_before)?,
+        not_after: unix_time(row.not_after)?,
+        subject: tbs.subject,
+        extensions: tbs
+            .extensions
+            .ok_or_else(|| protocol("subscriber extensions"))?,
+        spki: csr.info.public_key.clone(),
+        proof: MtcProof {
+            extensions: logged_entry.extensions,
+            start: inclusion.start,
+            end: inclusion.end,
+            inclusion_proof: inclusion.proof.clone(),
+            signatures,
+        },
+    };
+    let encoded = certificate.log_entry()?.encode()?;
+    if entry_bytes != encoded.as_slice() {
+        return Err(protocol("entry"));
+    }
+    Ok(pem_encode("CERTIFICATE", &certificate.to_der()?))
+}
+
+fn anchor_order(left: &TrustAnchorId, right: &TrustAnchorId) -> std::cmp::Ordering {
+    left.contents()
+        .len()
+        .cmp(&right.contents().len())
+        .then_with(|| left.contents().cmp(right.contents()))
+}
+
+fn unix_time(secs: u64) -> Result<Time, MirrorError> {
+    let date = der::DateTime::from_unix_duration(Duration::from_secs(secs))
+        .map_err(|_| protocol("validity"))?;
+    Ok(Time::from(date))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use arkavo_ca_api::keys::pem_decode;
+    use arkavo_ca_api::{
+        Identifier, IssuanceState, IssueRequest, MlDsaKey, MlDsaLevel, MlDsaPublicKey, Profile,
+        Validation, ValidityHint,
+    };
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use http::{HeaderMap, StatusCode, header};
+    use mtc::{SubscriberCertificate, evaluate_inclusion};
+    use rcgen::{CertificateParams, KeyPair, PKCS_ML_DSA_65};
+    use signed_note::{KeyName, Note, NoteSignature, NoteVerifier};
+    use tlog_checkpoint::CheckpointText;
+    use tlog_core::Hash;
+    use tlog_cosignature::subtree_v1::{
+        SubtreeV1NoteVerifier, build_cosigned_message, checkpoint_cosignature,
+    };
+    use tlog_mirror::{AddEntriesRequestHeader, MIRROR_INFO_CONTENT_TYPE, MirrorInfo};
+    use tlog_witness::{
+        parse_add_checkpoint_request, parse_sign_subtree_request, serialize_sign_subtree_response,
+    };
+
+    use super::{MIRROR_COSIGNER_NAME, publish, verifier_for};
+    use crate::log::LOG_ORIGIN;
+    use crate::policy::{Client, Issuer};
+    use crate::signer::{Signer, SignerRole, SoftwareSigner};
+
+    const TICKET: &[u8] = b"mirror-ticket";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Happy,
+        ForbidSubtree,
+        CheckpointFails,
+    }
+
+    struct Live {
+        mode: Mode,
+        key: MlDsaKey,
+        verifier: SubtreeV1NoteVerifier,
+        db: PathBuf,
+        logged_during_upload: bool,
+        uploads: u32,
+        size: u64,
+        hash: Hash,
+        ticket: Vec<u8>,
+        next: u64,
+        pending: u64,
+    }
+
+    type Shared = Arc<Mutex<Live>>;
+
+    fn open_pair(dir: &Path) -> (SoftwareSigner, Issuer) {
+        let pem = dir.join("cosigner.pem");
+        let key = MlDsaKey::generate(MlDsaLevel::L44).expect("generate");
+        key.write_pem_file(&pem).expect("pem");
+        let signer = SoftwareSigner::open(SignerRole::CaCosigner, &pem).expect("signer");
+        let issuer = Issuer::open(&dir.join("log"), &signer, &dir.join("ca.db")).expect("issuer");
+        (signer, issuer)
+    }
+
+    fn request_one(now: u64) -> IssueRequest {
+        let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("key");
+        let params = CertificateParams::new(vec!["mtc.example.test".to_owned()]).expect("params");
+        let csr = params.serialize_request(&key).expect("csr");
+        IssueRequest {
+            request_id: "req-mirror".to_owned(),
+            profile: Profile::MtcTlsServer,
+            csr: URL_SAFE_NO_PAD.encode(csr.der()),
+            identifiers: vec![Identifier {
+                kind: "dns".to_owned(),
+                value: "mtc.example.test".to_owned(),
+                validation: Validation {
+                    method: "http-01".to_owned(),
+                    validated_at: now,
+                },
+            }],
+            validity_hint: ValidityHint::default(),
+        }
+    }
+
+    fn accept_one(issuer: &mut Issuer) -> String {
+        let now = fixture_now();
+        let issued = issuer
+            .issue(&Client::v0(), "ra-1", &request_one(now), now)
+            .expect("issue");
+        assert_eq!(issued.state, IssuanceState::Logged);
+        let row = issuer.status(&issued.issuance_id).expect("status");
+        assert_eq!(row.state, IssuanceState::Logged);
+        assert!(row.certificate_pem.is_none());
+        issued.issuance_id
+    }
+
+    fn mirror_key() -> (MlDsaKey, MlDsaPublicKey) {
+        let key = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror");
+        let public = key.public_key().clone();
+        (key, public)
+    }
+
+    fn live(mode: Mode, key: MlDsaKey, db: PathBuf) -> Shared {
+        let verifier = verifier_for(MIRROR_COSIGNER_NAME, key.public_key()).expect("verifier");
+        Arc::new(Mutex::new(Live {
+            mode,
+            key,
+            verifier,
+            db,
+            logged_during_upload: false,
+            uploads: 0,
+            size: 0,
+            hash: Hash::default(),
+            ticket: Vec::new(),
+            next: 0,
+            pending: 0,
+        }))
+    }
+
+    fn router(state: Shared) -> Router {
+        Router::new()
+            .route("/mtc/mirror/add-checkpoint", post(add_checkpoint))
+            .route("/mtc/mirror/add-entries", post(add_entries))
+            .route("/mtc/mirror/sign-subtree", post(sign_subtree))
+            .with_state(state)
+    }
+
+    async fn serve(shared: Shared) -> String {
+        let app = router(shared);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        format!("http://{addr}")
+    }
+
+    fn remember_checkpoint(live: &mut Live, body: &[u8]) -> bool {
+        let Ok(parsed) = parse_add_checkpoint_request(body) else {
+            return false;
+        };
+        let Ok(text) = CheckpointText::from_bytes(parsed.checkpoint.text()) else {
+            return false;
+        };
+        live.uploads = 0;
+        live.size = text.size();
+        live.hash = *text.hash();
+        true
+    }
+
+    async fn add_checkpoint(State(state): State<Shared>, body: Bytes) -> Response {
+        let mut live = state.lock().expect("mirror");
+        if live.mode == Mode::CheckpointFails {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let Ok(request) = parse_add_checkpoint_request(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if request.old_size != live.size {
+            return (
+                StatusCode::CONFLICT,
+                [(header::CONTENT_TYPE, tlog_witness::CONTENT_TYPE_TLOG_SIZE)],
+                format!("{}\n", live.size),
+            )
+                .into_response();
+        }
+        if !remember_checkpoint(&mut live, &body) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        StatusCode::OK.into_response()
+    }
+
+    fn is_octet_stream(headers: &HeaderMap) -> bool {
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .eq_ignore_ascii_case("application/octet-stream")
+            })
+    }
+
+    fn still_logged(db: &Path) -> bool {
+        let Ok(store) = crate::store::Store::open(db) else {
+            return false;
+        };
+        let Ok(rows) = store.list_logged() else {
+            return false;
+        };
+        !rows.is_empty()
+            && rows
+                .iter()
+                .all(|row| row.state == IssuanceState::Logged && row.certificate_pem.is_none())
+    }
+
+    async fn add_entries(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+        if !is_octet_stream(&headers) {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        let mut cursor = std::io::Cursor::new(body.as_ref());
+        let Ok(header) = AddEntriesRequestHeader::read_from(&mut cursor) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let mut live = state.lock().expect("mirror");
+        live.uploads += 1;
+        if live.uploads == 1 {
+            return first_upload(&mut live, &header);
+        }
+        if header.ticket != live.ticket
+            || header.upload_start != live.next
+            || header.upload_end != live.pending
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let line = mirror_checkpoint_line(&live);
+        (StatusCode::OK, line).into_response()
+    }
+
+    fn first_upload(live: &mut Live, header: &AddEntriesRequestHeader) -> Response {
+        if !header.ticket.is_empty()
+            || header.upload_start > live.size
+            || header.upload_end != live.size
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        // Observed before the response is returned, while the row is still logged.
+        live.logged_during_upload = still_logged(&live.db);
+        let ticket = TICKET.to_vec();
+        live.ticket = ticket.clone();
+        live.next = header.upload_end;
+        live.pending = header.upload_end;
+        let info = MirrorInfo {
+            tree_size: header.upload_end,
+            next_entry: header.upload_end,
+            ticket,
+        };
+        (
+            StatusCode::ACCEPTED,
+            [(header::CONTENT_TYPE, MIRROR_INFO_CONTENT_TYPE)],
+            info.to_body(),
+        )
+            .into_response()
+    }
+
+    fn fixture_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            .max(1)
+    }
+
+    fn mirror_checkpoint_line(live: &Live) -> Vec<u8> {
+        let name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).expect("name");
+        let timestamp = fixture_now();
+        let message =
+            build_cosigned_message(&name, timestamp, LOG_ORIGIN, 0, live.size, &live.hash);
+        let raw = live.key.sign(&message).expect("sign checkpoint");
+        let blob = checkpoint_cosignature(timestamp, &raw);
+        NoteSignature::new(name, live.verifier.key_id(), blob).to_bytes()
+    }
+
+    fn mirror_note(live: &Live, note: &Note) -> bool {
+        let signatures = note.signatures();
+        if signatures.len() != 1 {
+            return false;
+        }
+        let signature = &signatures[0];
+        signature.name().as_str() == MIRROR_COSIGNER_NAME
+            && signature.id() == live.verifier.key_id()
+            && live.verifier.verify(note.text(), signature.signature())
+    }
+
+    async fn sign_subtree(State(state): State<Shared>, body: Bytes) -> Response {
+        let live = state.lock().expect("mirror");
+        if live.mode == Mode::ForbidSubtree {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Ok(parsed) = parse_sign_subtree_request(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !mirror_note(&live, &parsed.checkpoint) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).expect("name");
+        let message = build_cosigned_message(
+            &name,
+            0,
+            LOG_ORIGIN,
+            parsed.subtree_start,
+            parsed.subtree_end,
+            &parsed.subtree_hash,
+        );
+        let raw = live.key.sign(&message).expect("sign subtree");
+        (StatusCode::OK, serialize_sign_subtree_response(&raw)).into_response()
+    }
+
+    fn verify_cosignature(
+        public: &MlDsaPublicKey,
+        name: &str,
+        start: u64,
+        end: u64,
+        hash: &Hash,
+        signature: &[u8],
+    ) {
+        let key_name = KeyName::new(name.to_owned()).expect("name");
+        let message = build_cosigned_message(&key_name, 0, LOG_ORIGIN, start, end, hash);
+        public.verify(&message, signature).expect(name);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mirror_cosign_issues_the_logged_certificate() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (signer, mut issuer) = open_pair(dir.path());
+        let issuance_id = accept_one(&mut issuer);
+        let (key, mirror_public) = mirror_key();
+        let ca_public = signer.public_key().clone();
+        let shared = live(Mode::Happy, key, dir.path().join("ca.db"));
+        let url = serve(shared.clone()).await;
+        publish(&mut issuer, &signer, &mirror_public, &url, None)
+            .await
+            .expect("publish");
+        assert!(shared.lock().expect("live").logged_during_upload);
+        let row = issuer.status(&issuance_id).expect("status");
+        assert_eq!(row.state, IssuanceState::Issued);
+        let pem = row.certificate_pem.expect("pem");
+        let der = pem_decode(&pem, "CERTIFICATE").expect("der");
+        let cert = SubscriberCertificate::from_der(&der).expect("cert");
+        assert_eq!(cert.log_number, 1);
+        assert_eq!(cert.index, 0);
+        assert_eq!((cert.proof.start, cert.proof.end), (0, 1));
+        let leaf = cert
+            .log_entry()
+            .expect("entry")
+            .record_hash()
+            .expect("leaf");
+        let hash = evaluate_inclusion(&cert.proof, cert.index, leaf).expect("inclusion");
+        assert_eq!(cert.proof.signatures.len(), 2);
+        assert_eq!(cert.proof.signatures[0].cosigner_id.dotted(), "32473.1001");
+        assert_eq!(cert.proof.signatures[1].cosigner_id.dotted(), "32473.1002");
+        verify_cosignature(
+            &ca_public,
+            crate::COSIGNER_NAME,
+            cert.proof.start,
+            cert.proof.end,
+            &hash,
+            &cert.proof.signatures[0].signature,
+        );
+        verify_cosignature(
+            &mirror_public,
+            MIRROR_COSIGNER_NAME,
+            cert.proof.start,
+            cert.proof.end,
+            &hash,
+            &cert.proof.signatures[1].signature,
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mirror_sign_subtree_forbidden_stays_logged() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (signer, mut issuer) = open_pair(dir.path());
+        let issuance_id = accept_one(&mut issuer);
+        let (key, mirror_public) = mirror_key();
+        let shared = live(Mode::ForbidSubtree, key, dir.path().join("ca.db"));
+        let url = serve(shared).await;
+        let _ = publish(&mut issuer, &signer, &mirror_public, &url, None)
+            .await
+            .expect_err("forbidden");
+        let row = issuer.status(&issuance_id).expect("status");
+        assert_eq!(row.state, IssuanceState::Logged);
+        assert!(row.certificate_pem.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn publishes_old_and_new_intervals_after_restart() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (signer, mut issuer) = open_pair(dir.path());
+        let first = accept_one(&mut issuer);
+        issuer
+            .checkpoint(&signer)
+            .expect("local checkpoint while mirror is offline");
+        drop(issuer);
+        let mut issuer = Issuer::open(&dir.path().join("log"), &signer, &dir.path().join("ca.db"))
+            .expect("reopen");
+        let now = fixture_now();
+        let mut request = request_one(now);
+        request.request_id = "second".to_owned();
+        let second = issuer
+            .issue(&Client::v0(), "ra-1", &request, now)
+            .expect("second request");
+        let (key, mirror_public) = mirror_key();
+        let shared = live(Mode::Happy, key, dir.path().join("ca.db"));
+        let url = serve(shared).await;
+        publish(&mut issuer, &signer, &mirror_public, &url, None)
+            .await
+            .expect("recover");
+        for (index, id) in [first, second.issuance_id].iter().enumerate() {
+            let row = issuer.status(id).expect("stored issuance");
+            assert_eq!(row.state, IssuanceState::Issued);
+            let der = pem_decode(&row.certificate_pem.expect("pem"), "CERTIFICATE").expect("DER");
+            let cert = SubscriberCertificate::from_der(&der).expect("certificate");
+            assert_eq!(cert.index, index as u64);
+            let leaf = cert
+                .log_entry()
+                .expect("entry")
+                .record_hash()
+                .expect("leaf hash");
+            let root = evaluate_inclusion(&cert.proof, cert.index, leaf).expect("root");
+            verify_cosignature(
+                &mirror_public,
+                MIRROR_COSIGNER_NAME,
+                cert.proof.start,
+                cert.proof.end,
+                &root,
+                &cert.proof.signatures[1].signature,
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mirror_add_checkpoint_failure_stays_logged() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (signer, mut issuer) = open_pair(dir.path());
+        let issuance_id = accept_one(&mut issuer);
+        let (key, mirror_public) = mirror_key();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let offline = format!("http://127.0.0.1:{port}");
+        let _ = publish(&mut issuer, &signer, &mirror_public, &offline, None)
+            .await
+            .expect_err("offline");
+        let row = issuer.status(&issuance_id).expect("status");
+        assert_eq!(row.state, IssuanceState::Logged);
+        assert!(row.certificate_pem.is_none());
+
+        let shared = live(Mode::CheckpointFails, key, dir.path().join("ca.db"));
+        let url = serve(shared).await;
+        let _ = publish(&mut issuer, &signer, &mirror_public, &url, None)
+            .await
+            .expect_err("checkpoint");
+        let row = issuer.status(&issuance_id).expect("status");
+        assert_eq!(row.state, IssuanceState::Logged);
+        assert!(row.certificate_pem.is_none());
+    }
+
+    #[test]
+    fn select_mirror_signature_rejects_zero_timestamp_forged_and_malformed() {
+        let (key, mirror_public) = mirror_key();
+        let verifier = verifier_for(MIRROR_COSIGNER_NAME, &mirror_public).expect("verifier");
+        let root = Hash([0x11u8; 32]);
+        let checkpoint_text = format!(
+            "{LOG_ORIGIN}\n1\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(root.0)
+        );
+        let name = KeyName::new(MIRROR_COSIGNER_NAME.to_owned()).expect("name");
+
+        // Subtree cosignature (timestamp == 0) must not be accepted as a checkpoint cosignature.
+        let subtree_msg = build_cosigned_message(&name, 0, LOG_ORIGIN, 0, 1, &root);
+        let subtree_sig = key.sign(&subtree_msg).expect("sign");
+        let zero_ts_note_sig = NoteSignature::new(
+            name.clone(),
+            verifier.key_id(),
+            checkpoint_cosignature(0, &subtree_sig),
+        );
+        let zero_body = zero_ts_note_sig.to_bytes();
+        assert!(
+            super::select_mirror_signature(
+                &zero_body,
+                checkpoint_text.as_bytes(),
+                &verifier,
+                1_700_000_000,
+            )
+            .is_err()
+        );
+
+        // Valid timestamped checkpoint cosignature succeeds.
+        let ts = 1_700_000_000u64;
+        let cp_msg = build_cosigned_message(&name, ts, LOG_ORIGIN, 0, 1, &root);
+        let cp_sig = key.sign(&cp_msg).expect("sign");
+        let good_sig = NoteSignature::new(
+            name.clone(),
+            verifier.key_id(),
+            checkpoint_cosignature(ts, &cp_sig),
+        );
+        let good_line = String::from_utf8(good_sig.to_bytes()).expect("utf8");
+        assert!(good_line.ends_with('\n'));
+        assert!(
+            super::select_mirror_signature(
+                good_line.as_bytes(),
+                checkpoint_text.as_bytes(),
+                &verifier,
+                ts,
+            )
+            .is_ok()
+        );
+
+        // Forged signature line for the same mirror key followed by a valid line must be rejected.
+        let mut bad_cp_sig = cp_sig;
+        bad_cp_sig[0] ^= 0xff;
+        let bad_sig = NoteSignature::new(
+            name,
+            verifier.key_id(),
+            checkpoint_cosignature(ts, &bad_cp_sig),
+        );
+        let bad_line = String::from_utf8(bad_sig.to_bytes()).expect("utf8");
+        let mixed = format!("{bad_line}{good_line}");
+        assert!(
+            super::select_mirror_signature(
+                mixed.as_bytes(),
+                checkpoint_text.as_bytes(),
+                &verifier,
+                ts,
+            )
+            .is_err()
+        );
+
+        // Non-signature / unframed lines must be rejected.
+        let malformed = format!("garbage\n{good_line}");
+        assert!(
+            super::select_mirror_signature(
+                malformed.as_bytes(),
+                checkpoint_text.as_bytes(),
+                &verifier,
+                ts,
+            )
+            .is_err()
+        );
+        let missing_newline = good_line.trim_end_matches('\n');
+        assert!(
+            super::select_mirror_signature(
+                missing_newline.as_bytes(),
+                checkpoint_text.as_bytes(),
+                &verifier,
+                ts,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn http_client_rejects_whitespace_query_and_http_with_root() {
+        assert!(super::http_client(" https://127.0.0.1:8701", None).is_err());
+        assert!(super::http_client("https://127.0.0.1:8701?x=1", Some("pem")).is_err());
+        assert!(super::http_client("https://user:pass@127.0.0.1:8701", Some("pem")).is_err());
+        assert!(super::http_client("http://127.0.0.1:8701", Some("pem")).is_err());
+        assert!(super::http_client("http://example.com:8701", None).is_err());
+        assert!(super::http_client("https://127.0.0.1:8701", None).is_err());
+    }
+}
