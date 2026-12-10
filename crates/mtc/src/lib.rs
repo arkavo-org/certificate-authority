@@ -4,6 +4,7 @@ mod alg;
 mod cert;
 mod derutil;
 mod error;
+mod landmarks;
 mod log;
 mod proof;
 mod relative_oid;
@@ -23,6 +24,10 @@ pub use cert::{
     subscriber_extensions, subscriber_extensions_with_aki,
 };
 pub use error::Error;
+pub use landmarks::{
+    CQRP_MAX_ACTIVE_LANDMARKS, LANDMARKS_CONTENT_TYPE, Landmark, LandmarkDocument,
+    MAX_LANDMARK_VALUE, covering_landmark_subtree, landmark_subtrees,
+};
 pub use log::{MAX_ENTRY_LEN, MtcLogEntry, MtcLogEntryBody, MtcLogEntryExtension};
 pub use proof::{Cosignature, MtcProof};
 pub use relative_oid::RelativeOid;

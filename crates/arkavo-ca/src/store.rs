@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use arkavo_ca_api::{Identifier, IssuanceState, Profile};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::policy::{IssuanceRecord, IssueError};
+use crate::policy::{IssuanceRecord, IssueError, LandmarkState};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS issuances (
@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS issuances (
     certificate_pem TEXT,
     created_at INTEGER NOT NULL,
     entry_sha256 BLOB,
+    landmark_certificate_pem TEXT,
+    landmark_state TEXT NOT NULL DEFAULT 'pending' CHECK (landmark_state IN ('pending', 'issued', 'expired')),
     UNIQUE (client_kid, request_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS issuance_position ON issuances(log_number, log_index);
@@ -34,8 +36,16 @@ CREATE TABLE IF NOT EXISTS append_intent (
     issuance_id TEXT NOT NULL REFERENCES issuances(issuance_id),
     entry BLOB NOT NULL
 );
-CREATE VIEW IF NOT EXISTS committed_issuances AS
-    SELECT * FROM issuances WHERE issuance_id NOT IN (SELECT issuance_id FROM append_intent);";
+CREATE TABLE IF NOT EXISTS mirror_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    cosigned_size INTEGER NOT NULL DEFAULT 0
+);";
+
+const COMMITTED_VIEW: &str = "
+DROP VIEW IF EXISTS committed_issuances;
+CREATE VIEW committed_issuances AS
+    SELECT * FROM issuances WHERE issuance_id NOT IN (SELECT issuance_id FROM append_intent);
+CREATE INDEX IF NOT EXISTS issuance_landmark_state_index ON issuances(landmark_state, log_index);";
 
 pub(crate) struct Store {
     path: PathBuf,
@@ -76,6 +86,8 @@ struct RawRow {
     certificate_pem: Option<String>,
     created_at: i64,
     entry_sha256: Option<Vec<u8>>,
+    landmark_certificate_pem: Option<String>,
+    landmark_state: String,
 }
 
 impl Store {
@@ -99,7 +111,8 @@ impl Store {
         conn.execute("PRAGMA synchronous = FULL", [])?;
         conn.execute("PRAGMA foreign_keys = ON", [])?;
         conn.execute_batch(SCHEMA)?;
-        ensure_entry_sha256_column(&conn)?;
+        ensure_schema_columns(&conn)?;
+        conn.execute_batch(COMMITTED_VIEW)?;
         let store = Self {
             path: path.to_path_buf(),
             conn,
@@ -245,6 +258,122 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn mirror_cosigned_size(&self) -> Result<u64, IssueError> {
+        let size: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT cosigned_size FROM mirror_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match size {
+            Some(value) => u64::try_from(value).map_err(|_| IssueError::Encoding),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn record_mirror_cosigned_size(&self, size: u64) -> Result<(), IssueError> {
+        let size_i64 = i64::try_from(size).map_err(|_| IssueError::Encoding)?;
+        self.conn.execute(
+            "INSERT INTO mirror_state (singleton, cosigned_size) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET cosigned_size = MAX(cosigned_size, excluded.cosigned_size)",
+            [size_i64],
+        )?;
+        self.restrict()?;
+        Ok(())
+    }
+
+    pub(crate) fn max_not_after_before(&self, tree_size: u64) -> Result<u64, IssueError> {
+        let limit = i64::try_from(tree_size).map_err(|_| IssueError::Encoding)?;
+        let value: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(not_after), 0) FROM committed_issuances WHERE log_index < ?1",
+            [limit],
+            |row| row.get(0),
+        )?;
+        u64::try_from(value).map_err(|_| IssueError::Encoding)
+    }
+
+    pub(crate) fn list_pending_landmarks_before(
+        &self,
+        tree_size: u64,
+        now: u64,
+    ) -> Result<Vec<IssuanceRecord>, IssueError> {
+        let limit = i64::try_from(tree_size).map_err(|_| IssueError::Encoding)?;
+        let now_i64 = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
+        let sql = format!(
+            "SELECT {COLUMNS} FROM committed_issuances
+             WHERE state = 'issued'
+               AND landmark_state = 'pending'
+               AND landmark_certificate_pem IS NULL
+               AND log_index < ?1
+               AND not_after >= ?2
+             ORDER BY log_index"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([limit, now_i64], read_raw)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(record(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn list_pending_landmarks(&self) -> Result<Vec<IssuanceRecord>, IssueError> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM committed_issuances
+             WHERE landmark_state = 'pending'
+             ORDER BY log_index"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], read_raw)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(record(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn mark_landmark_issued(
+        &self,
+        issuance_id: &str,
+        landmark_certificate_pem: &str,
+    ) -> Result<(), IssueError> {
+        if landmark_certificate_pem.is_empty() {
+            return Err(IssueError::Encoding);
+        }
+        let updated = self.conn.execute(
+            "UPDATE issuances
+             SET landmark_certificate_pem = ?1, landmark_state = 'issued'
+             WHERE issuance_id = ?2
+               AND state = 'issued'
+               AND landmark_state = 'pending'
+               AND issuance_id NOT IN (SELECT issuance_id FROM append_intent)",
+            rusqlite::params![landmark_certificate_pem, issuance_id],
+        )?;
+        if updated != 1 {
+            return Err(IssueError::Encoding);
+        }
+        self.restrict()?;
+        Ok(())
+    }
+
+    pub(crate) fn expire_unlandmarked(&self, now: u64) -> Result<usize, IssueError> {
+        let now_i64 = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
+        let updated = self.conn.execute(
+            "UPDATE issuances
+             SET landmark_state = 'expired'
+             WHERE landmark_state = 'pending'
+               AND landmark_certificate_pem IS NULL
+               AND not_after < ?1",
+            [now_i64],
+        )?;
+        if updated > 0 {
+            self.restrict()?;
+        }
+        Ok(updated)
+    }
+
     fn restrict(&self) -> Result<(), IssueError> {
         restrict_private(&self.path)?;
         Ok(())
@@ -254,19 +383,36 @@ impl Store {
 const COLUMNS: &str = "
 issuance_id, client_kid, request_id, body_sha256, profile, state,
        serial, log_number, log_index, csr_der, identifiers_json,
-       not_before, not_after, certificate_pem, created_at, entry_sha256";
+       not_before, not_after, certificate_pem, created_at, entry_sha256,
+       landmark_certificate_pem, landmark_state";
 
-fn ensure_entry_sha256_column(conn: &Connection) -> Result<(), IssueError> {
+fn ensure_schema_columns(conn: &Connection) -> Result<(), IssueError> {
     let mut stmt = conn.prepare("PRAGMA table_info(issuances)")?;
-    let mut has_column = false;
+    let mut has_entry_sha256 = false;
+    let mut has_landmark_pem = false;
+    let mut has_landmark_state = false;
     for row in stmt.query_map([], |row| row.get::<_, String>(1))? {
-        if row? == "entry_sha256" {
-            has_column = true;
-            break;
+        match row?.as_str() {
+            "entry_sha256" => has_entry_sha256 = true,
+            "landmark_certificate_pem" => has_landmark_pem = true,
+            "landmark_state" => has_landmark_state = true,
+            _ => {}
         }
     }
-    if !has_column {
+    if !has_entry_sha256 {
         conn.execute("ALTER TABLE issuances ADD COLUMN entry_sha256 BLOB", [])?;
+    }
+    if !has_landmark_pem {
+        conn.execute(
+            "ALTER TABLE issuances ADD COLUMN landmark_certificate_pem TEXT",
+            [],
+        )?;
+    }
+    if !has_landmark_state {
+        conn.execute(
+            "ALTER TABLE issuances ADD COLUMN landmark_state TEXT NOT NULL DEFAULT 'pending'",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -289,6 +435,8 @@ fn read_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
         certificate_pem: row.get(13)?,
         created_at: row.get(14)?,
         entry_sha256: row.get(15)?,
+        landmark_certificate_pem: row.get(16)?,
+        landmark_state: row.get(17)?,
     })
 }
 
@@ -305,6 +453,12 @@ fn record(raw: RawRow) -> Result<IssuanceRecord, IssueError> {
     let state = match raw.state.as_str() {
         "logged" => IssuanceState::Logged,
         "issued" => IssuanceState::Issued,
+        _ => return Err(IssueError::Encoding),
+    };
+    let landmark_state = match raw.landmark_state.as_str() {
+        "pending" => LandmarkState::Pending,
+        "issued" => LandmarkState::Issued,
+        "expired" => LandmarkState::Expired,
         _ => return Err(IssueError::Encoding),
     };
     let identifiers = serde_json::from_str::<Vec<Identifier>>(&raw.identifiers_json)
@@ -325,6 +479,8 @@ fn record(raw: RawRow) -> Result<IssuanceRecord, IssueError> {
         not_before: u64::try_from(raw.not_before).map_err(|_| IssueError::Encoding)?,
         not_after: u64::try_from(raw.not_after).map_err(|_| IssueError::Encoding)?,
         certificate_pem: raw.certificate_pem,
+        landmark_certificate_pem: raw.landmark_certificate_pem,
+        landmark_state,
         created_at: u64::try_from(raw.created_at).map_err(|_| IssueError::Encoding)?,
     })
 }

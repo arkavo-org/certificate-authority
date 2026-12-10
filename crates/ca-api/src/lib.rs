@@ -14,6 +14,7 @@
 
 pub mod envelope;
 pub mod keys;
+pub mod landmarks;
 pub mod pqtls;
 pub mod types;
 
@@ -21,4 +22,8 @@ pub use envelope::{
     Claims, EnvelopeError, Operation, ReplayGuard, VerifiedRequest, VerifierPolicy,
 };
 pub use keys::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey};
+pub use landmarks::{
+    LANDMARKS_AAD_PREFIX, LANDMARKS_COSE_CONTENT_TYPE, MAX_LANDMARKS_COSE_BYTES, landmarks_aad,
+    sign_landmarks, sign_landmarks_with, verify_landmarks,
+};
 pub use types::*;

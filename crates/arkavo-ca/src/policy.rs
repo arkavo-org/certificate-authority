@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use arkavo_ca_api::keys::pem_encode;
 use arkavo_ca_api::{
     Identifier, IssuanceState, IssueRequest, MlDsaPublicKey, Profile, ValidityHint, format_serial,
 };
@@ -34,12 +35,13 @@ use x509_cert::name::Name;
 use x509_cert::request::{CertReq, CertReqInfo, ExtensionReq};
 use x509_cert::time::{Time, Validity};
 
-use crate::log::{Checkpoint, IssuanceLog, LogError};
+use crate::log::{AllocatedLandmark, Checkpoint, IssuanceLog, LandmarkInclusion, LogError};
 use crate::signer::Signer;
 use crate::store::{NewIssuance, Store};
 use mtc::{
-    ID_CABF_DV, MAX_ENTRY_LEN, MtcLogEntry, MtcLogEntryBody, TbsCertificateLogEntry, TrustAnchorId,
-    require_ml_dsa, spki_sha256,
+    CQRP_MAX_ACTIVE_LANDMARKS, ID_CABF_DV, LandmarkDocument, MAX_ENTRY_LEN, MtcLogEntry,
+    MtcLogEntryBody, MtcProof, SubscriberCertificate, TbsCertificateLogEntry, TrustAnchorId,
+    evaluate_inclusion, require_ml_dsa, spki_sha256,
 };
 
 /// Policy refusal (`urn:arkavo:ca:error:policy`).
@@ -61,7 +63,7 @@ pub const VALIDITY: &str = "validity";
 pub const LINT: &str = "lint";
 /// Name is outside the client suffix, or the request has more than 100 names.
 pub const NAMESPACE: &str = "namespace";
-/// `validated_at` is outside the acceptance window, or the method is not `http-01`.
+/// `validated_at` is outside the acceptance window, or the validation method is not allowed.
 pub const VALIDATION_STALE: &str = "validation-stale";
 /// COSE `kid` is not this client.
 pub const WRONG_CLIENT: &str = "wrong-client";
@@ -81,7 +83,63 @@ const MAX_CSR_DER_LEN: usize = 32 * 1024;
 const MAX_CSR_B64_LEN: usize = 44 * 1024;
 const CA_ANCHOR: &str = "32473.1001";
 
-/// Configured RA. v0 is [`Client::v0`].
+/// Supported ACME domain-control validation methods accepted by CA policy
+/// (RFC 8555 §§8.3–8.4, RFC 8737).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValidationMethod {
+    /// RFC 8555 §8.3 HTTP-01 validation.
+    Http01,
+    /// RFC 8555 §8.4 DNS-01 validation.
+    Dns01,
+    /// RFC 8737 TLS-ALPN-01 validation.
+    TlsAlpn01,
+}
+
+impl ValidationMethod {
+    /// All supported DCV methods enabled by default.
+    pub const ALL: [Self; 3] = [Self::Http01, Self::Dns01, Self::TlsAlpn01];
+
+    /// Strict wire name (`http-01`, `dns-01`, `tls-alpn-01`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http01 => "http-01",
+            Self::Dns01 => "dns-01",
+            Self::TlsAlpn01 => "tls-alpn-01",
+        }
+    }
+
+    /// Parses a strict lowercase DCV method token; rejects empty, uppercase,
+    /// padded, or unrecognized strings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "http-01" => Some(Self::Http01),
+            "dns-01" => Some(Self::Dns01),
+            "tls-alpn-01" => Some(Self::TlsAlpn01),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ValidationMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state of an issuance's optional landmark-relative MTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandmarkState {
+    /// Unexpired issuance awaiting a covering cosigned landmark.
+    Pending,
+    /// Landmark-relative MTC has been assembled and persisted.
+    Issued,
+    /// Issuance expired before a covering landmark was allocated.
+    Expired,
+}
+
+/// Configured RA. Default policy is [`Client::v0`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Client {
     /// COSE `kid`.
@@ -90,16 +148,19 @@ pub struct Client {
     pub profiles: Vec<Profile>,
     /// DNS suffix, including the leading dot, such as `.test`.
     pub namespace_suffix: String,
+    /// DCV methods permitted for this client (strict allowlist).
+    pub allowed_validation_methods: Vec<ValidationMethod>,
 }
 
 impl Client {
-    /// The v0 registration authority.
+    /// The default registration authority policy (`http-01`, `dns-01`, `tls-alpn-01`).
     #[must_use]
     pub fn v0() -> Self {
         Self {
             kid: "ra-1".to_owned(),
             profiles: vec![Profile::MtcTlsServer],
             namespace_suffix: ".test".to_owned(),
+            allowed_validation_methods: ValidationMethod::ALL.to_vec(),
         }
     }
 }
@@ -155,8 +216,13 @@ pub struct IssuanceRecord {
     pub not_before: u64,
     /// `notAfter`, Unix seconds.
     pub not_after: u64,
-    /// Absent until a certificate is assembled.
+    /// Absent until a standalone certificate is assembled.
     pub certificate_pem: Option<String>,
+    /// Absent until a covering cosigned landmark exists and a landmark-relative
+    /// certificate is assembled.
+    pub landmark_certificate_pem: Option<String>,
+    /// Lifecycle state of landmark-relative certificate assembly.
+    pub landmark_state: LandmarkState,
     /// Acceptance time, Unix seconds.
     pub created_at: u64,
 }
@@ -234,6 +300,7 @@ pub struct Issuer {
     log: IssuanceLog,
     store: Store,
     blocked_spkis: Vec<Vec<u8>>,
+    max_active_landmarks: usize,
 }
 
 struct Decision {
@@ -256,6 +323,7 @@ impl Issuer {
             log,
             store,
             blocked_spkis: vec![signer.public_key().spki_der()],
+            max_active_landmarks: CQRP_MAX_ACTIVE_LANDMARKS,
         };
         let pending = issuer.store.pending_append()?;
         let mut count = 0;
@@ -285,7 +353,23 @@ impl Issuer {
         if count != issuer.log.size() {
             return Err(LogError::Diverged.into());
         }
+        if issuer.store.mirror_cosigned_size()? > issuer.log.checkpoint_size() {
+            return Err(LogError::Diverged.into());
+        }
         Ok(issuer)
+    }
+
+    /// Sets the active/7-day landmark cap (`1..=CQRP_MAX_ACTIVE_LANDMARKS`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `max` is zero or exceeds [`CQRP_MAX_ACTIVE_LANDMARKS`].
+    pub fn set_max_active_landmarks(&mut self, max: usize) -> Result<(), IssueError> {
+        if max == 0 || max > CQRP_MAX_ACTIVE_LANDMARKS {
+            return Err(LogError::Refused.into());
+        }
+        self.max_active_landmarks = max;
+        Ok(())
     }
 
     fn recover_append(&mut self) -> Result<(), IssueError> {
@@ -455,6 +539,161 @@ impl Issuer {
         self.recover_append()?;
         Ok(self.log.checkpoint(signer)?)
     }
+
+    /// Tree size most recently confirmed cosigned by the mirror.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub fn mirror_cosigned_size(&self) -> Result<u64, IssueError> {
+        self.store.mirror_cosigned_size()
+    }
+
+    /// Persists a monotonically advancing mirror-cosigned checkpoint size.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `size` exceeds the CA's own committed checkpoint size or SQLite fails.
+    pub fn record_mirror_cosigned_size(&self, size: u64) -> Result<(), IssueError> {
+        if size > self.log.checkpoint_size() {
+            return Err(LogError::Diverged.into());
+        }
+        self.store.record_mirror_cosigned_size(size)
+    }
+
+    /// Builds the strict `mtc-tlog@v0.2.0` `/landmarks` document at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `now == 0` or the persisted landmark history is inconsistent.
+    pub fn landmarks_document(&self, now: u64) -> Result<LandmarkDocument, IssueError> {
+        Ok(self.log.landmarks_document(now)?)
+    }
+
+    /// Transitions expired issuances (`not_after < now`) that never received a
+    /// landmark certificate from `pending` to `expired` so they do not stay
+    /// indefinitely pending.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be updated.
+    pub fn expire_unlandmarked(&self, now: u64) -> Result<usize, IssueError> {
+        self.store.expire_unlandmarked(now)
+    }
+
+    /// Issuances currently in `landmark_state = 'pending'`, in log-index order.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the database cannot be read.
+    pub fn list_pending_landmarks(&self) -> Result<Vec<IssuanceRecord>, IssueError> {
+        self.store.list_pending_landmarks()
+    }
+
+    /// Allocates the next landmark covering the latest mirror-cosigned tree
+    /// size (skipping cleanly when idle) and assembles landmark-relative MTCs
+    /// for all newly covered unexpired issuances (`PLANTS-09` §§6.4.1–6.4.4).
+    ///
+    /// Also transitions any expired issuances that never received a landmark to
+    /// [`LandmarkState::Expired`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on clock errors, active/7-day cap exhaustion, log divergence, or I/O failure.
+    pub fn allocate_landmark(&mut self, now: u64) -> Result<Option<AllocatedLandmark>, IssueError> {
+        self.recover_append()?;
+        let _ = self.store.expire_unlandmarked(now)?;
+        let target_size = self.store.mirror_cosigned_size()?;
+        let extra_max_not_after = self.store.max_not_after_before(target_size)?;
+        let allocated = self.log.allocate_landmark_at(
+            target_size,
+            now,
+            SEVEN_DAYS_INCLUSIVE,
+            self.max_active_landmarks,
+            extra_max_not_after,
+        )?;
+        let _ = self.assemble_pending_landmarks(now)?;
+        Ok(allocated)
+    }
+
+    /// Assembles and persists landmark-relative MTCs for any `issued` unexpired
+    /// rows already covered by an allocated landmark, and marks expired rows
+    /// that missed a landmark as [`LandmarkState::Expired`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if a covered entry cannot be assembled or persisted.
+    pub fn assemble_pending_landmarks(&self, now: u64) -> Result<usize, IssueError> {
+        let _ = self.store.expire_unlandmarked(now)?;
+        let Some(latest) = self.log.latest_landmark() else {
+            return Ok(0);
+        };
+        let pending = self
+            .store
+            .list_pending_landmarks_before(latest.tree_size, now)?;
+        let mut assembled = 0usize;
+        for row in pending {
+            let Some(inclusion) = self.log.landmark_inclusion(row.index)? else {
+                continue;
+            };
+            if inclusion.landmark.expiry < now || inclusion.landmark.expiry < row.not_after {
+                return Err(LogError::Diverged.into());
+            }
+            let entry_bytes = self.log.entry(row.index)?;
+            let pem = assemble_landmark_certificate(&entry_bytes, &row, &inclusion)?;
+            self.store.mark_landmark_issued(&row.issuance_id, &pem)?;
+            assembled += 1;
+        }
+        Ok(assembled)
+    }
+}
+
+fn assemble_landmark_certificate(
+    entry_bytes: &[u8],
+    row: &IssuanceRecord,
+    inclusion: &LandmarkInclusion,
+) -> Result<String, IssueError> {
+    if row.log_number != crate::LOG_NUMBER {
+        return Err(IssueError::Encoding);
+    }
+    let csr = CertReq::from_der(&row.csr_der).map_err(|_| IssueError::Encoding)?;
+    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).map_err(|_| IssueError::Encoding)?;
+    let logged_entry = MtcLogEntry::decode(entry_bytes).map_err(|_| LogError::Diverged)?;
+    let MtcLogEntryBody::Tbs(tbs) = logged_entry.body else {
+        return Err(LogError::Diverged.into());
+    };
+    let certificate = SubscriberCertificate {
+        log_number: row.log_number,
+        index: row.index,
+        issuer: ca_id,
+        not_before: x509_time(row.not_before)?,
+        not_after: x509_time(row.not_after)?,
+        subject: tbs.subject,
+        extensions: tbs.extensions.ok_or(IssueError::Encoding)?,
+        spki: csr.info.public_key.clone(),
+        proof: MtcProof {
+            extensions: logged_entry.extensions,
+            start: inclusion.start,
+            end: inclusion.end,
+            inclusion_proof: inclusion.proof.clone(),
+            signatures: Vec::new(),
+        },
+    };
+    let reencoded = certificate
+        .log_entry()
+        .and_then(|entry| entry.encode())
+        .map_err(|_| IssueError::Encoding)?;
+    if reencoded.as_slice() != entry_bytes {
+        return Err(LogError::Diverged.into());
+    }
+    let leaf = tlog_core::record_hash(entry_bytes);
+    let derived =
+        evaluate_inclusion(&certificate.proof, row.index, leaf).map_err(|_| LogError::Diverged)?;
+    if derived != inclusion.hash {
+        return Err(LogError::Diverged.into());
+    }
+    let der = certificate.to_der().map_err(|_| IssueError::Encoding)?;
+    Ok(pem_encode("CERTIFICATE", &der))
 }
 
 fn verify_stored_row(row: &IssuanceRecord, stored: &[u8]) -> Result<(), IssueError> {
@@ -584,7 +823,7 @@ fn evaluate(
         }
     }
     for id in &request.identifiers {
-        if !validation_fresh(&id.validation, now) {
+        if !validation_fresh(&id.validation, &client.allowed_validation_methods, now) {
             return Err(policy(VALIDATION_STALE));
         }
     }
@@ -748,8 +987,15 @@ fn in_namespace(name: &str, suffix: &str) -> bool {
     name.as_bytes().get(at - 1) == Some(&b'.') && name.get(at..) == Some(apex)
 }
 
-fn validation_fresh(validation: &arkavo_ca_api::Validation, now: u64) -> bool {
-    if validation.method != "http-01" {
+fn validation_fresh(
+    validation: &arkavo_ca_api::Validation,
+    allowed: &[ValidationMethod],
+    now: u64,
+) -> bool {
+    let Some(method) = ValidationMethod::parse(&validation.method) else {
+        return false;
+    };
+    if !allowed.contains(&method) {
         return false;
     }
     if validation.validated_at > now.saturating_add(MAX_FUTURE_SECS) {
@@ -1243,6 +1489,7 @@ mod tests {
             kid: "ra-1".to_owned(),
             profiles: vec![Profile::MtcTlsServer],
             namespace_suffix: ".lab.test".to_owned(),
+            allowed_validation_methods: ValidationMethod::ALL.to_vec(),
         };
         let request = request_for(
             "req-ns",
@@ -1447,5 +1694,284 @@ mod tests {
                 "variant nibble: {id}"
             );
         }
+    }
+
+    #[test]
+    fn dcv_methods_allowlist_and_freshness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let client = Client::v0();
+
+        // All three RFC 8555 / RFC 8737 methods succeed when fresh (exact boundaries included).
+        for (i, method) in ["http-01", "dns-01", "tls-alpn-01"].into_iter().enumerate() {
+            for (j, validated_at) in [NOW, NOW - HOUR, NOW + MAX_FUTURE_SECS]
+                .into_iter()
+                .enumerate()
+            {
+                let mut req = request_for(
+                    &format!("req-{method}-{i}-{j}"),
+                    Profile::MtcTlsServer,
+                    &["dcv.example.test"],
+                    &["dcv.example.test"],
+                    None,
+                );
+                req.identifiers[0].validation = Validation {
+                    method: method.to_owned(),
+                    validated_at,
+                };
+                let logged = issuer.issue(&client, "ra-1", &req, NOW).expect(method);
+                assert_eq!(logged.state, IssuanceState::Logged);
+            }
+        }
+        let logged_before = issuer.log().size();
+        assert_eq!(logged_before, 9);
+
+        // Stale (> 1h old) and future-dated (> 60s ahead) fail closed for all three methods.
+        for method in ["http-01", "dns-01", "tls-alpn-01"] {
+            for (label, validated_at) in [
+                ("stale", NOW - HOUR - 1),
+                ("future", NOW + MAX_FUTURE_SECS + 1),
+            ] {
+                let mut req = request_for(
+                    &format!("req-{method}-{label}"),
+                    Profile::MtcTlsServer,
+                    &["dcv.example.test"],
+                    &["dcv.example.test"],
+                    None,
+                );
+                req.identifiers[0].validation = Validation {
+                    method: method.to_owned(),
+                    validated_at,
+                };
+                let err = issuer
+                    .issue(&client, "ra-1", &req, NOW)
+                    .expect_err("stale or future");
+                assert_policy(&err, VALIDATION_STALE);
+            }
+        }
+
+        // Empty, uppercase, padded, and unknown method strings fail closed.
+        for bad in [
+            "",
+            "HTTP-01",
+            "DNS-01",
+            "TLS-ALPN-01",
+            " http-01",
+            "http-01 ",
+            "email-01",
+            "tls-sni-01",
+        ] {
+            let mut req = request_for(
+                &format!("req-bad-{bad}"),
+                Profile::MtcTlsServer,
+                &["dcv.example.test"],
+                &["dcv.example.test"],
+                None,
+            );
+            req.identifiers[0].validation = Validation {
+                method: bad.to_owned(),
+                validated_at: NOW,
+            };
+            let err = issuer
+                .issue(&client, "ra-1", &req, NOW)
+                .expect_err("bad method");
+            assert_policy(&err, VALIDATION_STALE);
+        }
+        assert_eq!(issuer.log().size(), logged_before);
+
+        // Operator-restricted client allowlist enforces configured subset.
+        let dns_only = Client {
+            allowed_validation_methods: vec![ValidationMethod::Dns01],
+            ..Client::v0()
+        };
+        let mut req_http = request_for(
+            "req-restricted-http",
+            Profile::MtcTlsServer,
+            &["dcv.example.test"],
+            &["dcv.example.test"],
+            None,
+        );
+        req_http.identifiers[0].validation.method = "http-01".to_owned();
+        assert_policy(
+            &issuer
+                .issue(&dns_only, "ra-1", &req_http, NOW)
+                .expect_err("http-01 disallowed"),
+            VALIDATION_STALE,
+        );
+        let mut req_dns = request_for(
+            "req-restricted-dns",
+            Profile::MtcTlsServer,
+            &["dcv.example.test"],
+            &["dcv.example.test"],
+            None,
+        );
+        req_dns.identifiers[0].validation.method = "dns-01".to_owned();
+        assert!(issuer.issue(&dns_only, "ra-1", &req_dns, NOW).is_ok());
+    }
+
+    #[test]
+    fn landmark_allocation_skips_idle_enforces_expiry_cap_and_expires_missed_issuances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pem = dir.path().join("cosigner.pem");
+        let key = MlDsaKey::generate(MlDsaLevel::L44).expect("generate");
+        key.write_pem_file(&pem).expect("write pem");
+        let signer = SoftwareSigner::open(SignerRole::CaCosigner, &pem).expect("signer");
+        let log_dir = dir.path().join("log");
+        let db_path = dir.path().join("ca.db");
+        let mut issuer = Issuer::open(&log_dir, &signer, &db_path).expect("issuer");
+
+        // Before any cosigned entry: landmark allocation skips and /landmarks is `0\n0 0\n`.
+        assert_eq!(issuer.allocate_landmark(NOW).expect("idle"), None);
+        assert_eq!(
+            issuer
+                .landmarks_document(NOW)
+                .expect("doc")
+                .encode(NOW)
+                .expect("encode"),
+            "0\n0 0\n"
+        );
+
+        // Issue entry 0 (short 1-hour lifetime) and entry 1 (full 7-day lifetime).
+        let req0 = request_for(
+            "req-lm-0",
+            Profile::MtcTlsServer,
+            &["short.example.test"],
+            &["short.example.test"],
+            Some(NOW + HOUR),
+        );
+        let req1 = request_for(
+            "req-lm-1",
+            Profile::MtcTlsServer,
+            &["full.example.test"],
+            &["full.example.test"],
+            None,
+        );
+        let issued0 = issuer
+            .issue(&Client::v0(), "ra-1", &req0, NOW)
+            .expect("issue 0");
+        let issued1 = issuer
+            .issue(&Client::v0(), "ra-1", &req1, NOW)
+            .expect("issue 1");
+
+        // Checkpoint + standalone mark_issued WITHOUT mirror cosigning yet: landmark still skips.
+        let cp = issuer.log.checkpoint_at(&signer, NOW).expect("cp");
+        assert_eq!(cp.size, 2);
+        issuer
+            .mark_issued(
+                &issued0.issuance_id,
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+            )
+            .expect("mark 0");
+        issuer
+            .mark_issued(
+                &issued1.issuance_id,
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+            )
+            .expect("mark 1");
+        assert_eq!(
+            issuer.allocate_landmark(NOW + 10).expect("no mirror yet"),
+            None
+        );
+
+        // Record mirror cosigned size = 2. Now simulate entry 0 expiring BEFORE landmark 1 allocates!
+        issuer
+            .record_mirror_cosigned_size(2)
+            .expect("record cosigned");
+        let alloc_time = NOW + HOUR + 60;
+        let lm1 = issuer
+            .allocate_landmark(alloc_time)
+            .expect("allocate lm1")
+            .expect("lm1 created");
+        assert_eq!(lm1.number, 1);
+        assert_eq!(lm1.tree_size, 2);
+        assert!(lm1.expiry >= alloc_time + SEVEN_DAYS_INCLUSIVE);
+        assert!(lm1.expiry >= issued1.not_after);
+
+        // Entry 0 expired before landmark allocation: marked Expired, never pending, PEM stays None.
+        let row0 = issuer.status(&issued0.issuance_id).expect("row0");
+        assert_eq!(row0.landmark_state, LandmarkState::Expired);
+        assert!(row0.landmark_certificate_pem.is_none());
+
+        // Entry 1 was unexpired: landmark-relative MTC assembled with 0 cosignatures.
+        let row1 = issuer.status(&issued1.issuance_id).expect("row1");
+        assert_eq!(row1.landmark_state, LandmarkState::Issued);
+        let pem1 = row1.landmark_certificate_pem.as_deref().expect("pem1");
+        let der1 = arkavo_ca_api::keys::pem_decode(pem1, "CERTIFICATE").expect("der1");
+        let cert1 = SubscriberCertificate::from_der(&der1).expect("cert1");
+        assert_eq!(cert1.index, 1);
+        assert!(cert1.proof.signatures.is_empty());
+        assert_eq!((cert1.proof.start, cert1.proof.end), (1, 2));
+        assert!(issuer.list_pending_landmarks().expect("pending").is_empty());
+
+        // Idle call at same tree_size skips allocation (no duplicate tree size).
+        assert_eq!(
+            issuer.allocate_landmark(alloc_time + 10).expect("idle"),
+            None
+        );
+
+        // Persists across restart.
+        drop(issuer);
+        let mut reopened = Issuer::open(&log_dir, &signer, &db_path).expect("reopen");
+        assert_eq!(reopened.mirror_cosigned_size().expect("mirror size"), 2);
+        assert_eq!(reopened.log().latest_landmark(), Some(lm1));
+        assert_eq!(
+            reopened
+                .status(&issued1.issuance_id)
+                .expect("row1")
+                .landmark_certificate_pem
+                .as_deref(),
+            Some(pem1)
+        );
+
+        // Enforce active / 7-day landmark cap (CQRP §2.6.2).
+        reopened.set_max_active_landmarks(2).expect("cap=2");
+        let mut req2 = request_for(
+            "req-lm-2",
+            Profile::MtcTlsServer,
+            &["third.example.test"],
+            &["third.example.test"],
+            None,
+        );
+        req2.identifiers[0].validation.validated_at = alloc_time + 20;
+        reopened
+            .issue(&Client::v0(), "ra-1", &req2, alloc_time + 20)
+            .expect("issue 2");
+        let cp2 = reopened
+            .log
+            .checkpoint_at(&signer, alloc_time + 25)
+            .expect("cp2");
+        reopened
+            .record_mirror_cosigned_size(cp2.size)
+            .expect("cosign 3");
+        let lm2 = reopened
+            .allocate_landmark(alloc_time + 30)
+            .expect("lm2")
+            .expect("lm2 allocated");
+        assert_eq!(lm2.number, 2);
+        assert!(lm2.tree_size > lm1.tree_size);
+        assert!(lm2.expiry >= lm1.expiry);
+
+        let mut req3 = request_for(
+            "req-lm-3",
+            Profile::MtcTlsServer,
+            &["fourth.example.test"],
+            &["fourth.example.test"],
+            None,
+        );
+        req3.identifiers[0].validation.validated_at = alloc_time + 40;
+        reopened
+            .issue(&Client::v0(), "ra-1", &req3, alloc_time + 40)
+            .expect("issue 3");
+        let cp3 = reopened
+            .log
+            .checkpoint_at(&signer, alloc_time + 45)
+            .expect("cp3");
+        reopened
+            .record_mirror_cosigned_size(cp3.size)
+            .expect("cosign 4");
+        assert!(matches!(
+            reopened.allocate_landmark(alloc_time + 50),
+            Err(IssueError::Log(LogError::LandmarkCapReached))
+        ));
     }
 }

@@ -240,13 +240,15 @@ mod tests {
     }
 
     #[test]
-    fn key_provider_rejects_classical_and_accepts_mldsa() -> Result<(), Box<dyn std::error::Error>> {
+    fn key_provider_rejects_classical_and_accepts_mldsa() -> Result<(), Box<dyn std::error::Error>>
+    {
         use ::aws_lc_rs::rand::SystemRandom;
         use ::aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 
         let p = provider();
-        let ecdsa = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-            .map_err(|_| "ecdsa")?;
+        let ecdsa =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .map_err(|_| "ecdsa")?;
         let ecdsa_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ecdsa.as_ref().to_vec()));
         assert!(p.key_provider.load_private_key(ecdsa_der).is_err());
 

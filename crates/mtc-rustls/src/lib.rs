@@ -9,7 +9,7 @@ mod client;
 mod error;
 mod verify;
 
-pub use bundle::TRUST_BUNDLE_AAD;
+pub use bundle::{TRUST_BUNDLE_AAD, TrustedSubtree};
 pub use client::client_config;
 pub use error::Error;
 pub use verify::MtcServerVerifier;

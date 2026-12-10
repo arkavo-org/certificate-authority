@@ -38,8 +38,9 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
-use crate::mirror::{MirrorClient, parse_https_base_url};
-use crate::{Client, IssueError, Issuer, Signer, SignerRole};
+use crate::log::AllocatedLandmark;
+use crate::mirror::{MirrorClient, build_signed_landmarks, parse_https_base_url};
+use crate::{Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod};
 
 const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
 const CA_ID: &str = "32473.1001";
@@ -119,6 +120,10 @@ pub struct CaHttpConfig {
     pub ca_validity: Option<(u64, u64)>,
     /// Additional infrastructure SPKI DERs (TLS leaves/roots) blocked from subscriber issuance.
     pub blocked_spkis: Vec<Vec<u8>>,
+    /// Allowed DCV methods (`None` defaults to `http-01`, `dns-01`, `tls-alpn-01`).
+    pub allowed_validation_methods: Option<Vec<ValidationMethod>>,
+    /// Active and rolling 7-day landmark cap (`None` defaults to `CQRP_MAX_ACTIVE_LANDMARKS`).
+    pub max_active_landmarks: Option<usize>,
 }
 
 /// Shared CA HTTP state. Cheap to clone.
@@ -131,6 +136,7 @@ struct Inner {
     issuer: Arc<Mutex<Issuer>>,
     publish_lock: Mutex<()>,
     signer: Arc<dyn Signer>,
+    log_operator: Option<Arc<dyn Signer>>,
     mirror: MlDsaPublicKey,
     client: Client,
     client_key: MlDsaPublicKey,
@@ -181,7 +187,23 @@ impl CaHttp {
             &log_prefix,
             config.ca_validity,
         )?;
+        let allowed_validation_methods = match config.allowed_validation_methods {
+            Some(methods) => {
+                if methods.is_empty() {
+                    return Err(CaHttpError::Config(
+                        "allowed validation methods must not be empty",
+                    ));
+                }
+                methods
+            }
+            None => ValidationMethod::ALL.to_vec(),
+        };
         let mut issuer = Issuer::open(&config.log_dir, config.signer.as_ref(), &config.database)?;
+        if let Some(max_active) = config.max_active_landmarks {
+            issuer
+                .set_max_active_landmarks(max_active)
+                .map_err(|_| CaHttpError::Config("invalid max active landmarks"))?;
+        }
         let mut blocked = vec![
             config.signer.public_key().spki_der(),
             config.mirror.spki_der(),
@@ -196,12 +218,14 @@ impl CaHttp {
             kid: config.client_key.key_id(),
             profiles: vec![Profile::MtcTlsServer],
             namespace_suffix: ".test".to_owned(),
+            allowed_validation_methods,
         };
         Ok(Self {
             inner: Arc::new(Inner {
                 issuer: Arc::new(Mutex::new(issuer)),
                 publish_lock: Mutex::new(()),
                 signer: config.signer,
+                log_operator: config.bundle_signer,
                 mirror: config.mirror,
                 client,
                 client_key: config.client_key,
@@ -260,6 +284,80 @@ impl CaHttp {
             self.inner.signer.as_ref(),
             &self.inner.mirror,
             client,
+        )
+        .await
+    }
+
+    /// Returns `true` when an ML-DSA-87 `SignerRole::LogOperator` key is configured
+    /// for signing `/trust/bundle.cose` and `/landmarks` publications.
+    #[must_use]
+    pub fn has_log_operator(&self) -> bool {
+        self.inner.log_operator.is_some()
+    }
+
+    /// Latest allocated landmark number (`0` when no landmarks exist yet).
+    pub async fn latest_landmark_number(&self) -> u64 {
+        let issuer = self.inner.issuer.lock().await;
+        issuer
+            .log()
+            .latest_landmark()
+            .map_or(0, |landmark| landmark.number)
+    }
+
+    /// Allocates the next landmark at `now` covering mirror-cosigned entries
+    /// (skipping cleanly when idle) and assembles landmark-relative MTCs.
+    ///
+    /// # Errors
+    ///
+    /// See [`Issuer::allocate_landmark`].
+    pub async fn allocate_landmark_at(
+        &self,
+        now: u64,
+    ) -> Result<Option<AllocatedLandmark>, IssueError> {
+        let mut issuer = self.inner.issuer.lock().await;
+        issuer.allocate_landmark(now)
+    }
+
+    /// Allocates the next landmark using the current system clock.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the system clock is unavailable or landmark allocation fails.
+    pub async fn allocate_landmark_now(&self) -> Result<Option<AllocatedLandmark>, IssueError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| crate::LogError::Timestamp)?;
+        self.allocate_landmark_at(now).await
+    }
+
+    /// Signs the current `mtc-tlog@v0.2.0` `/landmarks` document with the
+    /// configured `SignerRole::LogOperator` key and pushes it to
+    /// `{mirror}/mtc/mirror/landmarks`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if no log-operator signer is configured, the clock fails,
+    /// or the serving host rejects the upload.
+    pub async fn publish_landmarks_with_client(
+        &self,
+        client: &MirrorClient,
+    ) -> Result<u64, crate::mirror::MirrorError> {
+        let Some(operator) = self.inner.log_operator.as_deref() else {
+            return Err(crate::mirror::MirrorError::Protocol(
+                "log operator signer not configured".to_owned(),
+            ));
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| crate::mirror::MirrorError::Protocol("clock".to_owned()))?;
+        let _publish = self.inner.publish_lock.lock().await;
+        crate::mirror::publish_landmarks_locked_with_client(
+            &self.inner.issuer,
+            operator,
+            client,
+            now,
         )
         .await
     }
@@ -485,13 +583,16 @@ pub fn restricted_router(state: CaHttp) -> Router {
         .with_state(state)
 }
 
-/// Public MTC trust routes.
+/// Public MTC trust and landmark routes.
 pub fn public_router(state: CaHttp) -> Router {
     Router::new()
         .route("/trust", get(trust_index))
         .route("/trust/bundle.json", get(trust_bundle))
         .route("/trust/bundle.cose", get(trust_bundle_cose))
         .route("/trust/mtc-ca-1001.pem", get(ca_pem))
+        .route("/trust/landmarks", get(landmarks_text))
+        .route("/trust/landmarks.cose", get(landmarks_cose))
+        .route("/mtc/ca/32473.1001/1/landmarks", get(landmarks_text))
         .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
         .layer(
             ServiceBuilder::new()
@@ -540,12 +641,19 @@ async fn trust_index(State(state): State<CaHttp>) -> axum::response::Response {
         .bundle_cose
         .as_ref()
         .map(|_| format!("{origin}/trust/bundle.cose"));
+    let signed_landmarks_url = state
+        .inner
+        .log_operator
+        .as_ref()
+        .map(|_| format!("{origin}/trust/landmarks.cose"));
     public_json_response(
         StatusCode::OK,
         &TrustIndex {
             bundle_url: format!("{origin}/trust/bundle.json"),
             signed_bundle_url,
             ca_certificate_url: format!("{origin}/trust/mtc-ca-1001.pem"),
+            landmarks_url: format!("{origin}/trust/landmarks"),
+            signed_landmarks_url,
         },
     )
 }
@@ -601,6 +709,74 @@ async fn ca_pem(State(state): State<CaHttp>) -> axum::response::Response {
     pem_response(&state.inner.ca_pem)
 }
 
+async fn landmarks_text(State(state): State<CaHttp>) -> axum::response::Response {
+    let now = match unix_now() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    let issuer = state.inner.issuer.lock().await;
+    let encoded = match issuer
+        .landmarks_document(now)
+        .ok()
+        .and_then(|doc| doc.encode(now).ok())
+    {
+        Some(encoded) => encoded,
+        None => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mtc::LANDMARKS_CONTENT_TYPE),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        encoded.into_bytes(),
+    )
+        .into_response()
+}
+
+async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response {
+    let Some(operator) = state.inner.log_operator.as_deref() else {
+        return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
+    };
+    let now = match unix_now() {
+        Ok(now) => now,
+        Err(response) => return response,
+    };
+    let issuer = state.inner.issuer.lock().await;
+    let Ok((_, cose)) = build_signed_landmarks(&issuer, operator, now) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+    };
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(COSE_SIGN1_MEDIA_TYPE),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_PUBLIC),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        cose,
+    )
+        .into_response()
+}
+
 impl CaHttp {
     async fn handle_issue(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
         let verified = match self.verify(headers, body, Operation::Issue) {
@@ -632,6 +808,7 @@ impl CaHttp {
             }
         };
         let request_id = request.request_id.clone();
+        let validation_methods = summarize_validation_methods(&request.identifiers);
         let client = self.inner.client.clone();
         let kid = verified.kid.clone();
         let mut guard = Arc::clone(&self.inner.issuer).lock_owned().await;
@@ -640,7 +817,14 @@ impl CaHttp {
         let logged = match result {
             Ok(Ok(logged)) => logged,
             Ok(Err(err)) => {
-                return issue_problem("issue", &verified.kid, &request_id, &req_hash, &err);
+                return issue_problem(
+                    "issue",
+                    &verified.kid,
+                    &request_id,
+                    &req_hash,
+                    Some(&validation_methods),
+                    &err,
+                );
             }
             Err(_) => {
                 tracing::error!(
@@ -659,6 +843,7 @@ impl CaHttp {
             issuance_id = %logged.issuance_id,
             serial = %logged.serial,
             log_index = logged.index,
+            validation_methods = %validation_methods,
             request_sha256 = %req_hash,
             "issuance.logged"
         );
@@ -708,6 +893,7 @@ impl CaHttp {
                     &verified.kid,
                     &request.issuance_id,
                     &req_hash,
+                    None,
                     &err,
                 );
             }
@@ -725,10 +911,10 @@ impl CaHttp {
         if record.state == IssuanceState::Rejected {
             return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
         }
-        let certificate_pem = if record.state == IssuanceState::Issued {
-            record.certificate_pem
+        let (certificate_pem, landmark_certificate_pem) = if record.state == IssuanceState::Issued {
+            (record.certificate_pem, record.landmark_certificate_pem)
         } else {
-            None
+            (None, None)
         };
         json_response(
             StatusCode::OK,
@@ -736,7 +922,7 @@ impl CaHttp {
                 state: record.state,
                 serial: record.serial,
                 certificate_pem,
-                landmark_certificate_pem: None,
+                landmark_certificate_pem,
                 not_before: Some(record.not_before),
                 not_after: Some(record.not_after),
                 detail: None,
@@ -834,11 +1020,28 @@ fn envelope_problem(op: &str, err: &EnvelopeError) -> axum::response::Response {
     }
 }
 
+fn summarize_validation_methods(identifiers: &[arkavo_ca_api::Identifier]) -> String {
+    let mut tags: Vec<&'static str> = Vec::new();
+    for id in identifiers {
+        let tag = ValidationMethod::parse(&id.validation.method)
+            .map_or("unsupported", ValidationMethod::as_str);
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    if tags.is_empty() {
+        "none".to_owned()
+    } else {
+        tags.join(",")
+    }
+}
+
 fn issue_problem(
     op: &str,
     client_kid: &str,
     request_id: &str,
     request_sha256: &str,
+    validation_methods: Option<&str>,
     err: &IssueError,
 ) -> axum::response::Response {
     match err {
@@ -847,6 +1050,7 @@ fn issue_problem(
                 client_kid = client_kid,
                 request_id = request_id,
                 request_sha256 = request_sha256,
+                validation_methods = validation_methods.unwrap_or("n/a"),
                 problem_type = err.problem_type(),
                 reason = err.detail().unwrap_or("policy"),
                 "issuance.rejected"
@@ -1144,6 +1348,9 @@ struct TrustIndex {
     #[serde(skip_serializing_if = "Option::is_none")]
     signed_bundle_url: Option<String>,
     ca_certificate_url: String,
+    landmarks_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_landmarks_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1254,6 +1461,8 @@ mod tests {
             log_prefix_url: None,
             ca_validity: None,
             blocked_spkis: Vec::new(),
+            allowed_validation_methods: None,
+            max_active_landmarks: None,
         })
         .expect("ca http");
         assert!(dir.path().join("ca.db").is_file());
@@ -1480,13 +1689,20 @@ mod tests {
                 "kid-1",
                 "req-1",
                 "deadbeef",
+                Some("dns-01"),
                 &IssueError::Policy {
                     detail: "caa-unsupported",
                 },
             );
             assert_eq!(policy_resp.status(), StatusCode::FORBIDDEN);
-            let conflict_resp =
-                issue_problem("issue", "kid-1", "req-2", "cafebabe", &IssueError::Conflict);
+            let conflict_resp = issue_problem(
+                "issue",
+                "kid-1",
+                "req-2",
+                "cafebabe",
+                Some("http-01"),
+                &IssueError::Conflict,
+            );
             assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
             let auth_resp = envelope_problem("issue", &EnvelopeError::BadSignature);
             assert_eq!(auth_resp.status(), StatusCode::UNAUTHORIZED);
@@ -1506,6 +1722,183 @@ mod tests {
         assert_eq!(logged.matches("auth.replay").count(), 1, "{logged}");
         assert!(logged.contains("caa-unsupported"), "{logged}");
         assert!(logged.contains("deadbeef"), "{logged}");
+        assert!(logged.contains("dns-01"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn http_accepts_dns01_and_tls_alpn01_and_serves_landmarks() {
+        let fixture = fixture();
+        // Public /trust/landmarks and /trust/landmarks.cose start at empty `0\n0 0\n`.
+        let (status, headers, raw_landmarks) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/landmarks",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type(&headers), Some(mtc::LANDMARKS_CONTENT_TYPE));
+        assert_eq!(raw_landmarks.as_ref(), b"0\n0 0\n");
+
+        let (status, cose_headers, cose_landmarks) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/landmarks.cose",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type(&cose_headers), Some(COSE_SIGN1_MEDIA_TYPE));
+        let op_pub = MlDsaPublicKey::from_spki_der(&fixture.operator_spki).expect("op pub");
+        let verified_empty =
+            arkavo_ca_api::verify_landmarks(&cose_landmarks, crate::LOG_ORIGIN, &op_pub)
+                .expect("verify empty landmarks cose");
+        assert_eq!(verified_empty, b"0\n0 0\n");
+
+        // dns-01 and tls-alpn-01 pass; malformed/unsupported methods fail closed with 403.
+        let mut dns_req = issue_request("req-dns01", Profile::MtcTlsServer, "dns01.example.test");
+        dns_req.identifiers[0].validation.method = "dns-01".to_owned();
+        let (status, _, dns_body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &dns_req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let dns_issued: serde_json::Value = serde_json::from_slice(&dns_body).expect("dns json");
+        let dns_id = dns_issued["issuance_id"]
+            .as_str()
+            .expect("dns id")
+            .to_owned();
+
+        let mut alpn_req =
+            issue_request("req-alpn01", Profile::MtcTlsServer, "alpn01.example.test");
+        alpn_req.identifiers[0].validation.method = "tls-alpn-01".to_owned();
+        let (status, _, _) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::Issue, &alpn_req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        for bad_method in ["", "HTTP-01", "email-01"] {
+            let mut bad_req = issue_request(
+                &format!("req-bad-{bad_method}"),
+                Profile::MtcTlsServer,
+                "bad.example.test",
+            );
+            bad_req.identifiers[0].validation.method = bad_method.to_owned();
+            let (status, _, body) = oneshot(
+                restricted_router(fixture.app.clone()),
+                "POST",
+                "/v1/issue",
+                Some(COSE_SIGN1_MEDIA_TYPE),
+                cose(&fixture.ra, Operation::Issue, &bad_req),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "method={bad_method}");
+            let prob: serde_json::Value = serde_json::from_slice(&body).expect("problem");
+            assert_eq!(prob["detail"], "validation-stale");
+        }
+
+        // Simulate checkpoint + mirror cosigning + standalone issuance, then check status
+        // before and after landmark allocation.
+        {
+            let mut guard = fixture.app.lock().await;
+            let signer = Arc::clone(&fixture.app.inner.signer);
+            let cp = guard.checkpoint(signer.as_ref()).expect("checkpoint");
+            guard
+                .record_mirror_cosigned_size(cp.size)
+                .expect("record cosigned");
+            guard
+                .mark_issued(
+                    &dns_id,
+                    "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+                )
+                .expect("mark issued");
+        }
+        let status_req = StatusRequest {
+            issuance_id: dns_id.clone(),
+        };
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue/status",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::IssueStatus, &status_req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let before: StatusResponse = serde_json::from_slice(&body).expect("status before");
+        assert_eq!(before.state, IssuanceState::Issued);
+        assert!(before.certificate_pem.is_some());
+        assert!(before.landmark_certificate_pem.is_none());
+
+        let allocated = fixture
+            .app
+            .allocate_landmark_now()
+            .await
+            .expect("allocate")
+            .expect("allocated landmark 1");
+        assert_eq!(allocated.number, 1);
+        assert_eq!(allocated.tree_size, 2);
+
+        let (status, _, body) = oneshot(
+            restricted_router(fixture.app.clone()),
+            "POST",
+            "/v1/issue/status",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&fixture.ra, Operation::IssueStatus, &status_req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after: StatusResponse = serde_json::from_slice(&body).expect("status after");
+        assert_eq!(after.state, IssuanceState::Issued);
+        let lm_pem = after
+            .landmark_certificate_pem
+            .as_deref()
+            .expect("landmark cert pem");
+        let lm_der = arkavo_ca_api::keys::pem_decode(lm_pem, "CERTIFICATE").expect("lm der");
+        let lm_cert = mtc::SubscriberCertificate::from_der(&lm_der).expect("parse lm cert");
+        assert!(lm_cert.proof.signatures.is_empty());
+        assert_eq!(lm_cert.index, 0);
+
+        // Public /mtc/ca/32473.1001/1/landmarks and /trust/landmarks.cose now reflect landmark 1.
+        let (status, _, text_bytes) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/mtc/ca/32473.1001/1/landmarks",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed = mtc::LandmarkDocument::parse(&text_bytes, unix_secs()).expect("parse doc");
+        assert_eq!(parsed.latest_landmark, 1);
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].tree_size, 2);
+        assert_eq!(parsed.entries[1], mtc::Landmark::ZERO);
+
+        let (status, _, cose_bytes) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/landmarks.cose",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let verified_bytes =
+            arkavo_ca_api::verify_landmarks(&cose_bytes, crate::LOG_ORIGIN, &op_pub)
+                .expect("verify non-empty landmarks cose");
+        assert_eq!(verified_bytes, text_bytes);
     }
 
     #[tokio::test]
