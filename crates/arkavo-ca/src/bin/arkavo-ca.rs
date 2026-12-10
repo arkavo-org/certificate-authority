@@ -1,15 +1,17 @@
 //! CA process. Restricted mTLS on `:8445`, public MTC trust on `:8443`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arkavo_ca::caa::{CaaResolver, DnsCaaResolver};
 use arkavo_ca::http::{
-    CaHttp, CaHttpConfig, CaHttpError, MAX_PUBLIC_CONNECTIONS, MAX_RESTRICTED_CONNECTIONS,
-    serve_tls,
+    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_PUBLIC_CONNECTIONS,
+    MAX_RESTRICTED_CONNECTIONS, serve_tls,
 };
 use arkavo_ca::mirror::{MirrorClient, MirrorError};
+use arkavo_ca::policy::{namespace_is_test, validate_issuer_domain, validate_namespace_suffix};
 use arkavo_ca::public_router;
 use arkavo_ca::{
     Signer, SignerError, SignerRole, SoftwareSigner, ValidationMethod, require_distinct_spkis,
@@ -115,6 +117,65 @@ struct Args {
     /// PEM trust anchor for an https `--mirror-url`.
     #[arg(long)]
     mirror_root: Option<PathBuf>,
+    /// RA client namespace suffix; names must be strictly below it (default `.test`).
+    /// A suffix outside `.test` needs at least two labels and `--caa-issuer-domain`.
+    #[arg(long)]
+    ra_namespace_suffix: Option<String>,
+    /// Issuer domain this CA looks for in CAA `issue` properties (RFC 8659), such as
+    /// `ca.arkavo.net`. Enables CAA checking for names outside `.test`.
+    #[arg(long)]
+    caa_issuer_domain: Option<String>,
+    /// Recursive DNS resolver for CAA lookups (`IP` or `IP:PORT`, repeatable). Defaults to
+    /// the `nameserver` lines of `/etc/resolv.conf`. Use a DNSSEC-validating resolver.
+    #[arg(long = "caa-dns-server")]
+    caa_dns_server: Vec<String>,
+}
+
+/// Namespace and CAA settings checked before any file is read.
+#[derive(Debug, PartialEq, Eq)]
+struct PolicyFlags {
+    namespace_suffix: Option<String>,
+    caa: Option<(String, Vec<SocketAddr>)>,
+}
+
+fn policy_flags(args: &Args) -> Result<PolicyFlags, StartupError> {
+    let namespace_suffix = match &args.ra_namespace_suffix {
+        Some(raw) => Some(validate_namespace_suffix(raw).map_err(StartupError::Message)?),
+        None => None,
+    };
+    let mut servers = Vec::with_capacity(args.caa_dns_server.len());
+    for raw in &args.caa_dns_server {
+        let addr = raw
+            .parse::<SocketAddr>()
+            .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+            .map_err(|_| StartupError::Message("caa-dns-server must be IP or IP:PORT"))?;
+        servers.push(addr);
+    }
+    let caa = match &args.caa_issuer_domain {
+        Some(raw) => Some((
+            validate_issuer_domain(raw).map_err(StartupError::Message)?,
+            servers,
+        )),
+        None if !servers.is_empty() => {
+            return Err(StartupError::Message(
+                "caa-dns-server requires caa-issuer-domain",
+            ));
+        }
+        None => None,
+    };
+    if caa.is_none()
+        && namespace_suffix
+            .as_deref()
+            .is_some_and(|suffix| !namespace_is_test(suffix))
+    {
+        return Err(StartupError::Message(
+            "a ra-namespace-suffix outside .test requires caa-issuer-domain",
+        ));
+    }
+    Ok(PolicyFlags {
+        namespace_suffix,
+        caa,
+    })
 }
 
 #[tokio::main]
@@ -127,6 +188,23 @@ async fn main() -> Result<(), StartupError> {
         .with_writer(std::io::stderr)
         .try_init();
     let args = Args::parse();
+    let policy = policy_flags(&args)?;
+    let caa = match policy.caa {
+        Some((issuer_domain, servers)) => {
+            let resolver = if servers.is_empty() {
+                DnsCaaResolver::from_system_resolv_conf()
+            } else {
+                DnsCaaResolver::new(servers)
+            }
+            .map_err(|_| StartupError::Message("no DNS resolver for CAA lookups"))?;
+            tracing::info!(issuer_domain = %issuer_domain, "caa.enabled");
+            Some(CaaConfig {
+                issuer_domain,
+                resolver: Arc::new(resolver) as Arc<dyn CaaResolver>,
+            })
+        }
+        None => None,
+    };
     if args.mirror_url.is_some() != args.mirror_root.is_some() {
         return Err(StartupError::Message("mirror url and mirror root"));
     }
@@ -245,6 +323,8 @@ async fn main() -> Result<(), StartupError> {
         blocked_spkis,
         allowed_validation_methods,
         max_active_landmarks: Some(args.max_active_landmarks),
+        namespace_suffix: policy.namespace_suffix,
+        caa,
     })?;
     let restricted_tls = Arc::new(restricted_tls);
     let public_tls = Arc::new(public_tls);
@@ -405,4 +485,112 @@ fn certificate_spki(cert: &CertificateDer<'_>) -> Result<Vec<u8>, StartupError> 
 
 fn chain_spkis(chain: &[CertificateDer<'static>]) -> Result<Vec<Vec<u8>>, StartupError> {
     chain.iter().map(certificate_spki).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{Args, PolicyFlags, policy_flags};
+    use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Args {
+        let mut argv = vec![
+            "arkavo-ca",
+            "--log-dir",
+            "l",
+            "--sqlite",
+            "s",
+            "--ca-cosigner",
+            "c",
+            "--mirror-spki",
+            "m",
+            "--ra-client-spki",
+            "r",
+            "--restricted-cert",
+            "rc",
+            "--restricted-key",
+            "rk",
+            "--public-cert",
+            "pc",
+            "--public-key",
+            "pk",
+            "--client-auth-root",
+            "car",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).expect("args")
+    }
+
+    #[test]
+    fn default_policy_flags_are_test_only() {
+        assert_eq!(
+            policy_flags(&parse(&[])).expect("flags"),
+            PolicyFlags {
+                namespace_suffix: None,
+                caa: None,
+            }
+        );
+    }
+
+    #[test]
+    fn real_domain_suffix_requires_caa_issuer() {
+        assert!(policy_flags(&parse(&["--ra-namespace-suffix", ".arkavo.net"])).is_err());
+        let flags = policy_flags(&parse(&[
+            "--ra-namespace-suffix",
+            "arkavo.net",
+            "--caa-issuer-domain",
+            "ca.arkavo.net",
+            "--caa-dns-server",
+            "127.0.0.1",
+            "--caa-dns-server",
+            "[::1]:5353",
+        ]))
+        .expect("flags");
+        assert_eq!(flags.namespace_suffix.as_deref(), Some(".arkavo.net"));
+        let (issuer, servers) = flags.caa.expect("caa");
+        assert_eq!(issuer, "ca.arkavo.net");
+        assert_eq!(
+            servers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["127.0.0.1:53", "[::1]:5353"]
+        );
+        // `.test` suffixes need no CAA issuer.
+        let flags = policy_flags(&parse(&["--ra-namespace-suffix", ".lab.test"])).expect("flags");
+        assert_eq!(flags.namespace_suffix.as_deref(), Some(".lab.test"));
+    }
+
+    #[test]
+    fn bad_policy_flags_are_refused() {
+        for bad in [
+            &["--ra-namespace-suffix", ""][..],
+            &[
+                "--ra-namespace-suffix",
+                ".net",
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+            ],
+            &[
+                "--ra-namespace-suffix",
+                "*.arkavo.net",
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+            ],
+            &[
+                "--ra-namespace-suffix",
+                ".ARKAVO.net",
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+            ],
+            &["--caa-issuer-domain", "*.arkavo.net"],
+            &["--caa-issuer-domain", "net"],
+            &["--caa-dns-server", "127.0.0.1"],
+            &[
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+                "--caa-dns-server",
+                "resolver.lan",
+            ],
+        ] {
+            assert!(policy_flags(&parse(bad)).is_err(), "{bad:?}");
+        }
+    }
 }

@@ -514,6 +514,8 @@ async fn landmarks_and_dcv_methods_end_to_end_with_tls_verification() {
         blocked_spkis: Vec::new(),
         allowed_validation_methods: None,
         max_active_landmarks: None,
+        namespace_suffix: None,
+        caa: None,
     })
     .expect("open ca");
 
