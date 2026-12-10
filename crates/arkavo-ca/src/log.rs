@@ -230,27 +230,36 @@ struct Overlay<'a> {
 
 impl HashReader for Overlay<'_> {
     fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
-        let disk = DiskHashes {
-            dir: self.dir,
-            size: self.committed_size,
+        let committed: Vec<u64> = indexes
+            .iter()
+            .copied()
+            .filter(|&index| index < self.at)
+            .collect();
+        let mut disk_hashes = if committed.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            DiskHashes {
+                dir: self.dir,
+                size: self.committed_size,
+            }
+            .read_hashes(&committed)?
+            .into_iter()
         };
-        let mut out = Vec::with_capacity(indexes.len());
-        for &index in indexes {
-            if index < self.at {
-                let mut got = disk.read_hashes(&[index])?;
-                out.push(got.pop().ok_or(TlogError::IndexesNotInTree)?);
-            } else {
-                let offset =
-                    usize::try_from(index - self.at).map_err(|_| TlogError::BadMath)?;
-                out.push(
+        indexes
+            .iter()
+            .map(|&index| {
+                if index < self.at {
+                    disk_hashes.next().ok_or(TlogError::IndexesNotInTree)
+                } else {
+                    let offset =
+                        usize::try_from(index - self.at).map_err(|_| TlogError::BadMath)?;
                     self.fresh
                         .get(offset)
                         .copied()
-                        .ok_or(TlogError::IndexesNotInTree)?,
-                );
-            }
-        }
-        Ok(out)
+                        .ok_or(TlogError::IndexesNotInTree)
+                }
+            })
+            .collect()
     }
 }
 
@@ -601,6 +610,15 @@ impl IssuanceLog {
                 read_exact(&self.dir.join(tiles::bundle_path(tile_index, width_before)))?;
             let parsed = tiles::decode_bundle_exact(&existing, width_before)
                 .map_err(|_| LogError::Diverged)?;
+            // Verify every entry in the existing partial bundle against the
+            // committed level-0 hash tile (and cache when populated) so on-disk
+            // corruption is never silently carried forward even when uncached.
+            let expected_tile = read_exact(
+                &self
+                    .dir
+                    .join(TlogTile::new(0, tile_index, width_before, None).path()),
+            )?;
+            let mut actual_hashes = Vec::with_capacity(parsed.len() * 32);
             let base = tile_index * full;
             for (offset, entry) in parsed.iter().enumerate() {
                 let at = base + u64::try_from(offset).map_err(|_| LogError::Diverged)?;
@@ -609,6 +627,10 @@ impl IssuanceLog {
                 {
                     return Err(LogError::Diverged);
                 }
+                actual_hashes.extend_from_slice(&record_hash(entry).0);
+            }
+            if actual_hashes != expected_tile {
+                return Err(LogError::Diverged);
             }
             existing
         };
@@ -1449,6 +1471,30 @@ mod tests {
             IssuanceLog::open(&log_dir, &signer),
             Err(LogError::Diverged)
         ));
+    }
+
+    #[test]
+    fn append_detects_tampered_uncached_partial_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = signer_at(dir.path());
+        let log_dir = dir.path().join("log");
+        let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+        log.append(&entry()).expect("append 0");
+        drop(log);
+
+        // Reopen starts with an empty entry_cache.
+        let mut reopened = IssuanceLog::open(&log_dir, &signer).expect("reopen");
+        assert!(reopened.entry_cache.is_empty());
+
+        // Tamper with the on-disk partial bundle entry byte without altering its length.
+        let bundle = log_dir.join(tiles::bundle_path(0, 1));
+        let mut bytes = fs::read(&bundle).expect("read bundle");
+        let last = bytes.last_mut().expect("non-empty bundle");
+        *last ^= 0x01;
+        fs::write(&bundle, &bytes).expect("tamper bundle");
+
+        assert!(matches!(reopened.append(&entry()), Err(LogError::Diverged)));
+        assert_eq!(reopened.size(), 1);
     }
 
     #[test]
