@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use arkavo_ca::http::{
     CaHttp, CaHttpConfig, CaHttpError, MAX_PUBLIC_CONNECTIONS, MAX_RESTRICTED_CONNECTIONS,
-    hardened_server,
+    serve_tls,
 };
 use arkavo_ca::mirror::{MirrorClient, MirrorError};
 use arkavo_ca::public_router;
@@ -17,7 +17,6 @@ use arkavo_ca::{
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
 use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey};
-use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
@@ -111,7 +110,6 @@ async fn main() -> Result<(), StartupError> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
-        .with_ansi(false)
         .try_init();
     let args = Args::parse();
     if args.mirror_url.is_some() != args.mirror_root.is_some() {
@@ -161,9 +159,7 @@ async fn main() -> Result<(), StartupError> {
     let cosigner_spki = signer.public_key().spki_der();
     let mirror_spki = mirror.spki_der();
     let client_spki = client_key.spki_der();
-    let bundle_signer_spki = bundle_signer
-        .as_ref()
-        .map(|s| s.public_key().spki_der());
+    let bundle_signer_spki = bundle_signer.as_ref().map(|s| s.public_key().spki_der());
     let mut distinct: Vec<(&str, &[u8])> = vec![
         ("ca-cosigner", cosigner_spki.as_slice()),
         ("mirror", mirror_spki.as_slice()),
@@ -201,8 +197,8 @@ async fn main() -> Result<(), StartupError> {
         ca_validity,
         blocked_spkis,
     })?;
-    let restricted_cfg = RustlsConfig::from_config(Arc::new(restricted_tls));
-    let public_cfg = RustlsConfig::from_config(Arc::new(public_tls));
+    let restricted_tls = Arc::new(restricted_tls);
+    let public_tls = Arc::new(public_tls);
     let mirror_thread = mirror_config.map(|(mirror_client, _)| {
         let publisher = state.clone();
         std::thread::spawn(move || {
@@ -238,19 +234,27 @@ async fn main() -> Result<(), StartupError> {
             .build()
             .and_then(|runtime| {
                 runtime.block_on(async move {
-                    let server = axum_server::bind_rustls(public_listen, public_cfg);
-                    hardened_server(server, MAX_PUBLIC_CONNECTIONS)
-                        .serve(public_router(public_state).into_make_service())
-                        .await
+                    let listener = tokio::net::TcpListener::bind(public_listen).await?;
+                    serve_tls(
+                        listener,
+                        public_tls,
+                        public_router(public_state),
+                        MAX_PUBLIC_CONNECTIONS,
+                    )
+                    .await
                 })
             });
         let _ = public_tx.send(result);
     });
     let restricted = tokio::spawn(async move {
-        let server = axum_server::bind_rustls(args.restricted_listen, restricted_cfg);
-        hardened_server(server, MAX_RESTRICTED_CONNECTIONS)
-            .serve(restricted_router(state).into_make_service())
-            .await
+        let listener = tokio::net::TcpListener::bind(args.restricted_listen).await?;
+        serve_tls(
+            listener,
+            restricted_tls,
+            restricted_router(state),
+            MAX_RESTRICTED_CONNECTIONS,
+        )
+        .await
     });
     tokio::select! {
         result = restricted => result??,

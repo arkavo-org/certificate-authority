@@ -13,11 +13,9 @@ mtc-rustls.workspace = true
 arkavo-ca-api.workspace = true
 instant-acme.workspace = true
 rcgen.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-rustls.workspace = true
-reqwest.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 tlog_core.workspace = true
 tlog_tiles.workspace = true
 tlog_checkpoint.workspace = true
@@ -29,12 +27,15 @@ x509-cert.workspace = true
 der.workspace = true
 aws-lc-rs.workspace = true
 http.workspace = true
-http-body = "1"
-bytes = "1"
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+bytes.workspace = true
 time.workspace = true
 tempfile.workspace = true
 webpki.workspace = true
-ml-dsa = { version = "0.1", features = ["zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["pkcs8"] }
 
 [lints]
 workspace = true

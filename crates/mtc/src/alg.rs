@@ -1,9 +1,9 @@
 //! Algorithm identifiers used by Merkle Tree Certificates.
 
+use aws_lc_rs::digest::{SHA256, digest};
 use der::asn1::{BitString, ObjectIdentifier};
 use der::{Decode, Encode};
-use sha2::{Digest, Sha256};
-use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 
 use crate::Error;
 
@@ -150,9 +150,9 @@ pub fn ml_dsa_spki(level: MlDsaLevel, raw: &[u8]) -> Result<SubjectPublicKeyInfo
 /// Fails when the SPKI cannot be encoded.
 pub fn spki_sha256(spki: &SubjectPublicKeyInfoOwned) -> Result<[u8; 32], Error> {
     let der = spki.to_der()?;
-    let digest = Sha256::digest(&der);
+    let hash = digest(&SHA256, &der);
     let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
+    out.copy_from_slice(hash.as_ref());
     Ok(out)
 }
 
@@ -186,7 +186,7 @@ mod tests {
         let der = spki.to_der()?;
         assert_eq!(der.len(), 4 + 13 + 4 + 1 + raw.len());
         assert_eq!(&der[4..17], MlDsaLevel::L44.algorithm_identifier_der());
-        assert_eq!(spki_sha256(&spki)?, Sha256::digest(&der).as_slice());
+        assert_eq!(spki_sha256(&spki)?, digest(&SHA256, &der).as_ref());
         assert!(ml_dsa_spki(MlDsaLevel::L44, &[0u8; 16]).is_err());
         Ok(())
     }

@@ -10,7 +10,6 @@ use const_oid::db::rfc5280::{
 use der::asn1::{BitString, Ia5String, OctetString, Uint};
 use der::flagset::FlagSet;
 use der::{Decode, Encode, Sequence, Tag, Tagged};
-use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::certificate::Version;
 use x509_cert::ext::Extension;
 use x509_cert::ext::pkix::certpolicy::PolicyInformation;
@@ -20,6 +19,7 @@ use x509_cert::ext::pkix::{
     KeyUsages, SubjectAltName, SubjectKeyIdentifier,
 };
 use x509_cert::name::Name;
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::time::{Time, Validity};
 
 use crate::Error;

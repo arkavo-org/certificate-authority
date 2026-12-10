@@ -5,13 +5,12 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Semaphore};
+use tokio_rustls::TlsAcceptor;
 
 use arkavo_ca_api::envelope::verify_request;
 use arkavo_ca_api::keys::{hex_lower, pem_encode};
@@ -27,19 +26,19 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use axum_server::accept::Accept;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use coset::{CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
 use der::Encode;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use rustls::ServerConfig;
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
-use crate::mirror::MirrorClient;
+use crate::mirror::{MirrorClient, parse_https_base_url};
 use crate::{Client, IssueError, Issuer, Signer, SignerRole};
 
 const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
@@ -262,125 +261,102 @@ impl CaHttp {
     }
 }
 
-/// Applies HTTP/1.1-only enforcement and header/buffer limits to an `axum-server` instance.
+/// Serves `router` over PQ-TLS on `listener` with a hard concurrent-connection
+/// cap, TLS handshake timeout, and HTTP/1.1-only header/buffer limits.
 ///
-/// Must be called after any `.map(...)` acceptor wrapping because
-/// `axum_server::Server::map` resets `http_version`.
-pub fn configure_http1_server<A: axum_server::Address, Acc>(
-    server: axum_server::Server<A, Acc>,
-) -> axum_server::Server<A, Acc> {
-    let mut server = server.http1_only();
-    server
-        .http_builder()
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
-        .keep_alive(true)
-        .max_headers(HTTP1_MAX_HEADERS)
-        .max_buf_size(HTTP1_MAX_BUF_SIZE);
-    server
-}
-
-/// Wraps an `axum-server` instance with [`BoundedAcceptor`] and HTTP/1.1-only timeouts/limits.
-pub fn hardened_server<A: axum_server::Address, Acc>(
-    server: axum_server::Server<A, Acc>,
+/// # Errors
+///
+/// Returns an I/O error if `listener.accept` fails non-transiently.
+pub async fn serve_tls(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    router: Router,
     max_connections: usize,
-) -> axum_server::Server<A, BoundedAcceptor<Acc>> {
-    configure_http1_server(server.map(|acceptor| BoundedAcceptor::new(acceptor, max_connections)))
+) -> io::Result<()> {
+    serve_tls_until(
+        listener,
+        tls,
+        router,
+        max_connections,
+        std::future::pending(),
+    )
+    .await
 }
 
-/// Stream wrapper that holds a connection semaphore permit until dropped.
-pub struct PermittedStream<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PermittedStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PermittedStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-/// Acceptor wrapper enforcing a hard concurrent-connection cap and TLS
-/// handshake timeout so unauthenticated connection floods or Slowloris
-/// ClientHellos cannot exhaust file descriptors or starve issuance.
-#[derive(Clone)]
-pub struct BoundedAcceptor<A> {
-    inner: A,
-    permits: Arc<Semaphore>,
-    handshake_timeout: Duration,
-}
-
-impl<A> BoundedAcceptor<A> {
-    /// Wraps `inner` with a maximum concurrent connection count and default handshake timeout.
-    pub fn new(inner: A, max_connections: usize) -> Self {
-        Self {
-            inner,
-            permits: Arc::new(Semaphore::new(max_connections)),
-            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
-        }
-    }
-}
-
-impl<I, S, A> Accept<I, S> for BoundedAcceptor<A>
+/// Same as [`serve_tls`], stopping cleanly when `shutdown` resolves.
+///
+/// # Errors
+///
+/// Returns an I/O error if `listener.accept` fails non-transiently.
+pub async fn serve_tls_until<F>(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    router: Router,
+    max_connections: usize,
+    shutdown: F,
+) -> io::Result<()>
 where
-    A: Accept<I, S> + Clone + Send + Sync + 'static,
-    A::Stream: Send + Unpin + 'static,
-    A::Service: Send + 'static,
-    A::Future: Send + 'static,
-    I: Send + 'static,
-    S: Send + 'static,
+    F: Future<Output = ()>,
 {
-    type Stream = PermittedStream<A::Stream>;
-    type Service = A::Service;
-    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
-
-    fn accept(&self, stream: I, service: S) -> Self::Future {
-        let inner = self.inner.clone();
-        let permits = Arc::clone(&self.permits);
-        let timeout = self.handshake_timeout;
-        Box::pin(async move {
-            let Ok(permit) = permits.try_acquire_owned() else {
-                return Err(io::Error::other("connection limit exceeded"));
+    let acceptor = TlsAcceptor::from(tls);
+    let permits = Arc::new(Semaphore::new(max_connections));
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            biased;
+            () = &mut shutdown => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(err) if is_transient_accept_error(&err) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+            else {
+                return;
             };
-            match tokio::time::timeout(timeout, inner.accept(stream, service)).await {
-                Ok(Ok((tls_stream, svc))) => Ok((
-                    PermittedStream {
-                        inner: tls_stream,
-                        _permit: permit,
-                    },
-                    svc,
-                )),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tls handshake timed out",
-                )),
-            }
-        })
+            let io = hyper_util::rt::TokioIo::new(tls_stream);
+            let service = hyper_util::service::TowerToHyperService::new(router);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+                .keep_alive(true)
+                .max_headers(HTTP1_MAX_HEADERS)
+                .max_buf_size(HTTP1_MAX_BUF_SIZE);
+            let _ = builder.serve_connection(io, service).await;
+        });
     }
+}
+
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return true;
+    }
+    false
 }
 
 /// `POST /v1/issue` and `/v1/issue/status`.
@@ -908,21 +884,9 @@ fn pem_response(pem: &str) -> axum::response::Response {
 }
 
 fn validate_log_prefix(url: &str) -> Result<String, CaHttpError> {
-    if url.is_empty() || url != url.trim() || !url.starts_with("https://") {
-        return Err(CaHttpError::Config("log prefix url must be https"));
-    }
     let parsed =
-        reqwest::Url::parse(url).map_err(|_| CaHttpError::Config("invalid log prefix url"))?;
-    if parsed.scheme() != "https"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.host_str().is_none()
-    {
-        return Err(CaHttpError::Config("invalid log prefix url"));
-    }
-    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+        parse_https_base_url(url).map_err(|_| CaHttpError::Config("invalid log prefix url"))?;
+    Ok(parsed.as_str().to_owned())
 }
 
 struct TrustDocuments {
@@ -1128,7 +1092,6 @@ mod tests {
     use arkavo_ca_api::pqtls::{client_config, root_store, server_config};
     use arkavo_ca_api::{Identifier, Profile, StatusRequest, Validation, ValidityHint};
     use axum::body::Body;
-    use axum_server::tls_rustls::RustlsConfig;
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use http::{HeaderMap, Request, StatusCode};
@@ -1399,7 +1362,6 @@ mod tests {
         let buf = Capture::default();
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
@@ -1473,7 +1435,10 @@ mod tests {
         let ca = &bundle["mtc_cas"][0];
         assert_eq!(ca["ca_id"], CA_ID);
         assert_eq!(ca["hash"], "sha256");
-        assert_eq!(ca["log_prefix_urls"], serde_json::json!([DEFAULT_LOG_PREFIX]));
+        assert_eq!(
+            ca["log_prefix_urls"],
+            serde_json::json!([DEFAULT_LOG_PREFIX])
+        );
         assert!(ca.get("crl_urls").is_none());
         assert_eq!(
             ca["revoked_ranges"],
@@ -1600,7 +1565,10 @@ mod tests {
             .app
             .lock()
             .await
-            .mark_issued(id, "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
+            .mark_issued(
+                id,
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+            )
             .expect("mark issued");
         let (status, _, body) = oneshot(
             restricted_router(fixture.app.clone()),
@@ -1669,23 +1637,24 @@ mod tests {
     }
 
     struct TlsGuard {
-        handle: axum_server::Handle<SocketAddr>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
         done: mpsc::Receiver<()>,
     }
 
     impl Drop for TlsGuard {
         fn drop(&mut self) {
-            self.handle.shutdown();
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
             let _ = self.done.recv_timeout(Duration::from_secs(2));
         }
     }
 
     fn spawn_tls(listener: TcpListener, config: ServerConfig, router: Router) -> TlsGuard {
         listener.set_nonblocking(true).expect("nonblocking");
-        let handle = axum_server::Handle::new();
-        let thread_handle = handle.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (tx, done) = mpsc::channel();
-        let rustls = RustlsConfig::from_config(Arc::new(config));
+        let tls = Arc::new(config);
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
@@ -1693,16 +1662,24 @@ mod tests {
                 .build()
                 .expect("runtime");
             runtime.block_on(async move {
-                let server = axum_server::from_tcp_rustls(listener, rustls).expect("from tcp");
-                let server = hardened_server(server, MAX_RESTRICTED_CONNECTIONS);
-                let _ = server
-                    .handle(thread_handle)
-                    .serve(router.into_make_service())
-                    .await;
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from std");
+                let _ = serve_tls_until(
+                    listener,
+                    tls,
+                    router,
+                    MAX_RESTRICTED_CONNECTIONS,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await;
             });
             let _ = tx.send(());
         });
-        TlsGuard { handle, done }
+        TlsGuard {
+            shutdown: Some(shutdown_tx),
+            done,
+        }
     }
 
     fn http_over_tls(
