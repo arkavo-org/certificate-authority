@@ -39,7 +39,9 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::log::AllocatedLandmark;
-use crate::mirror::{MirrorClient, build_signed_landmarks, parse_https_base_url};
+use crate::mirror::{
+    MirrorClient, encode_landmarks, parse_https_base_url, sign_landmarks_document,
+};
 use crate::{Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod};
 
 const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
@@ -302,6 +304,18 @@ impl CaHttp {
             .log()
             .latest_landmark()
             .map_or(0, |landmark| landmark.number)
+    }
+
+    /// `allocated_at` (Unix seconds) of the latest persisted landmark, if any.
+    ///
+    /// Used to time the landmark cadence from durable state rather than from
+    /// process start, so frequent restarts do not postpone allocation.
+    pub async fn latest_landmark_allocated_at(&self) -> Option<u64> {
+        let issuer = self.inner.issuer.lock().await;
+        issuer
+            .log()
+            .latest_landmark()
+            .map(|landmark| landmark.allocated_at)
     }
 
     /// Allocates the next landmark at `now` covering mirror-cosigned entries
@@ -714,14 +728,13 @@ async fn landmarks_text(State(state): State<CaHttp>) -> axum::response::Response
         Ok(now) => now,
         Err(response) => return response,
     };
-    let issuer = state.inner.issuer.lock().await;
-    let encoded = match issuer
-        .landmarks_document(now)
-        .ok()
-        .and_then(|doc| doc.encode(now).ok())
-    {
-        Some(encoded) => encoded,
-        None => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+    // Hold the issuer lock only long enough to read landmark history.
+    let encoded = {
+        let issuer = state.inner.issuer.lock().await;
+        match encode_landmarks(&issuer, now) {
+            Ok((_, encoded)) => encoded,
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+        }
     };
     (
         StatusCode::OK,
@@ -752,8 +765,16 @@ async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response
         Ok(now) => now,
         Err(response) => return response,
     };
-    let issuer = state.inner.issuer.lock().await;
-    let Ok((_, cose)) = build_signed_landmarks(&issuer, operator, now) else {
+    // Read landmark history under the issuer lock, then sign (ML-DSA-87) after
+    // releasing it so public GETs cannot serialize with restricted issuance.
+    let encoded = {
+        let issuer = state.inner.issuer.lock().await;
+        match encode_landmarks(&issuer, now) {
+            Ok((_, encoded)) => encoded,
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+        }
+    };
+    let Ok(cose) = sign_landmarks_document(operator, &encoded) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
     };
     (

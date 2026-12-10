@@ -611,8 +611,12 @@ impl Issuer {
             SEVEN_DAYS_INCLUSIVE,
             self.max_active_landmarks,
             extra_max_not_after,
-        )?;
-        let _ = self.assemble_pending_landmarks(now)?;
+        );
+        // Assembly of rows already covered by an earlier landmark must not wait on a new
+        // allocation succeeding (for example under `LandmarkCapReached`).
+        let assembled = self.assemble_pending_landmarks(now);
+        let allocated = allocated?;
+        let _ = assembled?;
         Ok(allocated)
     }
 
@@ -1973,5 +1977,74 @@ mod tests {
             reopened.allocate_landmark(alloc_time + 50),
             Err(IssueError::Log(LogError::LandmarkCapReached))
         ));
+    }
+
+    #[test]
+    fn landmark_cap_error_still_assembles_already_covered_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pem = dir.path().join("cosigner.pem");
+        let key = MlDsaKey::generate(MlDsaLevel::L44).expect("generate");
+        key.write_pem_file(&pem).expect("write pem");
+        let signer = SoftwareSigner::open(SignerRole::CaCosigner, &pem).expect("signer");
+        let mut issuer = Issuer::open(&dir.path().join("log"), &signer, &dir.path().join("ca.db"))
+            .expect("issuer");
+        issuer.set_max_active_landmarks(1).expect("cap=1");
+
+        // Entry 0 is covered by landmark 1 but is not yet `issued` when it allocates,
+        // so the allocation pass leaves it pending.
+        let req0 = request_for(
+            "req-cap-0",
+            Profile::MtcTlsServer,
+            &["covered.example.test"],
+            &["covered.example.test"],
+            None,
+        );
+        let issued0 = issuer
+            .issue(&Client::v0(), "ra-1", &req0, NOW)
+            .expect("issue 0");
+        let cp = issuer.log.checkpoint_at(&signer, NOW).expect("cp");
+        issuer
+            .record_mirror_cosigned_size(cp.size)
+            .expect("cosigned");
+        let lm1 = issuer
+            .allocate_landmark(NOW + 10)
+            .expect("lm1")
+            .expect("lm1 allocated");
+        assert_eq!(lm1.tree_size, 1);
+        let row0 = issuer.status(&issued0.issuance_id).expect("row0");
+        assert_eq!(row0.landmark_state, LandmarkState::Pending);
+
+        // Entry 0 becomes standalone-issued; a new cosigned entry makes the next
+        // allocation non-idle, and the cap of one active landmark refuses it.
+        issuer
+            .mark_issued(
+                &issued0.issuance_id,
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+            )
+            .expect("mark 0");
+        let mut req1 = request_for(
+            "req-cap-1",
+            Profile::MtcTlsServer,
+            &["next.example.test"],
+            &["next.example.test"],
+            None,
+        );
+        req1.identifiers[0].validation.validated_at = NOW + 20;
+        issuer
+            .issue(&Client::v0(), "ra-1", &req1, NOW + 20)
+            .expect("issue 1");
+        let cp1 = issuer.log.checkpoint_at(&signer, NOW + 25).expect("cp1");
+        issuer
+            .record_mirror_cosigned_size(cp1.size)
+            .expect("cosigned 1");
+        assert!(matches!(
+            issuer.allocate_landmark(NOW + 30),
+            Err(IssueError::Log(LogError::LandmarkCapReached))
+        ));
+
+        // The cap error must not strand entry 0: it was already covered by landmark 1.
+        let row0 = issuer.status(&issued0.issuance_id).expect("row0");
+        assert_eq!(row0.landmark_state, LandmarkState::Issued);
+        assert!(row0.landmark_certificate_pem.is_some());
     }
 }

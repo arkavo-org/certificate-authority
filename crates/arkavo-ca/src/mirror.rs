@@ -509,17 +509,18 @@ pub async fn publish_landmarks(
 }
 
 /// Signs and pushes `/landmarks` from a shared `Mutex<Issuer>`, releasing the
-/// lock before network I/O.
+/// lock before signing and network I/O.
 pub(crate) async fn publish_landmarks_locked_with_client(
     issuer: &tokio::sync::Mutex<Issuer>,
     log_operator: &dyn Signer,
     client: &MirrorClient,
     now: u64,
 ) -> Result<u64, MirrorError> {
-    let (latest, cose) = {
+    let (latest, encoded) = {
         let guard = issuer.lock().await;
-        build_signed_landmarks(&guard, log_operator, now)?
+        encode_landmarks(&guard, now)?
     };
+    let cose = sign_landmarks_document(log_operator, &encoded)?;
     send_landmarks(client, cose).await?;
     Ok(latest)
 }
@@ -529,21 +530,39 @@ pub(crate) fn build_signed_landmarks(
     log_operator: &dyn Signer,
     now: u64,
 ) -> Result<(u64, Vec<u8>), MirrorError> {
+    let (latest, encoded) = encode_landmarks(issuer, now)?;
+    let cose = sign_landmarks_document(log_operator, &encoded)?;
+    Ok((latest, cose))
+}
+
+/// Builds and encodes the `/landmarks` document. This is the only part that
+/// needs the issuer; callers holding the issuer mutex should release it before
+/// [`sign_landmarks_document`] so ML-DSA-87 signing does not block issuance.
+pub(crate) fn encode_landmarks(issuer: &Issuer, now: u64) -> Result<(u64, String), MirrorError> {
+    let doc = issuer.landmarks_document(now)?;
+    let encoded = doc.encode(now)?;
+    Ok((doc.latest_landmark, encoded))
+}
+
+/// Signs an encoded `/landmarks` document with the log operator key.
+///
+/// Fails closed if `log_operator` is not `SignerRole::LogOperator` (ML-DSA-87).
+pub(crate) fn sign_landmarks_document(
+    log_operator: &dyn Signer,
+    encoded: &str,
+) -> Result<Vec<u8>, MirrorError> {
     if log_operator.role() != SignerRole::LogOperator
         || log_operator.public_key().level() != MlDsaLevel::L87
     {
         return Err(protocol("log operator signer must be ML-DSA-87"));
     }
-    let doc = issuer.landmarks_document(now)?;
-    let encoded = doc.encode(now)?;
-    let cose = sign_landmarks_with(
+    sign_landmarks_with(
         LOG_ORIGIN,
         &log_operator.public_key().key_id(),
         encoded.as_bytes(),
         |tbs| log_operator.sign(tbs),
     )
-    .map_err(|err| protocol(format!("landmarks sign: {err}")))?;
-    Ok((doc.latest_landmark, cose))
+    .map_err(|err| protocol(format!("landmarks sign: {err}")))
 }
 
 async fn send_landmarks(client: &MirrorClient, cose: Vec<u8>) -> Result<(), MirrorError> {

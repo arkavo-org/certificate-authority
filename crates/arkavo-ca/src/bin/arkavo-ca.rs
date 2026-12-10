@@ -22,6 +22,11 @@ use clap::Parser;
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
 
+/// Rolling landmark window (7 days, CQRP §2.6.2).
+const LANDMARK_WINDOW_SECS: u64 = 604_800;
+/// How often the mirror loop checks whether a landmark is due.
+const LANDMARK_CHECK_EVERY: Duration = Duration::from_secs(10);
+
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
     #[error(transparent)]
@@ -132,6 +137,18 @@ async fn main() -> Result<(), StartupError> {
     {
         return Err(StartupError::Message(
             "max-active-landmarks must be within 1..=220",
+        ));
+    }
+    // A cadence faster than 7 days / max-active fills the rolling 7-day cap within
+    // the week and then stalls allocation until older landmarks age out.
+    if args.landmark_interval_secs > 0
+        && args
+            .landmark_interval_secs
+            .saturating_mul(args.max_active_landmarks as u64)
+            < LANDMARK_WINDOW_SECS
+    {
+        return Err(StartupError::Message(
+            "landmark-interval-secs x max-active-landmarks must cover 7 days (604800s)",
         ));
     }
     let allowed_validation_methods = if args.allow_dcv_method.is_empty() {
@@ -247,15 +264,29 @@ async fn main() -> Result<(), StartupError> {
                 }
             };
             runtime.block_on(async move {
-                let mut last_landmark_tick = tokio::time::Instant::now();
+                let mut last_landmark_check = tokio::time::Instant::now();
                 let mut last_published_landmark: Option<u64> = None;
                 loop {
                     if let Err(err) = publisher.publish_with_client(&mirror_client).await {
                         tracing::warn!("mirror publish failed: {err}");
                     }
                     if let Some(interval) = landmark_interval {
-                        if last_landmark_tick.elapsed() >= interval {
-                            last_landmark_tick = tokio::time::Instant::now();
+                        // Time the cadence from the last persisted landmark, not from
+                        // process start, so restarts do not postpone allocation. Check at
+                        // most every few seconds to keep lock traffic low.
+                        let due = if last_landmark_check.elapsed() >= LANDMARK_CHECK_EVERY {
+                            last_landmark_check = tokio::time::Instant::now();
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            match publisher.latest_landmark_allocated_at().await {
+                                Some(at) => now_secs >= at.saturating_add(interval.as_secs()),
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if due {
                             match publisher.allocate_landmark_now().await {
                                 Ok(Some(allocated)) => {
                                     tracing::info!(
