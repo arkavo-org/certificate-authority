@@ -29,7 +29,9 @@ jobs:
         with:
           key: msrv-1.100
       - run: cargo +1.100 test --workspace --exclude mtc-testbed --locked
+      - run: cargo +1.100 test -p arkavo-ca --features pkcs11 --locked
       - run: cargo +1.100 clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +1.100 clippy -p arkavo-ca --all-targets --features pkcs11 --locked -- -D warnings
 
   security:
     name: Security audit & dependency policy

@@ -24,6 +24,7 @@ tlog_mirror = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4
 mtc = { path = "crates/mtc", version = "0.1.0" }
 mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.0" }
 arkavo-ca-api = { path = "crates/ca-api", version = "0.1.0" }
+arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.0" }
 
 aws-lc-rs = "1.19"
 axum = { version = "0.8", default-features = false }
@@ -32,6 +33,7 @@ bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
 coset = "0.4"
+cryptoki = { version = "0.12", default-features = false }
 der = { version = "0.8", default-features = false, features = ["alloc", "derive", "oid", "pem"] }
 http = "1"
 http-body-util = { version = "0.1", default-features = false }
@@ -50,8 +52,9 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
 tower = { version = "0.5", default-features = false, features = ["limit", "timeout", "load-shed"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

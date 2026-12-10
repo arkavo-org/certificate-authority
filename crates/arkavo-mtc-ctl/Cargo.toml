@@ -1,0 +1,40 @@
+[package]
+name = "arkavo-mtc-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "arkavo-mtc-ctl"
+path = "src/main.rs"
+
+[dependencies]
+arkavo-ca.workspace = true
+arkavo-ca-api.workspace = true
+aws-lc-rs.workspace = true
+clap.workspace = true
+der.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+x509-cert.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+mtc.workspace = true
+mtc-rustls.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

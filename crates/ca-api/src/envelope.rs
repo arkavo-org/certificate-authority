@@ -205,7 +205,8 @@ impl VerifiedRequest {
     }
 }
 
-/// Builds and signs a request envelope. `exp = now + 60`.
+/// Builds and signs a request envelope using `key.public_key().key_id()` as the COSE `kid`.
+/// `exp = now + 60`.
 ///
 /// # Errors
 /// Fails if serialization, randomness or signing fails.
@@ -217,6 +218,27 @@ pub fn sign_request<T: Serialize>(
     body: &T,
     now: u64,
 ) -> Result<Vec<u8>, EnvelopeError> {
+    let kid = key.public_key().key_id();
+    sign_request_with_kid(key, &kid, iss, aud, op, body, now)
+}
+
+/// Builds and signs a request envelope with an explicit COSE protected `kid`.
+/// `exp = now + 60`.
+///
+/// # Errors
+/// Fails if `kid` is empty, or serialization, randomness, or signing fails.
+pub fn sign_request_with_kid<T: Serialize>(
+    key: &MlDsaKey,
+    kid: &str,
+    iss: &str,
+    aud: &str,
+    op: Operation,
+    body: &T,
+    now: u64,
+) -> Result<Vec<u8>, EnvelopeError> {
+    if kid.is_empty() {
+        return Err(EnvelopeError::Malformed("kid"));
+    }
     let mut nonce = [0u8; 16];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -235,7 +257,7 @@ pub fn sign_request<T: Serialize>(
     let payload = serde_json::to_vec(&claims).map_err(|_| EnvelopeError::Malformed("claims"))?;
     let protected = HeaderBuilder::new()
         .algorithm_label(cose_alg(key.level()))
-        .key_id(key.public_key().key_id().into_bytes())
+        .key_id(kid.as_bytes().to_vec())
         .content_type(PAYLOAD_CONTENT_TYPE.to_string())
         .build();
     let sign1 = CoseSign1Builder::new()

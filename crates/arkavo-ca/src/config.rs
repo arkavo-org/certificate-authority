@@ -1,0 +1,311 @@
+//! TOML configuration file schema (`--config <PATH>`) for `arkavo-ca`.
+//!
+//! All tables enforce `#[serde(deny_unknown_fields)]` so typos or obsolete keys
+//! fail closed at startup. CLI flags override individual fields from the file.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
+
+/// Maximum TOML configuration file size accepted on startup.
+const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
+
+/// Why a TOML configuration file could not be read or parsed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Reading the configuration file failed.
+    #[error("config file {path}: {source}")]
+    Io {
+        /// Path that failed to read.
+        path: String,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+    /// File exceeded [`MAX_CONFIG_FILE_BYTES`].
+    #[error("config file exceeds maximum size")]
+    TooLarge,
+    /// TOML syntax, type, or unknown-field error.
+    #[error("invalid TOML configuration: {0}")]
+    Toml(#[from] toml::de::Error),
+}
+
+/// One registered RA client entry (`[[ra_clients]]`) in TOML configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaClientFileConfig {
+    /// Optional explicit COSE `kid`; defaults to SHA-256 SPKI key ID when omitted.
+    #[serde(default)]
+    pub kid: Option<String>,
+    /// Path to the RA client's ML-DSA-87 SPKI PEM (`PUBLIC KEY`).
+    pub spki: PathBuf,
+    /// Allowed certificate profiles (e.g., `["mtc-tls-server"]`).
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
+    /// Allowed DNS namespace suffixes (e.g., `[".test"]`, `[".corp.internal"]`, `[".arkavo.net"]`).
+    #[serde(default)]
+    pub namespace_suffixes: Option<Vec<String>>,
+    /// Allowed DCV methods (`http-01`, `dns-01`, `tls-alpn-01`).
+    #[serde(default)]
+    pub allowed_validation_methods: Option<Vec<String>>,
+    /// Explicit opt-in allowing private enterprise suffixes (e.g., `.internal`, `.corp.internal`)
+    /// without RFC 8659 public CAA lookups. Public suffixes still require fail-closed CAA.
+    #[serde(default)]
+    pub private_namespace: bool,
+}
+
+/// Top-level `arkavo-ca` TOML configuration file.
+///
+/// Every field is optional in the file so operators can combine a base TOML
+/// file with CLI overrides; required runtime fields are validated after merging.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaFileConfig {
+    /// Issuance log directory.
+    #[serde(default)]
+    pub log_dir: Option<PathBuf>,
+    /// SQLite issuance index path (mode `0600`).
+    #[serde(default)]
+    pub sqlite: Option<PathBuf>,
+
+    // --- Identity (#18) ---
+    /// CA Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1001`).
+    #[serde(default)]
+    pub ca_trust_anchor_id: Option<String>,
+    /// Mirror Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1002`).
+    #[serde(default)]
+    pub mirror_trust_anchor_id: Option<String>,
+    /// Issuance log number (`1..=5`, default `1`).
+    #[serde(default)]
+    pub log_number: Option<u16>,
+    /// Explicit opt-in required to run with documentation PEN `32473` outside `.test`.
+    #[serde(default)]
+    pub allow_documentation_pen: Option<bool>,
+    /// HTTPS CA log prefix URL embedded in the CA certificate and trust bundle.
+    #[serde(default)]
+    pub log_prefix: Option<String>,
+    /// Optional CA anchor `notBefore` Unix seconds (paired with `ca_not_after`).
+    #[serde(default)]
+    pub ca_not_before: Option<u64>,
+    /// Optional CA anchor `notAfter` Unix seconds (paired with `ca_not_before`).
+    #[serde(default)]
+    pub ca_not_after: Option<u64>,
+
+    // --- Signers (#21) ---
+    /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope`, default `software`).
+    #[serde(default)]
+    pub ca_cosigner_backend: Option<SignerBackend>,
+    /// CA cosigner software PKCS#8 PEM path (mode `0600`, ML-DSA-44).
+    #[serde(default)]
+    pub ca_cosigner: Option<PathBuf>,
+    /// CA cosigner PKCS#11 HSM configuration (when `ca_cosigner_backend = "pkcs11"`).
+    #[serde(default)]
+    pub ca_cosigner_pkcs11: Option<Pkcs11Config>,
+    /// CA cosigner envelope-sealed key configuration (when `ca_cosigner_backend = "kms-envelope"`).
+    #[serde(default)]
+    pub ca_cosigner_envelope: Option<KmsEnvelopeConfig>,
+
+    /// Optional log-operator / bundle signer backend (`software` | `pkcs11` | `kms-envelope`).
+    #[serde(default, alias = "log_operator_backend")]
+    pub bundle_signer_backend: Option<SignerBackend>,
+    /// Optional log-operator / bundle signer software PKCS#8 PEM path (mode `0600`, ML-DSA-87).
+    #[serde(default, alias = "log_operator")]
+    pub bundle_signer: Option<PathBuf>,
+    /// Optional log-operator PKCS#11 HSM configuration.
+    #[serde(default, alias = "log_operator_pkcs11")]
+    pub bundle_signer_pkcs11: Option<Pkcs11Config>,
+    /// Optional log-operator envelope-sealed key configuration.
+    #[serde(default, alias = "log_operator_envelope")]
+    pub bundle_signer_envelope: Option<KmsEnvelopeConfig>,
+
+    /// Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44).
+    #[serde(default)]
+    pub mirror_spki: Option<PathBuf>,
+
+    // --- RA clients & namespaces (#20) ---
+    /// Single-client shorthand RA COSE public key PEM (`PUBLIC KEY`, ML-DSA-87).
+    #[serde(default)]
+    pub ra_client_spki: Option<PathBuf>,
+    /// Multi-RA client registrations (`[[ra_clients]]`).
+    #[serde(default)]
+    pub ra_clients: Option<Vec<RaClientFileConfig>>,
+    /// Default single-client namespace suffix (default `.test`).
+    #[serde(default)]
+    pub ra_namespace_suffix: Option<String>,
+    /// Explicit opt-in enabling private enterprise suffixes on CLI/default RA clients.
+    #[serde(default)]
+    pub allow_private_namespace: Option<bool>,
+    /// Default allowed DCV methods (`http-01`, `dns-01`, `tls-alpn-01`).
+    #[serde(default)]
+    pub allow_dcv_method: Option<Vec<String>>,
+
+    // --- Landmarks ---
+    /// Periodic landmark allocation cadence in seconds (`0` disables automatic allocation).
+    #[serde(default)]
+    pub landmark_interval_secs: Option<u64>,
+    /// Maximum active / rolling 7-day landmarks (`1..=220`).
+    #[serde(default)]
+    pub max_active_landmarks: Option<usize>,
+    /// Permit testbed cadences where `landmark_interval_secs * max_active_landmarks < 7 days`.
+    #[serde(default)]
+    pub allow_short_landmark_interval: Option<bool>,
+
+    // --- Listeners, TLS, Admin & Lifecycle (#19) ---
+    /// Restricted mTLS API listen address (default `127.0.0.1:8445`).
+    #[serde(default)]
+    pub restricted_listen: Option<SocketAddr>,
+    /// Public trust/landmarks listen address (default `127.0.0.1:8443`).
+    #[serde(default)]
+    pub public_listen: Option<SocketAddr>,
+    /// Optional loopback/admin plain HTTP listen address exposing `/healthz`, `/readyz`, `/metrics`.
+    #[serde(default)]
+    pub admin_listen: Option<SocketAddr>,
+    /// Restricted listener ML-DSA certificate chain PEM.
+    #[serde(default)]
+    pub restricted_cert: Option<PathBuf>,
+    /// Restricted listener ML-DSA private key PEM (mode `0600`).
+    #[serde(default)]
+    pub restricted_key: Option<PathBuf>,
+    /// Public listener ML-DSA certificate chain PEM.
+    #[serde(default)]
+    pub public_cert: Option<PathBuf>,
+    /// Public listener ML-DSA private key PEM (mode `0600`).
+    #[serde(default)]
+    pub public_key: Option<PathBuf>,
+    /// Dedicated client-auth trust root PEM for restricted mTLS.
+    #[serde(default)]
+    pub client_auth_root: Option<PathBuf>,
+    /// Bounded graceful drain timeout on `SIGTERM`/`SIGINT` in seconds (default `15`).
+    #[serde(default)]
+    pub shutdown_timeout_secs: Option<u64>,
+    /// Optional maximum mirror lag (`log_size - mirror_cosigned_size`) tolerated by `/readyz`.
+    #[serde(default)]
+    pub max_mirror_lag: Option<u64>,
+
+    // --- Mirror ---
+    /// HTTPS mirror submission base URL (paired with `mirror_root`).
+    #[serde(default)]
+    pub mirror_url: Option<String>,
+    /// PEM trust root for `mirror_url` (paired with `mirror_url`).
+    #[serde(default)]
+    pub mirror_root: Option<PathBuf>,
+
+    // --- CAA ---
+    /// Issuer domain accepted in RFC 8659 CAA `issue` properties.
+    #[serde(default)]
+    pub caa_issuer_domain: Option<String>,
+    /// Recursive DNS resolvers (`IP` or `IP:PORT`) for CAA lookups.
+    #[serde(default)]
+    pub caa_dns_server: Option<Vec<String>>,
+}
+
+impl CaFileConfig {
+    /// Parses a TOML string with strict unknown-field rejection.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the TOML is invalid or contains any unknown key.
+    pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Reads and parses a TOML configuration file from disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read, exceeds [`MAX_CONFIG_FILE_BYTES`], or
+    /// fails strict TOML deserialization.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if bytes.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(ConfigError::TooLarge);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| ConfigError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
+        })?;
+        Self::from_toml_str(&text)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_production_toml_config() {
+        let toml = r#"
+log_dir = "/var/lib/arkavo-ca/log"
+sqlite = "/var/lib/arkavo-ca/index.sqlite"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+log_number = 2
+ca_cosigner_backend = "kms-envelope"
+mirror_spki = "/etc/arkavo-ca/mirror.spki.pem"
+restricted_listen = "127.0.0.1:8445"
+public_listen = "127.0.0.1:8443"
+admin_listen = "127.0.0.1:9100"
+restricted_cert = "/etc/arkavo-ca/restricted.pem"
+restricted_key = "/etc/arkavo-ca/restricted.key"
+public_cert = "/etc/arkavo-ca/public.pem"
+public_key = "/etc/arkavo-ca/public.key"
+client_auth_root = "/etc/arkavo-ca/client-root.pem"
+shutdown_timeout_secs = 20
+max_mirror_lag = 10
+
+[ca_cosigner_envelope]
+envelope_path = "/etc/arkavo-ca/cosigner.sealed.json"
+passphrase_file = "/run/secrets/cosigner.pass"
+
+[[ra_clients]]
+kid = "ra-us-east"
+spki = "/etc/arkavo-ca/ra-east.spki.pem"
+namespace_suffixes = [".corp.internal"]
+private_namespace = true
+allowed_validation_methods = ["dns-01", "http-01"]
+
+[[ra_clients]]
+kid = "ra-eu-west"
+spki = "/etc/arkavo-ca/ra-west.spki.pem"
+namespace_suffixes = [".arkavo.net"]
+"#;
+        let cfg = CaFileConfig::from_toml_str(toml).expect("valid toml");
+        assert_eq!(cfg.ca_trust_anchor_id.as_deref(), Some("54321.1001"));
+        assert_eq!(cfg.log_number, Some(2));
+        assert_eq!(cfg.ca_cosigner_backend, Some(SignerBackend::KmsEnvelope));
+        assert_eq!(
+            cfg.admin_listen.map(|a| a.to_string()).as_deref(),
+            Some("127.0.0.1:9100")
+        );
+        assert_eq!(cfg.shutdown_timeout_secs, Some(20));
+        assert_eq!(cfg.max_mirror_lag, Some(10));
+        let clients = cfg.ra_clients.expect("ra_clients");
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].kid.as_deref(), Some("ra-us-east"));
+        assert!(clients[0].private_namespace);
+        assert_eq!(clients[1].kid.as_deref(), Some("ra-eu-west"));
+        assert!(!clients[1].private_namespace);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_strictly() {
+        let bad = r#"
+log_dir = "/tmp/log"
+typo_field = true
+"#;
+        assert!(CaFileConfig::from_toml_str(bad).is_err());
+
+        let bad_ra = r#"
+[[ra_clients]]
+spki = "/tmp/ra.spki.pem"
+extra_unknown = 123
+"#;
+        assert!(CaFileConfig::from_toml_str(bad_ra).is_err());
+    }
+}

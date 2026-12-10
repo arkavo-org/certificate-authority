@@ -2,6 +2,7 @@
 //!
 //! Request handlers leave a row `logged`. [`CaHttp::publish_once`] promotes rows the mirror accepts.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -39,17 +40,18 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::caa::{self, CaaResolver, CaaVerdict, CaaVerdicts};
+use crate::identity::{CaIdentity, IdentityError};
 use crate::log::AllocatedLandmark;
+use crate::metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
 use crate::mirror::{MirrorClient, parse_https_base_url, sign_landmarks_document};
 use crate::policy::{
-    caa_lookup_names, namespace_is_test, validate_issuer_domain, validate_namespace_suffix,
+    caa_lookup_names, validate_issuer_domain, validate_namespace_suffix_with_private,
 };
-use crate::{Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod};
+use crate::{
+    Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod, require_distinct_spkis,
+};
 
-const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
-const CA_ID: &str = "32473.1001";
-const MIRROR_ID: &str = "32473.1002";
-/// Default log prefix URL used when [`CaHttpConfig::log_prefix_url`] is omitted.
+/// Default log prefix URL for development/test documentation PEN when omitted.
 pub const DEFAULT_LOG_PREFIX: &str = "https://127.0.0.1:8700/mtc/ca/32473.1001";
 /// Domain-separation external AAD matching `mtc_rustls::TRUST_BUNDLE_AAD`.
 pub const TRUST_BUNDLE_AAD: &[u8] = b"arkavo-mtc-trust-bundle-v1";
@@ -57,6 +59,8 @@ pub const TRUST_BUNDLE_AAD: &[u8] = b"arkavo-mtc-trust-bundle-v1";
 pub const MAX_RESTRICTED_CONNECTIONS: usize = 64;
 /// Maximum concurrent TLS connections on the public trust listener.
 pub const MAX_PUBLIC_CONNECTIONS: usize = 128;
+/// Maximum concurrent plain-HTTP connections on the optional admin listener.
+pub const MAX_ADMIN_CONNECTIONS: usize = 32;
 
 const DEFAULT_BUNDLE_LIFETIME_SECS: u64 = 7 * 86_400;
 const RESTRICTED_BODY_LIMIT: usize = 128 * 1024;
@@ -96,9 +100,46 @@ pub enum CaHttpError {
     /// The CA certificate or a trust anchor id could not be encoded.
     #[error(transparent)]
     Mtc(#[from] mtc::Error),
+    /// The CA/mirror identity or documentation PEN policy was refused.
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
     /// A configured key or origin is not usable.
     #[error("{0}")]
     Config(&'static str),
+}
+
+/// Registration for one authorized RA client (`kid` + ML-DSA-87 key + scoped policy).
+#[derive(Clone, Debug)]
+pub struct RaClientRegistration {
+    /// Optional explicit COSE `kid`; defaults to `public_key.key_id()` when `None`.
+    pub kid: Option<String>,
+    /// ML-DSA-87 COSE public key.
+    pub public_key: MlDsaPublicKey,
+    /// Allowed certificate profiles (`None` defaults to `[Profile::MtcTlsServer]`).
+    pub profiles: Option<Vec<Profile>>,
+    /// Allowed DNS namespace suffixes (`None` defaults to `[".test"]`).
+    pub namespace_suffixes: Option<Vec<String>>,
+    /// Allowed DCV methods (`None` defaults to `ValidationMethod::ALL`).
+    pub allowed_validation_methods: Option<Vec<ValidationMethod>>,
+    /// Explicit opt-in allowing private enterprise suffixes (e.g. `.internal`,
+    /// `.corp.internal`) without public RFC 8659 CAA lookups. Public suffixes on the
+    /// same client still enforce fail-closed RFC 8659 CAA.
+    pub private_namespace: bool,
+}
+
+impl RaClientRegistration {
+    /// Default `.test` registration using `public_key.key_id()` as `kid`.
+    #[must_use]
+    pub fn default_for_key(public_key: MlDsaPublicKey) -> Self {
+        Self {
+            kid: None,
+            public_key,
+            profiles: None,
+            namespace_suffixes: None,
+            allowed_validation_methods: None,
+            private_namespace: false,
+        }
+    }
 }
 
 /// Inputs for [`CaHttp::open`]. The mirror key is a public key, not a [`Signer`].
@@ -107,33 +148,35 @@ pub struct CaHttpConfig {
     pub log_dir: PathBuf,
     /// SQLite index, created mode `0600`.
     pub database: PathBuf,
+    /// Validated CA/mirror Trust Anchor IDs and issuance log number.
+    pub identity: CaIdentity,
+    /// Explicit opt-in required to run with documentation PEN `32473` outside `.test`.
+    pub allow_documentation_pen: bool,
     /// CA cosigner. Signs log checkpoints and covering subtrees.
     pub signer: Arc<dyn Signer>,
     /// Mirror cosigner public key. Not wrapped in [`Signer`].
     pub mirror: MlDsaPublicKey,
-    /// Registered RA COSE public key. ML-DSA-87.
-    pub client_key: MlDsaPublicKey,
+    /// Registered RA COSE clients (at least one, pairwise-distinct SPKIs and unique `kid`s).
+    pub clients: Vec<RaClientRegistration>,
     /// Origin used in trust URLs, without a trailing slash.
     pub public_origin: String,
     /// Optional trust-distribution signer (`SignerRole::LogOperator`, ML-DSA-87)
-    /// used to sign `/trust/bundle.cose`.
+    /// used to sign `/trust/bundle.cose` and `/landmarks`.
     pub bundle_signer: Option<Arc<dyn Signer>>,
-    /// Log prefix URL placed in the CA certificate and bundle (defaults to [`DEFAULT_LOG_PREFIX`]).
+    /// Log prefix URL placed in the CA certificate and bundle (defaults to
+    /// `identity.default_log_prefix()`).
     pub log_prefix_url: Option<String>,
     /// Optional CA anchor validity `(not_before, not_after)` in Unix seconds.
     pub ca_validity: Option<(u64, u64)>,
     /// Additional infrastructure SPKI DERs (TLS leaves/roots) blocked from subscriber issuance.
     pub blocked_spkis: Vec<Vec<u8>>,
-    /// Allowed DCV methods (`None` defaults to `http-01`, `dns-01`, `tls-alpn-01`).
-    pub allowed_validation_methods: Option<Vec<ValidationMethod>>,
     /// Active and rolling 7-day landmark cap (`None` defaults to `CQRP_MAX_ACTIVE_LANDMARKS`).
     pub max_active_landmarks: Option<usize>,
-    /// RA client namespace suffix (`None` defaults to `.test`). A suffix outside `.test`
-    /// requires [`CaHttpConfig::caa`].
-    pub namespace_suffix: Option<String>,
-    /// CAA (RFC 8659) checking for names outside `.test`. `None` keeps every such name
-    /// refused with `caa-unsupported`.
+    /// CAA (RFC 8659) checking for public names outside `.test`. `None` keeps every
+    /// non-`.test` public name refused with `caa-unsupported`.
     pub caa: Option<CaaConfig>,
+    /// Optional maximum allowed `log_size - mirror_cosigned_size` lag for `/readyz`.
+    pub max_mirror_lag: Option<u64>,
 }
 
 /// CAA checking for names outside `.test`.
@@ -161,21 +204,28 @@ struct LandmarksCache {
     signed: Option<(String, Vec<u8>)>,
 }
 
+struct RegisteredClient {
+    policy: Client,
+    public_key: MlDsaPublicKey,
+}
+
 struct Inner {
+    identity: CaIdentity,
     issuer: Arc<Mutex<Issuer>>,
     publish_lock: Mutex<()>,
     landmarks_cache: RwLock<LandmarksCache>,
+    metrics: CaMetrics,
     signer: Arc<dyn Signer>,
     log_operator: Option<Arc<dyn Signer>>,
     mirror: MlDsaPublicKey,
-    client: Client,
+    clients: HashMap<String, RegisteredClient>,
     caa: Option<CaaState>,
-    client_key: MlDsaPublicKey,
     guard: ReplayGuard,
     origin: String,
     bundle_json: Vec<u8>,
     bundle_cose: Option<Vec<u8>>,
     ca_pem: String,
+    max_mirror_lag: Option<u64>,
 }
 
 impl CaHttp {
@@ -183,16 +233,14 @@ impl CaHttp {
     ///
     /// # Errors
     ///
-    /// Fails when the log, database, cosigner role, or trust material is unusable.
+    /// Fails when the log, database, identity, cosigner role, RA client set,
+    /// or trust material is unusable.
     pub fn open(config: CaHttpConfig) -> Result<Self, CaHttpError> {
         if config.signer.role() != SignerRole::CaCosigner {
             return Err(CaHttpError::Config("signer must be the CA cosigner"));
         }
         if config.mirror.level() != MlDsaLevel::L44 {
             return Err(CaHttpError::Config("mirror public key must be ML-DSA-44"));
-        }
-        if config.client_key.level() != MlDsaLevel::L87 {
-            return Err(CaHttpError::Config("RA client key must be ML-DSA-87"));
         }
         if let Some(bundle_signer) = &config.bundle_signer
             && bundle_signer.role() != SignerRole::LogOperator
@@ -201,38 +249,22 @@ impl CaHttp {
                 "bundle signer must be the log operator (ML-DSA-87)",
             ));
         }
+        if config.clients.is_empty() {
+            return Err(CaHttpError::Config(
+                "at least one registered RA client is required",
+            ));
+        }
         let origin = parse_https_base_url(&config.public_origin)
             .map_err(|_| CaHttpError::Config("public origin must be https"))?
             .as_str()
             .to_owned();
+        let default_prefix = config.identity.default_log_prefix();
         let log_prefix = validate_log_prefix(
             config
                 .log_prefix_url
                 .as_deref()
-                .unwrap_or(DEFAULT_LOG_PREFIX),
+                .unwrap_or(&default_prefix),
         )?;
-        let docs = trust_documents(
-            config.signer.as_ref(),
-            &config.mirror,
-            config.bundle_signer.as_deref(),
-            &log_prefix,
-            config.ca_validity,
-        )?;
-        let allowed_validation_methods = match config.allowed_validation_methods {
-            Some(methods) => {
-                if methods.is_empty() {
-                    return Err(CaHttpError::Config(
-                        "allowed validation methods must not be empty",
-                    ));
-                }
-                methods
-            }
-            None => ValidationMethod::ALL.to_vec(),
-        };
-        let namespace_suffix = match config.namespace_suffix.as_deref() {
-            Some(raw) => validate_namespace_suffix(raw).map_err(CaHttpError::Config)?,
-            None => ".test".to_owned(),
-        };
         let caa = match config.caa {
             Some(caa) => Some(CaaState {
                 issuer_domain: validate_issuer_domain(&caa.issuer_domain)
@@ -241,55 +273,191 @@ impl CaHttp {
             }),
             None => None,
         };
-        if caa.is_none() && !namespace_is_test(&namespace_suffix) {
-            return Err(CaHttpError::Config(
-                "a namespace suffix outside .test requires a CAA issuer domain",
-            ));
+
+        let mut clients: HashMap<String, RegisteredClient> =
+            HashMap::with_capacity(config.clients.len());
+        let mut client_spkis: Vec<(String, Vec<u8>)> = Vec::with_capacity(config.clients.len());
+        let mut issues_outside_test = false;
+
+        for reg in config.clients {
+            if reg.public_key.level() != MlDsaLevel::L87 {
+                return Err(CaHttpError::Config("RA client key must be ML-DSA-87"));
+            }
+            let kid = match reg.kid {
+                Some(explicit) => {
+                    if !valid_client_kid(&explicit) {
+                        return Err(CaHttpError::Config(
+                            "RA client kid must be 1..=128 ASCII graphic characters",
+                        ));
+                    }
+                    explicit
+                }
+                None => reg.public_key.key_id(),
+            };
+            if clients.contains_key(&kid) {
+                return Err(CaHttpError::Config("duplicate RA client kid"));
+            }
+            let profiles = match reg.profiles {
+                Some(profiles) => {
+                    if profiles.is_empty() {
+                        return Err(CaHttpError::Config(
+                            "RA client profiles must not be empty",
+                        ));
+                    }
+                    profiles
+                }
+                None => vec![Profile::MtcTlsServer],
+            };
+            let allowed_validation_methods = match reg.allowed_validation_methods {
+                Some(methods) => {
+                    if methods.is_empty() {
+                        return Err(CaHttpError::Config(
+                            "allowed validation methods must not be empty",
+                        ));
+                    }
+                    methods
+                }
+                None => ValidationMethod::ALL.to_vec(),
+            };
+            let raw_suffixes = match reg.namespace_suffixes {
+                Some(suffixes) => {
+                    if suffixes.is_empty() {
+                        return Err(CaHttpError::Config(
+                            "RA client namespace suffixes must not be empty",
+                        ));
+                    }
+                    suffixes
+                }
+                None => vec![".test".to_owned()],
+            };
+            let mut validated_suffixes = Vec::with_capacity(raw_suffixes.len());
+            for raw in &raw_suffixes {
+                let normalized = validate_namespace_suffix_with_private(raw, reg.private_namespace)
+                    .map_err(CaHttpError::Config)?;
+                if !validated_suffixes.contains(&normalized) {
+                    validated_suffixes.push(normalized);
+                }
+            }
+            let policy = Client {
+                kid: kid.clone(),
+                profiles,
+                namespace_suffixes: validated_suffixes,
+                private_namespace: reg.private_namespace,
+                allowed_validation_methods,
+            };
+            if caa.is_none() && policy.requires_caa() {
+                return Err(CaHttpError::Config(
+                    "a namespace suffix outside .test requires a CAA issuer domain",
+                ));
+            }
+            if policy.issues_outside_test() {
+                issues_outside_test = true;
+            }
+            client_spkis.push((format!("ra-client:{kid}"), reg.public_key.spki_der()));
+            clients.insert(
+                kid,
+                RegisteredClient {
+                    policy,
+                    public_key: reg.public_key,
+                },
+            );
         }
-        let mut issuer = Issuer::open(&config.log_dir, config.signer.as_ref(), &config.database)?;
+
+        config
+            .identity
+            .validate_pen_policy(issues_outside_test, config.allow_documentation_pen)?;
+
+        let signer_spki = config.signer.public_key().spki_der();
+        let mirror_spki = config.mirror.spki_der();
+        let bundle_spki = config
+            .bundle_signer
+            .as_ref()
+            .map(|s| s.public_key().spki_der());
+        let mut distinct: Vec<(&str, &[u8])> = vec![
+            ("ca-cosigner", signer_spki.as_slice()),
+            ("mirror", mirror_spki.as_slice()),
+        ];
+        if let Some(spki) = &bundle_spki {
+            distinct.push(("bundle-signer", spki.as_slice()));
+        }
+        for (label, spki) in &client_spkis {
+            distinct.push((label.as_str(), spki.as_slice()));
+        }
+        require_distinct_spkis(distinct)
+            .map_err(|_| CaHttpError::Config("configured CA/mirror/RA SPKIs must be distinct"))?;
+
+        let docs = trust_documents(
+            &config.identity,
+            config.signer.as_ref(),
+            &config.mirror,
+            config.bundle_signer.as_deref(),
+            &log_prefix,
+            config.ca_validity,
+        )?;
+        let mut issuer = Issuer::open_with_identity(
+            &config.log_dir,
+            config.signer.as_ref(),
+            &config.database,
+            config.identity.clone(),
+        )?;
         if let Some(max_active) = config.max_active_landmarks {
             issuer
                 .set_max_active_landmarks(max_active)
                 .map_err(|_| CaHttpError::Config("invalid max active landmarks"))?;
         }
-        let mut blocked = vec![
-            config.signer.public_key().spki_der(),
-            config.mirror.spki_der(),
-            config.client_key.spki_der(),
-        ];
-        if let Some(bundle_signer) = &config.bundle_signer {
-            blocked.push(bundle_signer.public_key().spki_der());
+        let mut blocked = vec![signer_spki, mirror_spki];
+        if let Some(spki) = bundle_spki {
+            blocked.push(spki);
         }
+        blocked.extend(client_spkis.into_iter().map(|(_, spki)| spki));
         blocked.extend(config.blocked_spkis);
         issuer.block_spkis(blocked);
-        let client = Client {
-            kid: config.client_key.key_id(),
-            profiles: vec![Profile::MtcTlsServer],
-            namespace_suffix,
-            allowed_validation_methods,
-        };
         let initial_landmarks = issuer.log().landmarks().to_vec();
         Ok(Self {
             inner: Arc::new(Inner {
+                identity: config.identity,
                 issuer: Arc::new(Mutex::new(issuer)),
                 publish_lock: Mutex::new(()),
                 landmarks_cache: RwLock::new(LandmarksCache {
                     history: initial_landmarks,
                     signed: None,
                 }),
+                metrics: CaMetrics::new(),
                 signer: config.signer,
                 log_operator: config.bundle_signer,
                 mirror: config.mirror,
-                client,
+                clients,
                 caa,
-                client_key: config.client_key,
                 guard: ReplayGuard::default(),
                 origin,
                 bundle_json: docs.bundle_json,
                 bundle_cose: docs.bundle_cose,
                 ca_pem: docs.ca_pem,
+                max_mirror_lag: config.max_mirror_lag,
             }),
         })
+    }
+
+    /// Validated CA/mirror Trust Anchor IDs and log number.
+    #[must_use]
+    pub fn identity(&self) -> &CaIdentity {
+        &self.inner.identity
+    }
+
+    /// Operational metrics registry.
+    #[must_use]
+    pub fn metrics(&self) -> &CaMetrics {
+        &self.inner.metrics
+    }
+
+    /// Flushes and truncates the SQLite WAL cleanly during graceful shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the SQLite WAL checkpoint cannot complete cleanly.
+    pub async fn shutdown(&self) -> Result<(), IssueError> {
+        let issuer = self.inner.issuer.lock().await;
+        issuer.checkpoint_wal()
     }
 
     /// Entries currently in the issuance log.
@@ -313,14 +481,18 @@ impl CaHttp {
         mirror_root: Option<&str>,
     ) -> Result<(), crate::mirror::MirrorError> {
         let _publish = self.inner.publish_lock.lock().await;
-        crate::mirror::publish_locked(
+        let result = crate::mirror::publish_locked(
             &self.inner.issuer,
             self.inner.signer.as_ref(),
             &self.inner.mirror,
             mirror_url,
             mirror_root,
         )
-        .await
+        .await;
+        if let Err(ref err) = result {
+            self.inner.metrics.inc_mirror_rejected(&err.status_label());
+        }
+        result
     }
 
     /// One mirror handshake reusing a pre-built [`MirrorClient`].
@@ -333,13 +505,17 @@ impl CaHttp {
         client: &MirrorClient,
     ) -> Result<(), crate::mirror::MirrorError> {
         let _publish = self.inner.publish_lock.lock().await;
-        crate::mirror::publish_locked_with_client(
+        let result = crate::mirror::publish_locked_with_client(
             &self.inner.issuer,
             self.inner.signer.as_ref(),
             &self.inner.mirror,
             client,
         )
-        .await
+        .await;
+        if let Err(ref err) = result {
+            self.inner.metrics.inc_mirror_rejected(&err.status_label());
+        }
+        result
     }
 
     /// Returns `true` when an ML-DSA-87 `SignerRole::LogOperator` key is configured
@@ -432,13 +608,17 @@ impl CaHttp {
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| crate::mirror::MirrorError::Protocol("clock".to_owned()))?;
         let _publish = self.inner.publish_lock.lock().await;
-        crate::mirror::publish_landmarks_locked_with_client(
+        let result = crate::mirror::publish_landmarks_locked_with_client(
             &self.inner.issuer,
             operator,
             client,
             now,
         )
-        .await
+        .await;
+        if let Err(ref err) = result {
+            self.inner.metrics.inc_mirror_rejected(&err.status_label());
+        }
+        result
     }
 }
 
@@ -483,6 +663,34 @@ pub async fn serve_tls_until<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_tls_until_with_drain(
+        listener,
+        tls,
+        router,
+        max_connections,
+        SHUTDOWN_DRAIN_TIMEOUT,
+        shutdown,
+    )
+    .await
+}
+
+/// Same as [`serve_tls_until`], with an explicit connection drain timeout.
+///
+/// # Errors
+///
+/// Returns an I/O error only if `listener.accept` fails with a fatal
+/// listener-invalidating error.
+pub async fn serve_tls_until_with_drain<F>(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    router: Router,
+    max_connections: usize,
+    drain_timeout: Duration,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     let acceptor = TlsAcceptor::from(tls);
     let permits = Arc::new(Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
@@ -503,7 +711,7 @@ where
                 }
                 Err(err) if is_fatal_accept_error(&err) => {
                     drop(listener);
-                    shutdown_connections(&shutdown_tx, &mut connections).await;
+                    shutdown_connections(&shutdown_tx, &mut connections, drain_timeout).await;
                     return Err(err);
                 }
                 Err(err) if is_connection_accept_error(&err) => continue,
@@ -566,14 +774,96 @@ where
                 biased;
                 () = wait_shutdown(&mut conn_shutdown) => {
                     conn.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, conn.as_mut()).await;
+                    let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
                 }
                 _ = conn.as_mut() => {}
             }
         });
     }
     drop(listener);
-    shutdown_connections(&shutdown_tx, &mut connections).await;
+    shutdown_connections(&shutdown_tx, &mut connections, drain_timeout).await;
+    Ok(())
+}
+
+/// Serves plain HTTP/1.1 on a loopback/admin listener (for `/healthz`, `/readyz`,
+/// and `/metrics`) with bounded concurrency, timeouts, and graceful drain.
+///
+/// # Errors
+///
+/// Returns an I/O error only if `listener.accept` fails with a fatal
+/// listener-invalidating error.
+pub async fn serve_http_until<F>(
+    listener: TcpListener,
+    router: Router,
+    max_connections: usize,
+    drain_timeout: Duration,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let permits = Arc::new(Semaphore::new(max_connections));
+    let mut connections = tokio::task::JoinSet::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
+    loop {
+        let stream = tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                    stream
+                }
+                Err(err) if is_fatal_accept_error(&err) => {
+                    drop(listener);
+                    shutdown_connections(&shutdown_tx, &mut connections, drain_timeout).await;
+                    return Err(err);
+                }
+                Err(err) if is_connection_accept_error(&err) => continue,
+                Err(_) => {
+                    let delay = accept_backoff;
+                    accept_backoff = accept_backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => break,
+                        () = tokio::time::sleep(delay) => continue,
+                    }
+                }
+            },
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let router = router.clone();
+        let mut conn_shutdown = shutdown_rx.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let service = hyper_util::service::TowerToHyperService::new(router);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+                .keep_alive(true)
+                .max_headers(HTTP1_MAX_HEADERS)
+                .max_buf_size(HTTP1_MAX_BUF_SIZE);
+            let mut conn = std::pin::pin!(builder.serve_connection(io, service));
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut conn_shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
+                }
+                _ = conn.as_mut() => {}
+            }
+        });
+    }
+    drop(listener);
+    shutdown_connections(&shutdown_tx, &mut connections, drain_timeout).await;
     Ok(())
 }
 
@@ -584,9 +874,10 @@ async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 async fn shutdown_connections(
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     connections: &mut tokio::task::JoinSet<()>,
+    drain_timeout: Duration,
 ) {
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+    let _ = tokio::time::timeout(drain_timeout, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
@@ -664,6 +955,7 @@ pub fn restricted_router(state: CaHttp) -> Router {
 
 /// Public MTC trust and landmark routes.
 pub fn public_router(state: CaHttp) -> Router {
+    let canonical_landmarks = state.inner.identity.canonical_landmarks_path();
     Router::new()
         .route("/trust", get(trust_index))
         .route("/trust/bundle.json", get(trust_bundle))
@@ -671,7 +963,7 @@ pub fn public_router(state: CaHttp) -> Router {
         .route("/trust/mtc-ca-1001.pem", get(ca_pem))
         .route("/trust/landmarks", get(landmarks_text))
         .route("/trust/landmarks.cose", get(landmarks_cose))
-        .route("/mtc/ca/32473.1001/1/landmarks", get(landmarks_text))
+        .route(&canonical_landmarks, get(landmarks_text))
         .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
         .layer(
             ServiceBuilder::new()
@@ -681,6 +973,131 @@ pub fn public_router(state: CaHttp) -> Router {
                 .layer(TimeoutLayer::new(PUBLIC_REQUEST_TIMEOUT)),
         )
         .with_state(state)
+}
+
+/// Optional loopback/admin operational routes (`GET /healthz`, `GET /readyz`, `GET /metrics`).
+pub fn admin_router(state: CaHttp) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_text))
+        .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(middleware_error))
+                .layer(LoadShedLayer::new())
+                .layer(ConcurrencyLimitLayer::new(MAX_ADMIN_CONNECTIONS))
+                .layer(TimeoutLayer::new(PUBLIC_REQUEST_TIMEOUT)),
+        )
+        .with_state(state)
+}
+
+async fn healthz() -> axum::response::Response {
+    json_response(StatusCode::OK, &HealthResponse { status: "ok" })
+}
+
+async fn readyz(State(state): State<CaHttp>) -> axum::response::Response {
+    let guard = state.inner.issuer.lock().await;
+    if let Err(err) = guard.health_check() {
+        tracing::warn!(error = %err, "readyz.unhealthy");
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ReadyResponse {
+                ready: false,
+                log_size: 0,
+                mirror_cosigned_size: 0,
+                mirror_lag: 0,
+                reason: Some("storage-unhealthy"),
+            },
+        );
+    }
+    let log_size = guard.log().size();
+    let Ok(mirror_cosigned_size) = guard.mirror_cosigned_size() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ReadyResponse {
+                ready: false,
+                log_size,
+                mirror_cosigned_size: 0,
+                mirror_lag: 0,
+                reason: Some("mirror-state-unreadable"),
+            },
+        );
+    };
+    let mirror_lag = log_size.saturating_sub(mirror_cosigned_size);
+    if let Some(max_lag) = state.inner.max_mirror_lag
+        && mirror_lag > max_lag
+    {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ReadyResponse {
+                ready: false,
+                log_size,
+                mirror_cosigned_size,
+                mirror_lag,
+                reason: Some("mirror-lag-exceeded"),
+            },
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        &ReadyResponse {
+            ready: true,
+            log_size,
+            mirror_cosigned_size,
+            mirror_lag,
+            reason: None,
+        },
+    )
+}
+
+async fn metrics_text(State(state): State<CaHttp>) -> axum::response::Response {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (log_size, mirror_cosigned_size, oldest_logged, active_landmarks, latest_landmark) = {
+        let guard = state.inner.issuer.lock().await;
+        let log_size = guard.log().size();
+        let mirror_cosigned_size = guard.mirror_cosigned_size().unwrap_or(0);
+        let oldest_logged = guard.oldest_logged_created_at().ok().flatten();
+        let landmarks = guard.log().landmarks();
+        let active_landmarks = landmarks.iter().filter(|lm| lm.expiry >= now).count();
+        let latest_landmark = landmarks.last().map_or(0, |lm| lm.number);
+        (
+            log_size,
+            mirror_cosigned_size,
+            oldest_logged,
+            active_landmarks,
+            latest_landmark,
+        )
+    };
+    let issuance_logged_age_seconds = oldest_logged.map_or(0, |ts| now.saturating_sub(ts));
+    let body = state.inner.metrics.render_prometheus(GaugeSnapshot {
+        issuance_logged_age_seconds,
+        log_size,
+        mirror_cosigned_size,
+        active_landmarks,
+        latest_landmark,
+    });
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn middleware_error(err: tower::BoxError) -> axum::response::Response {
@@ -862,7 +1279,9 @@ async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response
         }
         encoded
     };
-    let Ok(cose) = sign_landmarks_document(operator, &encoded) else {
+    let Ok(cose) =
+        sign_landmarks_document(operator, state.inner.identity.log_origin(), &encoded)
+    else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
     };
     if let Ok(mut cache) = state.inner.landmarks_cache.write()
@@ -927,7 +1346,15 @@ impl CaHttp {
         };
         let request_id = request.request_id.clone();
         let validation_methods = summarize_validation_methods(&request.identifiers);
-        let client = self.inner.client.clone();
+        let Some(client) = self
+            .inner
+            .clients
+            .get(&verified.kid)
+            .map(|registered| registered.policy.clone())
+        else {
+            self.inner.metrics.inc_envelope_rejected("unknown-key");
+            return problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None);
+        };
         let kid = verified.kid.clone();
         // CAA lookups happen before the issuer lock so DNS latency never blocks other
         // issuances or landmark work. Policy consumes only the verdicts.
@@ -942,6 +1369,9 @@ impl CaHttp {
         let logged = match result {
             Ok(Ok(logged)) => logged,
             Ok(Err(err)) => {
+                if let IssueError::Policy { detail } = &err {
+                    self.inner.metrics.inc_policy_rejected(detail);
+                }
                 return issue_problem(
                     "issue",
                     &verified.kid,
@@ -1103,25 +1533,24 @@ impl CaHttp {
         let op_name = operation_name(op);
         if !is_cose(headers) {
             tracing::warn!(op = op_name, reason = "content-type", "auth.failed");
+            self.inner.metrics.inc_envelope_rejected("content-type");
             return Err(problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None));
         }
         let now = unix_now()?;
-        let key = &self.inner.client_key;
         verify_request(
             body,
             |kid| {
-                if kid == key.key_id() {
-                    Some(key.clone())
-                } else {
-                    None
-                }
+                self.inner
+                    .clients
+                    .get(kid)
+                    .map(|registered| registered.public_key.clone())
             },
-            &VerifierPolicy::new(AUDIENCE),
+            &VerifierPolicy::new(self.inner.identity.cose_audience()),
             &self.inner.guard,
             op,
             now,
         )
-        .map_err(|err| envelope_problem(op_name, &err))
+        .map_err(|err| envelope_problem(op_name, &err, &self.inner.metrics))
     }
 
     #[cfg(test)]
@@ -1155,30 +1584,46 @@ fn unix_now() -> Result<u64, axum::response::Response> {
     Ok(secs)
 }
 
-fn envelope_problem(op: &str, err: &EnvelopeError) -> axum::response::Response {
+fn valid_client_kid(kid: &str) -> bool {
+    !kid.is_empty()
+        && kid.len() <= 128
+        && kid.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn envelope_problem(
+    op: &str,
+    err: &EnvelopeError,
+    metrics: &CaMetrics,
+) -> axum::response::Response {
     match err {
         EnvelopeError::Replay => {
             tracing::warn!(op = op, "auth.replay");
+            metrics.inc_envelope_rejected("replay");
             problem(StatusCode::UNAUTHORIZED, REPLAY, Some("replay"))
         }
         EnvelopeError::Malformed(reason) => {
             tracing::warn!(op = op, reason = *reason, "auth.failed");
+            metrics.inc_envelope_rejected("malformed");
             problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
         }
         EnvelopeError::UnknownKey => {
             tracing::warn!(op = op, reason = "unknown-key", "auth.failed");
+            metrics.inc_envelope_rejected("unknown-key");
             problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
         }
         EnvelopeError::BadSignature => {
             tracing::warn!(op = op, reason = "bad-signature", "auth.failed");
+            metrics.inc_envelope_rejected("bad-signature");
             problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
         }
         EnvelopeError::Rejected(reason) => {
             tracing::warn!(op = op, reason = *reason, "auth.failed");
+            metrics.inc_envelope_rejected(reason);
             problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
         }
         EnvelopeError::Key(_) => {
             tracing::warn!(op = op, reason = "key", "auth.failed");
+            metrics.inc_envelope_rejected("key");
             problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None)
         }
     }
@@ -1374,6 +1819,7 @@ struct TrustDocuments {
 }
 
 fn trust_documents(
+    identity: &CaIdentity,
     signer: &dyn Signer,
     mirror: &MlDsaPublicKey,
     bundle_signer: Option<&dyn Signer>,
@@ -1396,9 +1842,11 @@ fn trust_documents(
         }
         None => (cert_time(2026)?, cert_time(2036)?),
     };
+    let ca_id_str = identity.ca_id_dotted().to_owned();
+    let mirror_id_str = identity.mirror_id_dotted().to_owned();
     let certificate = mtc::CaCertificate {
         serial: vec![1],
-        id: mtc::TrustAnchorId::from_dotted(CA_ID)?,
+        id: identity.ca_trust_anchor_id().clone(),
         not_before,
         not_after,
         spki,
@@ -1423,20 +1871,20 @@ fn trust_documents(
         issued_at,
         expires_at,
         mtc_cas: vec![BundleCa {
-            ca_id: CA_ID.to_owned(),
+            ca_id: ca_id_str.clone(),
             hash: "sha256".to_owned(),
             ca_certificate_pem: pem.clone(),
             log_prefix_urls: vec![log_prefix.to_owned()],
             cosigners: vec![
                 BundleCosigner {
-                    id: CA_ID.to_owned(),
+                    id: ca_id_str.clone(),
                     role: "ca".to_owned(),
                     algorithm: MlDsaLevel::L44.name().to_owned(),
                     public_key_spki_b64: STANDARD.encode(built),
                     operator: None,
                 },
                 BundleCosigner {
-                    id: MIRROR_ID.to_owned(),
+                    id: mirror_id_str.clone(),
                     role: "mirror".to_owned(),
                     algorithm: MlDsaLevel::L44.name().to_owned(),
                     public_key_spki_b64: STANDARD.encode(mirror.spki_der()),
@@ -1444,10 +1892,10 @@ fn trust_documents(
                 },
             ],
             policy: BundlePolicy {
-                require: vec![CA_ID.to_owned()],
+                require: vec![ca_id_str],
                 quorum: BundleQuorum {
                     min: 1,
-                    of: vec![MIRROR_ID.to_owned()],
+                    of: vec![mirror_id_str],
                 },
             },
             revoked_ranges: vec![
@@ -1504,6 +1952,21 @@ fn unix_cert_time(unix: u64) -> Result<x509_cert::time::Time, CaHttpError> {
     let date = der::DateTime::from_unix_duration(Duration::from_secs(unix))
         .map_err(|_| CaHttpError::Config("ca time"))?;
     Ok(x509_cert::time::Time::from(date))
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReadyResponse {
+    ready: bool,
+    log_size: u64,
+    mirror_cosigned_size: u64,
+    mirror_lag: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1588,6 +2051,10 @@ mod tests {
     use super::*;
     use crate::{SignerRole, SoftwareSigner};
 
+    const CA_ID: &str = crate::identity::DEFAULT_CA_TRUST_ANCHOR_ID;
+    const MIRROR_ID: &str = crate::identity::DEFAULT_MIRROR_TRUST_ANCHOR_ID;
+    const AUDIENCE: &str = crate::COSIGNER_NAME;
+
     struct Fixture {
         dir: tempfile::TempDir,
         app: CaHttp,
@@ -1624,18 +2091,26 @@ mod tests {
         let app = CaHttp::open(CaHttpConfig {
             log_dir: dir.path().join("log"),
             database: dir.path().join("ca.db"),
+            identity: CaIdentity::documentation_default(),
+            allow_documentation_pen: true,
             signer: Arc::new(signer),
             mirror,
-            client_key: ra.public_key().clone(),
+            clients: vec![RaClientRegistration {
+                kid: None,
+                public_key: ra.public_key().clone(),
+                profiles: None,
+                namespace_suffixes: namespace_suffix.map(|s| vec![s.to_owned()]),
+                allowed_validation_methods: None,
+                private_namespace: false,
+            }],
             public_origin: "https://127.0.0.1:8443".to_owned(),
             bundle_signer: Some(Arc::new(bundle_signer)),
             log_prefix_url: None,
             ca_validity: None,
             blocked_spkis: Vec::new(),
-            allowed_validation_methods: None,
             max_active_landmarks: None,
-            namespace_suffix: namespace_suffix.map(str::to_owned),
             caa,
+            max_mirror_lag: None,
         })?;
         assert!(dir.path().join("ca.db").is_file());
         Ok(Fixture {
@@ -2049,9 +2524,10 @@ mod tests {
                 &IssueError::Conflict,
             );
             assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
-            let auth_resp = envelope_problem("issue", &EnvelopeError::BadSignature);
+            let metrics = CaMetrics::new();
+            let auth_resp = envelope_problem("issue", &EnvelopeError::BadSignature, &metrics);
             assert_eq!(auth_resp.status(), StatusCode::UNAUTHORIZED);
-            let replay_resp = envelope_problem("issue", &EnvelopeError::Replay);
+            let replay_resp = envelope_problem("issue", &EnvelopeError::Replay, &metrics);
             assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
         });
         let logged = String::from_utf8(

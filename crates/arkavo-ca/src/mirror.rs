@@ -36,15 +36,14 @@ use tokio_rustls::TlsConnector;
 use x509_cert::request::CertReq;
 use x509_cert::time::Time;
 
-use crate::log::{Inclusion, IssuanceLog, LOG_NUMBER, LOG_ORIGIN, LogError};
+use crate::identity::CaIdentity;
+use crate::log::{Inclusion, IssuanceLog, LogError};
 use crate::policy::{IssuanceRecord, IssueError, Issuer};
 use crate::signer::{Signer, SignerRole};
 
-/// Signed-note name of the mirror cosigner, trust anchor `32473.1002`.
+/// Default signed-note name of the mirror cosigner for development/test documentation PEN (`32473.1002`).
 pub const MIRROR_COSIGNER_NAME: &str = "oid/1.3.6.1.4.1.32473.1002";
 
-const CA_ANCHOR: &str = "32473.1001";
-const MIRROR_ANCHOR: &str = "32473.1002";
 const MAX_FUTURE_SECS: u64 = 60;
 const MAX_ADD_ENTRY_ATTEMPTS: u32 = 8;
 const MAX_TOTAL_ADD_ENTRY_REQUESTS: u32 = 256;
@@ -92,6 +91,32 @@ pub enum MirrorError {
     /// An entry package could not be framed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl MirrorError {
+    /// Coarse status label for Prometheus `mirror_rejected_total{status}` metrics.
+    #[must_use]
+    pub fn status_label(&self) -> String {
+        match self {
+            Self::Protocol(msg) => {
+                if msg.contains("forbidden") {
+                    return "403".to_owned();
+                }
+                if msg.contains("sign-subtree proof") {
+                    return "422".to_owned();
+                }
+                for token in msg.split_whitespace() {
+                    if token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit()) {
+                        return token.to_owned();
+                    }
+                }
+                "protocol".to_owned()
+            }
+            Self::Http(_) => "transport".to_owned(),
+            Self::Tls(_) => "tls".to_owned(),
+            _ => "internal".to_owned(),
+        }
+    }
 }
 
 fn protocol(message: impl Into<String>) -> MirrorError {
@@ -399,6 +424,7 @@ async fn publish_inner(
 ) -> Result<(), MirrorError> {
     let snapshot = issuer
         .with(|issuer| {
+            let identity = issuer.identity().clone();
             let checkpoint = match issuer.checkpoint(cosigner) {
                 Ok(checkpoint) => checkpoint,
                 Err(IssueError::Log(LogError::Refused)) if issuer.log().size() == 0 => {
@@ -416,16 +442,16 @@ async fn publish_inner(
                 let entry_bytes = issuer.log().entry(row.index)?;
                 items.push((row, inclusion, entry_bytes));
             }
-            Ok(Some((checkpoint, items)))
+            Ok(Some((identity, checkpoint, items)))
         })
         .await?;
-    let Some((checkpoint, items)) = snapshot else {
+    let Some((identity, checkpoint, items)) = snapshot else {
         return Ok(());
     };
-    let verifier = verifier_for(MIRROR_COSIGNER_NAME, mirror_public)?;
+    let verifier = verifier_for(identity.mirror_cosigner_name(), mirror_public)?;
     let note = Note::from_bytes(&checkpoint.note)?;
     let text = CheckpointText::from_bytes(note.text())?;
-    if text.size() != checkpoint.size || text.origin() != LOG_ORIGIN {
+    if text.size() != checkpoint.size || text.origin() != identity.log_origin() {
         return Err(protocol("checkpoint"));
     }
     let acknowledged = post_checkpoint(
@@ -443,6 +469,7 @@ async fn publish_inner(
         checkpoint.size,
         &note,
         &verifier,
+        &identity,
     )
     .await?;
     issuer
@@ -464,11 +491,12 @@ async fn publish_inner(
                     &inclusion,
                     &reference,
                     &verifier,
+                    identity.log_origin(),
                 )
                 .await?,
             ),
         };
-        let pem = assemble(&entry_bytes, &row, &inclusion, &half.signature)?;
+        let pem = assemble(&entry_bytes, &row, &inclusion, &half.signature, &identity)?;
         issuer
             .with(|issuer| issuer.mark_issued(&row.issuance_id, &pem))
             .await?;
@@ -516,11 +544,12 @@ pub(crate) async fn publish_landmarks_locked_with_client(
     client: &MirrorClient,
     now: u64,
 ) -> Result<u64, MirrorError> {
-    let (latest, encoded) = {
+    let (latest, encoded, log_origin) = {
         let guard = issuer.lock().await;
-        encode_landmarks(&guard, now)?
+        let (latest, encoded) = encode_landmarks(&guard, now)?;
+        (latest, encoded, guard.identity().log_origin().to_owned())
     };
-    let cose = sign_landmarks_document(log_operator, &encoded)?;
+    let cose = sign_landmarks_document(log_operator, &log_origin, &encoded)?;
     send_landmarks(client, cose).await?;
     Ok(latest)
 }
@@ -531,7 +560,7 @@ pub(crate) fn build_signed_landmarks(
     now: u64,
 ) -> Result<(u64, Vec<u8>), MirrorError> {
     let (latest, encoded) = encode_landmarks(issuer, now)?;
-    let cose = sign_landmarks_document(log_operator, &encoded)?;
+    let cose = sign_landmarks_document(log_operator, issuer.identity().log_origin(), &encoded)?;
     Ok((latest, cose))
 }
 
@@ -549,6 +578,7 @@ pub(crate) fn encode_landmarks(issuer: &Issuer, now: u64) -> Result<(u64, String
 /// Fails closed if `log_operator` is not `SignerRole::LogOperator` (ML-DSA-87).
 pub(crate) fn sign_landmarks_document(
     log_operator: &dyn Signer,
+    log_origin: &str,
     encoded: &str,
 ) -> Result<Vec<u8>, MirrorError> {
     if log_operator.role() != SignerRole::LogOperator
@@ -557,7 +587,7 @@ pub(crate) fn sign_landmarks_document(
         return Err(protocol("log operator signer must be ML-DSA-87"));
     }
     sign_landmarks_with(
-        LOG_ORIGIN,
+        log_origin,
         &log_operator.public_key().key_id(),
         encoded.as_bytes(),
         |tbs| log_operator.sign(tbs),
@@ -855,6 +885,7 @@ async fn upload_entries(
     initial_tree_size: u64,
     initial_note: &Note,
     verifier: &SubtreeV1NoteVerifier,
+    identity: &CaIdentity,
 ) -> Result<(u64, Vec<u8>, NoteSignature), MirrorError> {
     let mut tree_size = initial_tree_size;
     let mut checkpoint_text = initial_note.text().to_vec();
@@ -878,7 +909,13 @@ async fn upload_entries(
         .await?;
         if status == StatusCode::OK {
             let now = posix_now()?;
-            let sig = select_mirror_signature(&bytes, &checkpoint_text, verifier, now)?;
+            let sig = select_mirror_signature(
+                &bytes,
+                &checkpoint_text,
+                verifier,
+                identity.mirror_cosigner_name(),
+                now,
+            )?;
             return Ok((tree_size, checkpoint_text, sig));
         }
         if matches!(status, StatusCode::ACCEPTED | StatusCode::CONFLICT)
@@ -901,6 +938,7 @@ async fn upload_entries(
             if info.tree_size > tree_size {
                 // Mirror's pending checkpoint advanced (e.g., another checkpoint ran while
                 // we released the issuer lock). Adopt our stored checkpoint if it matches.
+                let expected_origin = identity.log_origin();
                 let adopted = issuer
                     .with(|issuer| {
                         let Some(note_bytes) = issuer.log().checkpoint_note() else {
@@ -908,7 +946,7 @@ async fn upload_entries(
                         };
                         let latest_note = Note::from_bytes(note_bytes)?;
                         let parsed = CheckpointText::from_bytes(latest_note.text())?;
-                        if parsed.origin() == LOG_ORIGIN && parsed.size() == info.tree_size {
+                        if parsed.origin() == expected_origin && parsed.size() == info.tree_size {
                             Ok(Some((latest_note.text().to_vec(), latest_note)))
                         } else {
                             Ok(None)
@@ -957,7 +995,7 @@ fn upload_body(
     }
     let mut body = Vec::new();
     AddEntriesRequestHeader {
-        log_origin: LOG_ORIGIN.to_owned(),
+        log_origin: log.log_origin().to_owned(),
         upload_start: start,
         upload_end: end,
         ticket: ticket.to_vec(),
@@ -981,6 +1019,7 @@ fn select_mirror_signature(
     body: &[u8],
     checkpoint_text: &[u8],
     verifier: &SubtreeV1NoteVerifier,
+    mirror_cosigner_name: &str,
     now: u64,
 ) -> Result<NoteSignature, MirrorError> {
     let text = std::str::from_utf8(body).map_err(|_| protocol("signature lines"))?;
@@ -994,7 +1033,7 @@ fn select_mirror_signature(
         }
         let signature =
             NoteSignature::from_bytes(line.as_bytes()).map_err(|_| protocol("signature line"))?;
-        if signature.name().as_str() != MIRROR_COSIGNER_NAME || signature.id() != verifier.key_id()
+        if signature.name().as_str() != mirror_cosigner_name || signature.id() != verifier.key_id()
         {
             continue;
         }
@@ -1040,6 +1079,7 @@ async fn sign_half(
     half: &Inclusion,
     reference: &Note,
     verifier: &SubtreeV1NoteVerifier,
+    log_origin: &str,
 ) -> Result<CosignedHalf, MirrorError> {
     let subtree = Subtree::new(half.start, half.end)?;
     let body = issuer
@@ -1062,7 +1102,7 @@ async fn sign_half(
         return Err(protocol(format!("sign-subtree {status}")));
     }
     let raw = parse_sign_subtree_response(&bytes)?;
-    if !verifier.verify_subtree(LOG_ORIGIN, &subtree, &half.hash, &raw) {
+    if !verifier.verify_subtree(log_origin, &subtree, &half.hash, &raw) {
         return Err(protocol("subtree signature"));
     }
     Ok(CosignedHalf {
@@ -1077,13 +1117,14 @@ fn assemble(
     row: &IssuanceRecord,
     inclusion: &Inclusion,
     mirror_signature: &[u8],
+    identity: &CaIdentity,
 ) -> Result<String, MirrorError> {
-    if row.log_number != LOG_NUMBER {
+    if row.log_number != identity.log_number() {
         return Err(protocol("log number"));
     }
     let csr = CertReq::from_der(&row.csr_der).map_err(|_| protocol("csr"))?;
-    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR)?;
-    let mirror_id = TrustAnchorId::from_dotted(MIRROR_ANCHOR)?;
+    let ca_id = identity.ca_trust_anchor_id().clone();
+    let mirror_id = identity.mirror_trust_anchor_id().clone();
     let mut signatures = vec![
         Cosignature {
             cosigner_id: ca_id.clone(),
@@ -1638,6 +1679,7 @@ mod tests {
                 &zero_body,
                 checkpoint_text.as_bytes(),
                 &verifier,
+                MIRROR_COSIGNER_NAME,
                 1_700_000_000,
             )
             .is_err()
@@ -1659,6 +1701,7 @@ mod tests {
                 good_line.as_bytes(),
                 checkpoint_text.as_bytes(),
                 &verifier,
+                MIRROR_COSIGNER_NAME,
                 ts,
             )
             .is_ok()
@@ -1679,6 +1722,7 @@ mod tests {
                 mixed.as_bytes(),
                 checkpoint_text.as_bytes(),
                 &verifier,
+                MIRROR_COSIGNER_NAME,
                 ts,
             )
             .is_err()
@@ -1691,6 +1735,7 @@ mod tests {
                 malformed.as_bytes(),
                 checkpoint_text.as_bytes(),
                 &verifier,
+                MIRROR_COSIGNER_NAME,
                 ts,
             )
             .is_err()
@@ -1701,6 +1746,7 @@ mod tests {
                 missing_newline.as_bytes(),
                 checkpoint_text.as_bytes(),
                 &verifier,
+                MIRROR_COSIGNER_NAME,
                 ts,
             )
             .is_err()

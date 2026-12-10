@@ -32,16 +32,17 @@ use tlog_cosignature::subtree_v1::{
 };
 use tlog_tiles::{Tile, TlogTile};
 
+use crate::identity::CaIdentity;
 use crate::signer::{Signer, SignerRole};
 use crate::tiles;
 
-/// The only log this CA appends to. Logs 2–5 stay empty.
-pub const LOG_NUMBER: u16 = 1;
+/// Default issuance log number for development/test mode.
+pub const LOG_NUMBER: u16 = crate::identity::DEFAULT_LOG_NUMBER;
 
-/// Checkpoint origin of issuance log 1.
+/// Default checkpoint origin for development/test documentation PEN (`32473.1001`, log `1`).
 pub const LOG_ORIGIN: &str = "oid/1.3.6.1.4.1.32473.1001.0.1";
 
-/// Signed-note name of the CA cosigner.
+/// Default signed-note name of the CA cosigner for development/test documentation PEN (`32473.1001`).
 pub const COSIGNER_NAME: &str = "oid/1.3.6.1.4.1.32473.1001";
 
 const SIZE_FILE: &str = "size";
@@ -316,11 +317,12 @@ impl HashReader for Overlay<'_> {
     }
 }
 
-/// The CA's copy of issuance log 1.
+/// The CA's authoritative issuance log.
 #[must_use]
 pub struct IssuanceLog {
     dir: PathBuf,
     _lock: File,
+    identity: CaIdentity,
     public: MlDsaPublicKey,
     size: u64,
     entry_cache: BTreeMap<u64, Vec<u8>>,
@@ -334,13 +336,28 @@ pub struct IssuanceLog {
 }
 
 impl IssuanceLog {
-    /// Opens a log directory, creating it when it is empty.
+    /// Opens a log directory using the documentation-PEN development/test default identity.
     ///
     /// # Errors
     ///
     /// Fails if `signer` is not the CA cosigner, the directory is locked, or
     /// the stored tiles do not match the stored entries. A mismatch is not repaired.
     pub fn open(dir: &Path, signer: &dyn Signer) -> Result<Self, LogError> {
+        Self::open_with_identity(dir, signer, CaIdentity::documentation_default())
+    }
+
+    /// Opens a log directory with an explicit validated [`CaIdentity`], creating it when empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `signer` is not the CA cosigner, the directory is locked, the
+    /// stored checkpoint/origin does not match `identity`, or the stored tiles
+    /// do not match the stored entries. A mismatch is not repaired.
+    pub fn open_with_identity(
+        dir: &Path,
+        signer: &dyn Signer,
+        identity: CaIdentity,
+    ) -> Result<Self, LogError> {
         require_cosigner(signer)?;
         let dir = std::path::absolute(dir)?;
         tiles::create_dir_durably(&dir)?;
@@ -357,11 +374,12 @@ impl IssuanceLog {
         }
         let size = size.unwrap_or(0);
         verify_tiles_streaming(&dir, size)?;
-        let loaded = load_checkpoint(&dir, signer.public_key(), size)?;
+        let loaded = load_checkpoint(&dir, signer.public_key(), &identity, size)?;
         let landmarks = load_landmarks(&dir, size)?;
         Ok(Self {
             dir,
             _lock: lock,
+            identity,
             public: signer.public_key().clone(),
             size,
             entry_cache: BTreeMap::new(),
@@ -375,9 +393,40 @@ impl IssuanceLog {
         })
     }
 
+    /// Validated CA/mirror identity and log number bound to this log.
+    #[must_use]
+    pub fn identity(&self) -> &CaIdentity {
+        &self.identity
+    }
+
+    /// Issuance log number (`1..=5`).
+    #[must_use]
+    pub const fn log_number(&self) -> u16 {
+        self.identity.log_number()
+    }
+
+    /// Checkpoint and landmark log origin derived from [`Self::identity`].
+    #[must_use]
+    pub fn log_origin(&self) -> &str {
+        self.identity.log_origin()
+    }
+
+    /// CA cosigner signed-note key name derived from [`Self::identity`].
+    #[must_use]
+    pub fn cosigner_name(&self) -> &str {
+        self.identity.ca_cosigner_name()
+    }
+
     /// Number of committed entries.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Returns `true` if a prior commit failed after a potentially durable write
+    /// and the handle must be reopened from disk.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Reads the committed entry bytes at `index` from the bounded cache or on-disk tile.
@@ -438,7 +487,7 @@ impl IssuanceLog {
         }
         let bytes = accept_entry(entry)?;
         let index = self.size;
-        let serial = pack_serial(LOG_NUMBER, index).map_err(|_| LogError::Serial)?;
+        let serial = pack_serial(self.identity.log_number(), index).map_err(|_| LogError::Serial)?;
         let fresh = self.plan_hashes(index, &bytes)?;
         self.write_bundle(index, &bytes)?;
         let written_tiles = self.write_hash_tiles(index, &fresh)?;
@@ -501,7 +550,7 @@ impl IssuanceLog {
         let left_signed = self.sign_half(signer, &left)?;
         let right_signed = self.sign_half(signer, &right)?;
         let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
-        let note = sign_checkpoint_note(signer, timestamp, size, root)?;
+        let note = sign_checkpoint_note(signer, &self.identity, timestamp, size, root)?;
         let interval = Interval {
             lo,
             hi: size,
@@ -536,7 +585,8 @@ impl IssuanceLog {
     ///
     /// Fails if `index` is not inside a signed checkpoint.
     pub fn inclusion(&self, index: u64) -> Result<Inclusion, LogError> {
-        let serial = pack_serial(LOG_NUMBER, index).map_err(|_| LogError::NoInclusion(index))?;
+        let serial = pack_serial(self.identity.log_number(), index)
+            .map_err(|_| LogError::NoInclusion(index))?;
         let slot = self
             .interval_index
             .partition_point(|interval| interval.hi <= index);
@@ -606,12 +656,13 @@ impl IssuanceLog {
         if interval.hi != meta.hi {
             return Err(LogError::Diverged);
         }
-        let verifier = verifier_for(&self.public)?;
+        let verifier = verifier_for(&self.public, &self.identity)?;
         let (left, right) =
             Subtree::split_interval(interval.lo, interval.hi).map_err(|_| LogError::Diverged)?;
         verify_half(
             &self.public,
             &verifier,
+            &self.identity,
             self,
             &left,
             interval.left.as_deref(),
@@ -619,6 +670,7 @@ impl IssuanceLog {
         verify_half(
             &self.public,
             &verifier,
+            &self.identity,
             self,
             &right,
             interval.right.as_deref(),
@@ -761,7 +813,8 @@ impl IssuanceLog {
     ///
     /// Fails if `index` does not pack into log 1 or the stored Merkle tiles diverge.
     pub fn landmark_inclusion(&self, index: u64) -> Result<Option<LandmarkInclusion>, LogError> {
-        let serial = pack_serial(LOG_NUMBER, index).map_err(|_| LogError::NoInclusion(index))?;
+        let serial = pack_serial(self.identity.log_number(), index)
+            .map_err(|_| LogError::NoInclusion(index))?;
         let slot = self
             .landmarks
             .partition_point(|landmark| landmark.tree_size <= index);
@@ -922,7 +975,7 @@ impl IssuanceLog {
             return Ok(None);
         }
         let hash = subtree_hash(subtree, self).map_err(|_| LogError::Diverged)?;
-        let signature = sign_subtree(signer, subtree.lo(), subtree.hi(), &hash)?;
+        let signature = sign_subtree(signer, &self.identity, subtree.lo(), subtree.hi(), &hash)?;
         Ok(Some(SignedSubtree {
             start: subtree.lo(),
             end: subtree.hi(),
@@ -1029,12 +1082,15 @@ fn posix_now() -> Result<u64, LogError> {
     Ok(secs)
 }
 
-fn cosigner_name() -> Result<KeyName, LogError> {
-    KeyName::new(COSIGNER_NAME.to_owned()).map_err(LogError::Note)
+fn cosigner_name(identity: &CaIdentity) -> Result<KeyName, LogError> {
+    KeyName::new(identity.ca_cosigner_name().to_owned()).map_err(LogError::Note)
 }
 
-fn verifier_for(public: &MlDsaPublicKey) -> Result<SubtreeV1NoteVerifier, LogError> {
-    let name = cosigner_name()?;
+fn verifier_for(
+    public: &MlDsaPublicKey,
+    identity: &CaIdentity,
+) -> Result<SubtreeV1NoteVerifier, LogError> {
+    let name = cosigner_name(identity)?;
     let mut material = Vec::with_capacity(1 + public.raw().len());
     material.push(SignatureType::MlDsa44 as u8);
     material.extend_from_slice(public.raw());
@@ -1045,13 +1101,14 @@ fn verifier_for(public: &MlDsaPublicKey) -> Result<SubtreeV1NoteVerifier, LogErr
 
 fn sign_subtree(
     signer: &dyn Signer,
+    identity: &CaIdentity,
     start: u64,
     end: u64,
     hash: &Hash,
 ) -> Result<Vec<u8>, LogError> {
-    let name = cosigner_name()?;
+    let name = cosigner_name(identity)?;
     // Timestamp 0 is the subtree statement. A checkpoint uses a non-zero time.
-    let message = build_cosigned_message(&name, 0, LOG_ORIGIN, start, end, hash);
+    let message = build_cosigned_message(&name, 0, identity.log_origin(), start, end, hash);
     let signature = signer.sign(&message).map_err(|_| LogError::Signature)?;
     if signature.len() != MlDsaLevel::L44.signature_len() {
         return Err(LogError::Signature);
@@ -1065,6 +1122,7 @@ fn sign_subtree(
 
 fn sign_checkpoint_note(
     signer: &dyn Signer,
+    identity: &CaIdentity,
     timestamp: u64,
     size: u64,
     root: Hash,
@@ -1072,10 +1130,11 @@ fn sign_checkpoint_note(
     if timestamp == 0 {
         return Err(LogError::Timestamp);
     }
-    let text =
-        CheckpointText::new(LOG_ORIGIN, size, root, &[]).map_err(|_| LogError::Checkpoint)?;
-    let name = cosigner_name()?;
-    let message = build_cosigned_message(&name, timestamp, LOG_ORIGIN, 0, size, &root);
+    let text = CheckpointText::new(identity.log_origin(), size, root, &[])
+        .map_err(|_| LogError::Checkpoint)?;
+    let name = cosigner_name(identity)?;
+    let message =
+        build_cosigned_message(&name, timestamp, identity.log_origin(), 0, size, &root);
     let raw = signer.sign(&message).map_err(|_| LogError::Signature)?;
     if raw.len() != MlDsaLevel::L44.signature_len() {
         return Err(LogError::Signature);
@@ -1084,7 +1143,7 @@ fn sign_checkpoint_note(
         .public_key()
         .verify(&message, &raw)
         .map_err(|_| LogError::Signature)?;
-    let verifier = verifier_for(signer.public_key())?;
+    let verifier = verifier_for(signer.public_key(), identity)?;
     let blob = checkpoint_cosignature(timestamp, &raw);
     let signature = NoteSignature::new(name, verifier.key_id(), blob);
     let note = Note::new(&text.to_bytes(), &[signature])?;
@@ -1272,6 +1331,7 @@ fn append_coverage_line(
 fn load_checkpoint(
     dir: &Path,
     public: &MlDsaPublicKey,
+    identity: &CaIdentity,
     tree_size: u64,
 ) -> Result<LoadedCheckpoint, LogError> {
     let journal_path = dir.join(COVERAGE_JOURNAL);
@@ -1292,7 +1352,7 @@ fn load_checkpoint(
         }
         Err(err) => return Err(err.into()),
     };
-    let (timestamp, checkpoint_size, root) = verify_note(&note, public)?;
+    let (timestamp, checkpoint_size, root) = verify_note(&note, public, identity)?;
     if checkpoint_size > tree_size {
         return Err(LogError::Diverged);
     }
@@ -1316,7 +1376,7 @@ fn load_checkpoint(
     }
     let (interval_index, recent_intervals, coverage_len) =
         scan_coverage_journal(&journal_path, checkpoint_size)?;
-    verify_recent_interval_sigs(public, &reader, &recent_intervals)?;
+    verify_recent_interval_sigs(public, identity, &reader, &recent_intervals)?;
     Ok(LoadedCheckpoint {
         note,
         timestamp: Some(timestamp),
@@ -1397,8 +1457,12 @@ fn scan_coverage_journal(
     Ok((interval_index, recent_intervals, committed_len))
 }
 
-fn verify_note(note_bytes: &[u8], public: &MlDsaPublicKey) -> Result<(u64, u64, Hash), LogError> {
-    let verifier = verifier_for(public)?;
+fn verify_note(
+    note_bytes: &[u8],
+    public: &MlDsaPublicKey,
+    identity: &CaIdentity,
+) -> Result<(u64, u64, Hash), LogError> {
+    let verifier = verifier_for(public, identity)?;
     let note = Note::from_bytes(note_bytes)?;
     if note.signatures().len() != 1 {
         return Err(LogError::Diverged);
@@ -1407,18 +1471,25 @@ fn verify_note(note_bytes: &[u8], public: &MlDsaPublicKey) -> Result<(u64, u64, 
     if verified.len() != 1 || !unverified.is_empty() {
         return Err(LogError::Diverged);
     }
-    if verified[0].name().as_str() != COSIGNER_NAME {
+    if verified[0].name().as_str() != identity.ca_cosigner_name() {
         return Err(LogError::Diverged);
     }
     let blob = verified[0].signature();
     let timestamp = checkpoint_timestamp(blob)?;
     let text = CheckpointText::from_bytes(note.text()).map_err(|_| LogError::Diverged)?;
-    if text.origin() != LOG_ORIGIN || !text.extension().is_empty() {
+    if text.origin() != identity.log_origin() || !text.extension().is_empty() {
         return Err(LogError::Diverged);
     }
     let raw = blob.get(8..).ok_or(LogError::Diverged)?;
-    let name = cosigner_name()?;
-    let message = build_cosigned_message(&name, timestamp, LOG_ORIGIN, 0, text.size(), text.hash());
+    let name = cosigner_name(identity)?;
+    let message = build_cosigned_message(
+        &name,
+        timestamp,
+        identity.log_origin(),
+        0,
+        text.size(),
+        text.hash(),
+    );
     public
         .verify(&message, raw)
         .map_err(|_| LogError::Diverged)?;
@@ -1441,10 +1512,11 @@ fn checkpoint_timestamp(blob: &[u8]) -> Result<u64, LogError> {
 
 fn verify_recent_interval_sigs<R: HashReader>(
     public: &MlDsaPublicKey,
+    identity: &CaIdentity,
     reader: &R,
     intervals: &VecDeque<Interval>,
 ) -> Result<(), LogError> {
-    let verifier = verifier_for(public)?;
+    let verifier = verifier_for(public, identity)?;
     let mut prev: Option<u64> = None;
     for interval in intervals {
         if let Some(expected_lo) = prev
@@ -1457,8 +1529,22 @@ fn verify_recent_interval_sigs<R: HashReader>(
         }
         let (left, right) =
             Subtree::split_interval(interval.lo, interval.hi).map_err(|_| LogError::Diverged)?;
-        verify_half(public, &verifier, reader, &left, interval.left.as_deref())?;
-        verify_half(public, &verifier, reader, &right, interval.right.as_deref())?;
+        verify_half(
+            public,
+            &verifier,
+            identity,
+            reader,
+            &left,
+            interval.left.as_deref(),
+        )?;
+        verify_half(
+            public,
+            &verifier,
+            identity,
+            reader,
+            &right,
+            interval.right.as_deref(),
+        )?;
         prev = Some(interval.hi);
     }
     Ok(())
@@ -1467,6 +1553,7 @@ fn verify_recent_interval_sigs<R: HashReader>(
 fn verify_half<R: HashReader>(
     public: &MlDsaPublicKey,
     verifier: &SubtreeV1NoteVerifier,
+    identity: &CaIdentity,
     reader: &R,
     subtree: &Subtree,
     signature: Option<&[u8]>,
@@ -1485,11 +1572,18 @@ fn verify_half<R: HashReader>(
         return Err(LogError::Diverged);
     }
     let hash = subtree_hash(subtree, reader).map_err(|_| LogError::Diverged)?;
-    if !verifier.verify_subtree(LOG_ORIGIN, subtree, &hash, signature) {
+    if !verifier.verify_subtree(identity.log_origin(), subtree, &hash, signature) {
         return Err(LogError::Diverged);
     }
-    let name = cosigner_name()?;
-    let message = build_cosigned_message(&name, 0, LOG_ORIGIN, subtree.lo(), subtree.hi(), &hash);
+    let name = cosigner_name(identity)?;
+    let message = build_cosigned_message(
+        &name,
+        0,
+        identity.log_origin(),
+        subtree.lo(),
+        subtree.hi(),
+        &hash,
+    );
     public
         .verify(&message, signature)
         .map_err(|_| LogError::Diverged)?;
