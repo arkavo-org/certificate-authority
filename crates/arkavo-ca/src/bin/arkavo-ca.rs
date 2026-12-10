@@ -152,6 +152,11 @@ fn policy_flags(args: &Args) -> Result<PolicyFlags, StartupError> {
             .parse::<SocketAddr>()
             .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
             .map_err(|_| StartupError::Message("caa-dns-server must be IP or IP:PORT"))?;
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return Err(StartupError::Message(
+                "caa-dns-server must not use an unspecified IP or port 0",
+            ));
+        }
         servers.push(addr);
     }
     let caa = match &args.caa_issuer_domain {
@@ -592,6 +597,18 @@ mod tests {
                 "ca.arkavo.net",
                 "--caa-dns-server",
                 "resolver.lan",
+            ],
+            &[
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+                "--caa-dns-server",
+                "0.0.0.0",
+            ],
+            &[
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+                "--caa-dns-server",
+                "127.0.0.1:0",
             ],
         ] {
             assert!(policy_flags(&parse(bad)).is_err(), "{bad:?}");

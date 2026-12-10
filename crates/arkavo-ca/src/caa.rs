@@ -275,27 +275,34 @@ pub async fn check_all(
     CaaVerdicts::enabled(verdicts)
 }
 
-/// Per-request memo of query results (successes and failures).
+type CacheSlot = Arc<tokio::sync::Mutex<Option<Result<Vec<CaaRecord>, CaaError>>>>;
+
+/// Per-request singleflight memo of query results (successes and failures),
+/// so concurrent lookups for sibling names share one upstream query per parent.
 struct CachingResolver {
     inner: Arc<dyn CaaResolver>,
-    cache: Mutex<HashMap<String, Result<Vec<CaaRecord>, CaaError>>>,
+    cache: Mutex<HashMap<String, CacheSlot>>,
 }
 
 impl CaaResolver for CachingResolver {
     fn query_caa<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<CaaRecord>, CaaError>> {
         Box::pin(async move {
-            if let Some(hit) = self
-                .cache
-                .lock()
-                .ok()
-                .and_then(|cache| cache.get(name).cloned())
-            {
-                return hit;
+            let entry = {
+                let Ok(mut cache) = self.cache.lock() else {
+                    return self.inner.query_caa(name).await;
+                };
+                Arc::clone(
+                    cache
+                        .entry(name.to_owned())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+                )
+            };
+            let mut slot = entry.lock().await;
+            if let Some(hit) = slot.as_ref() {
+                return hit.clone();
             }
             let result = self.inner.query_caa(name).await;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.insert(name.to_owned(), result.clone());
-            }
+            *slot = Some(result.clone());
             result
         })
     }
@@ -394,13 +401,23 @@ impl DnsCaaResolver {
     ///
     /// # Errors
     ///
-    /// [`CaaError::Config`] when `servers` is empty.
+    /// [`CaaError::Config`] when `servers` is empty or contains an unspecified address or port `0`.
     pub fn new(servers: Vec<SocketAddr>) -> Result<Self, CaaError> {
-        if servers.is_empty() {
+        if servers.is_empty()
+            || servers
+                .iter()
+                .any(|addr| addr.port() == 0 || addr.ip().is_unspecified())
+        {
             return Err(CaaError::Config);
         }
+        let mut deduped = Vec::with_capacity(servers.len());
+        for addr in servers {
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
         Ok(Self {
-            servers,
+            servers: deduped,
             query_timeout: QUERY_TIMEOUT,
             per_server_timeout: PER_SERVER_TIMEOUT,
         })
@@ -558,12 +575,12 @@ async fn exchange_udp(server: SocketAddr, txid: u16, query: &[u8]) -> Result<Vec
     // A connected socket only receives datagrams from `server`.
     sock.connect(server).await.map_err(|_| CaaError::Network)?;
     sock.send(query).await.map_err(|_| CaaError::Network)?;
+    let mut buf = vec![0u8; MAX_UDP_RESPONSE];
     for _ in 0..MAX_UDP_DATAGRAMS {
-        let mut buf = vec![0u8; MAX_UDP_RESPONSE];
         let n = sock.recv(&mut buf).await.map_err(|_| CaaError::Network)?;
-        buf.truncate(n);
         // Discard stray datagrams that are not a reply to this transaction.
-        if buf.len() >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == txid && buf[2] & 0x80 != 0 {
+        if n >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == txid && buf[2] & 0x80 != 0 {
+            buf.truncate(n);
             return Ok(buf);
         }
     }
@@ -670,9 +687,20 @@ fn be16(packet: &[u8], at: usize) -> Result<u16, CaaError> {
     }
 }
 
+/// Canonical lowercase label sequence representing a DNS wire name (empty for root `.`).
+type WireName = Vec<Vec<u8>>;
+
+fn qname_labels(qname: &str) -> WireName {
+    qname
+        .split('.')
+        .map(|label| label.as_bytes().to_ascii_lowercase())
+        .collect()
+}
+
 /// Parses a reply to a CAA query for `qname`: checks the transaction id, `QR`, opcode,
-/// `TC`, and the echoed question; follows the CNAME chain in the answer section from
-/// `qname`; returns the CAA records owned by the end of that chain.
+/// `TC`, echoed question, and 12-bit EDNS0 RCODE (RFC 6891 §6.1.3); follows the CNAME
+/// chain in the answer section from `qname`; returns the CAA records owned by the end of
+/// that chain.
 fn parse_caa_response(
     packet: &[u8],
     expected_txid: u16,
@@ -688,7 +716,7 @@ fn parse_caa_response(
     let qr = flags & 0x8000 != 0;
     let opcode = (flags >> 11) & 0x0f;
     let tc = flags & 0x0200 != 0;
-    let rcode = flags & 0x000f;
+    let header_rcode = flags & 0x000f;
     if !qr || opcode != 0 || tc {
         return Err(CaaError::Protocol);
     }
@@ -696,23 +724,23 @@ fn parse_caa_response(
         return Err(CaaError::Protocol);
     }
     let ancount = usize::from(be16(packet, 6)?);
+    let nscount = usize::from(be16(packet, 8)?);
+    let arcount = usize::from(be16(packet, 10)?);
     let (question, mut pos) = read_name(packet, 12)?;
-    if !question.eq_ignore_ascii_case(qname)
+    let expected_qname = qname_labels(qname);
+    if question != expected_qname
         || be16(packet, pos)? != QTYPE_CAA
         || be16(packet, pos + 2)? != QCLASS_IN
     {
         return Err(CaaError::Protocol);
     }
     pos += 4;
-    match rcode {
-        0 => {}
-        // NXDOMAIN: the name (or the end of its alias chain) does not exist.
-        3 => return Ok(Vec::new()),
-        _ => return Err(CaaError::ServFail),
+    if header_rcode != 0 && header_rcode != 3 {
+        return Err(CaaError::ServFail);
     }
 
-    let mut cnames: Vec<(String, String)> = Vec::new();
-    let mut caas: Vec<(String, CaaRecord)> = Vec::new();
+    let mut cnames: Vec<(WireName, WireName)> = Vec::new();
+    let mut caas: Vec<(WireName, CaaRecord)> = Vec::new();
     for _ in 0..ancount {
         let (owner, after_name) = read_name(packet, pos)?;
         let rtype = be16(packet, after_name)?;
@@ -726,18 +754,78 @@ fn parse_caa_response(
         if rclass == QCLASS_IN {
             if rtype == QTYPE_CNAME {
                 let (target, end) = read_name(packet, rdata_start)?;
-                if end != rdata_end {
+                if end != rdata_end || target.is_empty() {
                     return Err(CaaError::Protocol);
                 }
-                cnames.push((owner.to_ascii_lowercase(), target.to_ascii_lowercase()));
+                if let Some((_, existing)) = cnames
+                    .iter()
+                    .find(|(existing_owner, _)| *existing_owner == owner)
+                {
+                    if *existing != target {
+                        return Err(CaaError::Protocol);
+                    }
+                } else {
+                    cnames.push((owner, target));
+                }
             } else if rtype == QTYPE_CAA {
-                caas.push((owner.to_ascii_lowercase(), parse_caa_rdata(rdata)?));
+                caas.push((owner, parse_caa_rdata(rdata)?));
             }
         }
         pos = rdata_end;
     }
 
-    let mut target = qname.to_ascii_lowercase();
+    // Validate Authority framing so truncated replies cannot silently succeed.
+    for _ in 0..nscount {
+        let (_, after_name) = read_name(packet, pos)?;
+        let rdlen = usize::from(be16(packet, after_name + 8)?);
+        let rdata_end = after_name
+            .checked_add(10)
+            .and_then(|start| start.checked_add(rdlen))
+            .ok_or(CaaError::Protocol)?;
+        if rdata_end > packet.len() {
+            return Err(CaaError::Protocol);
+        }
+        pos = rdata_end;
+    }
+
+    // Parse Additional section to extract any EDNS0 OPT extended RCODE (RFC 6891 §6.1.3).
+    let mut seen_opt = false;
+    let mut ext_rcode = 0u8;
+    for _ in 0..arcount {
+        let (owner, after_name) = read_name(packet, pos)?;
+        let rtype = be16(packet, after_name)?;
+        let rdlen = usize::from(be16(packet, after_name + 8)?);
+        let rdata_end = after_name
+            .checked_add(10)
+            .and_then(|start| start.checked_add(rdlen))
+            .ok_or(CaaError::Protocol)?;
+        if rdata_end > packet.len() {
+            return Err(CaaError::Protocol);
+        }
+        if rtype == QTYPE_OPT {
+            if seen_opt || !owner.is_empty() {
+                return Err(CaaError::Protocol);
+            }
+            seen_opt = true;
+            ext_rcode = *packet.get(after_name + 4).ok_or(CaaError::Protocol)?;
+        }
+        pos = rdata_end;
+    }
+
+    let full_rcode = (u16::from(ext_rcode) << 4) | header_rcode;
+    match full_rcode {
+        0 => {}
+        // NXDOMAIN: the name (or the end of its alias chain) does not exist.
+        3 => {
+            if !caas.is_empty() {
+                return Err(CaaError::Protocol);
+            }
+            return Ok(Vec::new());
+        }
+        _ => return Err(CaaError::ServFail),
+    }
+
+    let mut target = expected_qname;
     let mut hops = 0usize;
     while let Some((_, next)) = cnames.iter().find(|(owner, _)| *owner == target) {
         hops += 1;
@@ -769,9 +857,10 @@ fn parse_caa_rdata(rdata: &[u8]) -> Result<CaaRecord, CaaError> {
     Ok(CaaRecord::new(flags, tag, value))
 }
 
-/// Decompresses an RFC 1035 name: bounded pointer hops, at most 255 octets, loop-proof.
-fn read_name(packet: &[u8], start: usize) -> Result<(String, usize), CaaError> {
-    let mut labels: Vec<String> = Vec::new();
+/// Decompresses an RFC 1035 name into ASCII-lowercased wire labels: bounded pointer hops,
+/// at most 255 wire octets including the terminating root zero octet, loop-proof.
+fn read_name(packet: &[u8], start: usize) -> Result<(WireName, usize), CaaError> {
+    let mut labels: WireName = Vec::new();
     let mut pos = start;
     let mut end_pos = None;
     let mut jumps = 0usize;
@@ -779,7 +868,7 @@ fn read_name(packet: &[u8], start: usize) -> Result<(String, usize), CaaError> {
     loop {
         let len_byte = *packet.get(pos).ok_or(CaaError::Protocol)?;
         if len_byte == 0 {
-            return Ok((labels.join("."), end_pos.unwrap_or(pos + 1)));
+            return Ok((labels, end_pos.unwrap_or(pos + 1)));
         }
         match len_byte & 0xc0 {
             0xc0 => {
@@ -802,11 +891,11 @@ fn read_name(packet: &[u8], start: usize) -> Result<(String, usize), CaaError> {
                 let next = pos + 1 + len;
                 let label = packet.get(pos + 1..next).ok_or(CaaError::Protocol)?;
                 total_len = total_len.saturating_add(len + 1);
-                if total_len > 255 {
+                // Including the final 0x00 root octet, RFC 1035 §2.3.4 allows at most 255 octets.
+                if total_len > 254 {
                     return Err(CaaError::Protocol);
                 }
-                let label = std::str::from_utf8(label).map_err(|_| CaaError::Protocol)?;
-                labels.push(label.to_owned());
+                labels.push(label.to_ascii_lowercase());
                 pos = next;
             }
             _ => return Err(CaaError::Protocol),
@@ -830,9 +919,14 @@ fn parse_resolv_conf(raw: &str) -> Vec<SocketAddr> {
         let mut parts = stripped.split_whitespace();
         if parts.next() == Some("nameserver")
             && let Some(ip) = parts.next()
+            && parts.next().is_none()
             && let Ok(ip) = ip.parse::<IpAddr>()
+            && !ip.is_unspecified()
         {
-            servers.push(SocketAddr::new(ip, 53));
+            let addr = SocketAddr::new(ip, 53);
+            if !servers.contains(&addr) {
+                servers.push(addr);
+            }
         }
     }
     servers
@@ -850,8 +944,8 @@ mod tests {
 
     use super::{
         CaaError, CaaRecord, CaaResolver, CaaVerdict, DnsCaaResolver, MapCaaResolver, QCLASS_IN,
-        QTYPE_CAA, QTYPE_CNAME, check, check_all, encode_qname, evaluate, issue_value_domain,
-        parse_caa_response, parse_resolv_conf, relevant_rrset,
+        QTYPE_CAA, QTYPE_CNAME, QTYPE_OPT, check, check_all, encode_qname, evaluate,
+        issue_value_domain, parse_caa_response, parse_resolv_conf, read_name, relevant_rrset,
     };
 
     const ISSUER: &str = "ca.arkavo.net";
@@ -1199,7 +1293,7 @@ mod tests {
     #[test]
     fn resolv_conf_and_empty_server_list() {
         let servers = parse_resolv_conf(
-            "# comment\nnameserver 127.0.0.53\nnameserver ::1 # v6\nsearch lan\nnameserver bogus\n; x\n",
+            "# comment\nnameserver 127.0.0.53\nnameserver 127.0.0.53\nnameserver ::1 # v6\nnameserver 0.0.0.0\nnameserver 1.1.1.1 extra\nsearch lan\nnameserver bogus\n; x\n",
         );
         assert_eq!(
             servers,
@@ -1208,10 +1302,182 @@ mod tests {
                 "[::1]:53".parse::<SocketAddr>().expect("v6"),
             ]
         );
-        assert!(matches!(
-            DnsCaaResolver::new(Vec::new()),
-            Err(CaaError::Config)
-        ));
+        for bad in [
+            Vec::new(),
+            vec!["0.0.0.0:53".parse::<SocketAddr>().expect("unspec v4")],
+            vec!["[::]:53".parse::<SocketAddr>().expect("unspec v6")],
+            vec!["127.0.0.1:0".parse::<SocketAddr>().expect("port 0")],
+        ] {
+            assert!(matches!(DnsCaaResolver::new(bad), Err(CaaError::Config)));
+        }
+    }
+
+    #[test]
+    fn edns0_extended_rcode_conflicting_cname_and_wire_limits() -> Result<(), String> {
+        let q = "www.arkavo.net";
+
+        // Helper to append an EDNS0 OPT record (owner = root) to a response with ARCOUNT = 1.
+        let with_opt = |flags: u16,
+                        answers: &[(&str, u16, Vec<u8>)],
+                        ext_rcode: u8|
+         -> Result<Vec<u8>, String> {
+            let mut pkt = build_response(0x4242, flags, q, answers)?;
+            // ARCOUNT = 1 at bytes 10..12
+            pkt[10..12].copy_from_slice(&1u16.to_be_bytes());
+            pkt.push(0x00); // root owner
+            pkt.extend_from_slice(&QTYPE_OPT.to_be_bytes());
+            pkt.extend_from_slice(&1232u16.to_be_bytes());
+            pkt.extend_from_slice(&[ext_rcode, 0, 0, 0]); // extended RCODE, version 0, flags 0
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // RDLEN = 0
+            Ok(pkt)
+        };
+
+        // BADVERS (extended RCODE 16: header rcode 0 + ext_rcode 1) must fail closed, not NODATA.
+        let badvers = with_opt(0x8180, &[], 1)?;
+        assert_eq!(
+            parse_caa_response(&badvers, 0x4242, q),
+            Err(CaaError::ServFail)
+        );
+        // Extended RCODE 19 (header rcode 3 + ext_rcode 1) must fail closed, not NXDOMAIN.
+        let ext19 = with_opt(0x8183, &[], 1)?;
+        assert_eq!(
+            parse_caa_response(&ext19, 0x4242, q),
+            Err(CaaError::ServFail)
+        );
+        // Valid EDNS0 OPT (ext_rcode = 0) with CAA record succeeds.
+        let ok_opt = with_opt(
+            0x8180,
+            &[(q, QTYPE_CAA, caa_rdata(0, "issue", b"ca.arkavo.net"))],
+            0,
+        )?;
+        assert_eq!(
+            parse_caa_response(&ok_opt, 0x4242, q),
+            Ok(vec![issue("ca.arkavo.net")])
+        );
+        // Truncated Additional section (declares ARCOUNT=1 without the RR) fails with Protocol.
+        let mut trunc_ar = build_response(0x4242, 0x8180, q, &[])?;
+        trunc_ar[10..12].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(
+            parse_caa_response(&trunc_ar, 0x4242, q),
+            Err(CaaError::Protocol)
+        );
+        // NXDOMAIN with a CAA record in Answer is contradictory.
+        let nx_with_caa = build_response(
+            0x4242,
+            0x8183,
+            q,
+            &[(q, QTYPE_CAA, caa_rdata(0, "issue", b"ca.arkavo.net"))],
+        )?;
+        assert_eq!(
+            parse_caa_response(&nx_with_caa, 0x4242, q),
+            Err(CaaError::Protocol)
+        );
+
+        // Conflicting duplicate CNAMEs for the same owner are rejected.
+        let mut t1 = Vec::new();
+        encode_qname("a.cdn.example", &mut t1).map_err(|e| e.to_string())?;
+        let mut t2 = Vec::new();
+        encode_qname("b.cdn.example", &mut t2).map_err(|e| e.to_string())?;
+        let dup_cname = build_response(
+            0x4242,
+            0x8180,
+            q,
+            &[(q, QTYPE_CNAME, t1), (q, QTYPE_CNAME, t2)],
+        )?;
+        assert_eq!(
+            parse_caa_response(&dup_cname, 0x4242, q),
+            Err(CaaError::Protocol)
+        );
+
+        // Label-boundary spoofing: a single label "www.arkavo" + "net" must not match "www.arkavo.net".
+        let mut spoof = build_response(0x4242, 0x8180, q, &[])?;
+        spoof[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+        spoof.push(10);
+        spoof.extend_from_slice(b"www.arkavo");
+        spoof.push(3);
+        spoof.extend_from_slice(b"net");
+        spoof.push(0);
+        spoof.extend_from_slice(&QTYPE_CAA.to_be_bytes());
+        spoof.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        spoof.extend_from_slice(&60u32.to_be_bytes());
+        let rdata = caa_rdata(0, "issue", b"ca.arkavo.net");
+        spoof.extend_from_slice(
+            &u16::try_from(rdata.len())
+                .map_err(|e| e.to_string())?
+                .to_be_bytes(),
+        );
+        spoof.extend_from_slice(&rdata);
+        assert_eq!(parse_caa_response(&spoof, 0x4242, q), Ok(Vec::new()));
+
+        // Wire name length: 255 octets (including root 0x00) is the RFC 1035 §2.3.4 max.
+        let mut exact_255 = Vec::new();
+        for _ in 0..3 {
+            exact_255.push(63);
+            exact_255.extend_from_slice(&[b'a'; 63]);
+        }
+        exact_255.push(61);
+        exact_255.extend_from_slice(&[b'a'; 61]);
+        exact_255.push(0);
+        assert_eq!(exact_255.len(), 255);
+        assert!(read_name(&exact_255, 0).is_ok());
+
+        let mut over_256 = Vec::new();
+        for _ in 0..3 {
+            over_256.push(63);
+            over_256.extend_from_slice(&[b'a'; 63]);
+        }
+        over_256.push(62);
+        over_256.extend_from_slice(&[b'a'; 62]);
+        over_256.push(0);
+        assert_eq!(over_256.len(), 256);
+        assert_eq!(read_name(&over_256, 0), Err(CaaError::Protocol));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn check_all_deduplicates_concurrent_parent_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolver {
+            parent_queries: AtomicUsize,
+        }
+
+        impl CaaResolver for CountingResolver {
+            fn query_caa<'a>(
+                &'a self,
+                name: &'a str,
+            ) -> super::BoxFuture<'a, Result<Vec<CaaRecord>, CaaError>> {
+                Box::pin(async move {
+                    if name == "arkavo.net" {
+                        self.parent_queries.fetch_add(1, Ordering::SeqCst);
+                        // Hold open briefly so concurrent sibling lookups overlap in flight.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(vec![issue("ca.arkavo.net")])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            }
+        }
+
+        let resolver = Arc::new(CountingResolver {
+            parent_queries: AtomicUsize::new(0),
+        });
+        let names = (0..8).map(|i| format!("s{i}.arkavo.net")).collect();
+        let verdicts = check_all(
+            Arc::clone(&resolver) as Arc<dyn CaaResolver>,
+            ISSUER,
+            names,
+            Duration::from_secs(5),
+        )
+        .await;
+        for i in 0..8 {
+            assert_eq!(
+                verdicts.verdict(&format!("s{i}.arkavo.net")),
+                Some(CaaVerdict::Permitted)
+            );
+        }
+        assert_eq!(resolver.parent_queries.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

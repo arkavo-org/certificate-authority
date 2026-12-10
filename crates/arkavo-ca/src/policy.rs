@@ -452,13 +452,7 @@ impl Issuer {
         if kid != client.kid {
             return Err(policy(WRONG_CLIENT));
         }
-        if request.request_id.is_empty()
-            || request.request_id.len() > MAX_REQUEST_ID_LEN
-            || !request
-                .request_id
-                .bytes()
-                .all(|b| b.is_ascii_graphic() || b == b' ')
-        {
+        if !valid_request_id(&request.request_id) {
             return Err(policy(REQUEST_ID));
         }
         self.recover_append()?;
@@ -1009,24 +1003,37 @@ fn is_test_name(value: &str) -> bool {
     value.ends_with(".test")
 }
 
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= MAX_REQUEST_ID_LEN
+        && request_id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
 /// Names in `request` that need a CAA lookup before policy runs: lower-case LDH `dns`
 /// identifiers outside `.test` and under the client suffix, deduplicated. Empty when the
-/// request would be refused before CAA anyway (too many names), so the CA cannot be used
-/// to query arbitrary names.
+/// request would be refused before CAA anyway (invalid `request_id`, disallowed profile,
+/// empty or oversized name list, or any identifier invalid or outside the client suffix),
+/// so the CA cannot be used to query arbitrary names.
 #[must_use]
 pub fn caa_lookup_names(client: &Client, request: &IssueRequest) -> Vec<String> {
-    if request.identifiers.len() > MAX_NAMES {
+    if !valid_request_id(&request.request_id)
+        || !client.profiles.contains(&request.profile)
+        || request.identifiers.is_empty()
+        || request.identifiers.len() > MAX_NAMES
+    {
+        return Vec::new();
+    }
+    if !request.identifiers.iter().all(|id| {
+        id.kind == "dns" && is_ldh(&id.value) && in_namespace(&id.value, &client.namespace_suffix)
+    }) {
         return Vec::new();
     }
     request
         .identifiers
         .iter()
-        .filter(|id| {
-            id.kind == "dns"
-                && is_ldh(&id.value)
-                && !is_test_name(&id.value)
-                && in_namespace(&id.value, &client.namespace_suffix)
-        })
+        .filter(|id| !is_test_name(&id.value))
         .map(|id| id.value.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -2312,10 +2319,41 @@ mod tests {
             &["Svc.arkavo.net"],
             None,
         );
+        assert!(caa_lookup_names(&client, &request).is_empty());
         let err = issuer
             .issue_with_caa(&client, "ra-1", &request, NOW, &CaaVerdicts::enabled([]))
             .expect_err("upper");
         assert_policy(&err, CAA_UNSUPPORTED);
+        // Mixed in-namespace + out-of-namespace, disallowed profile, and invalid request_id
+        // all skip CAA lookups because earlier policy checks refuse the request.
+        let mixed = request_for(
+            "req-mixed",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net", "example.com"],
+            &["ok.arkavo.net", "example.com"],
+            None,
+        );
+        assert!(caa_lookup_names(&client, &mixed).is_empty());
+        let no_profile_client = Client {
+            profiles: Vec::new(),
+            ..client.clone()
+        };
+        let wrong_profile = request_for(
+            "req-prof",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net"],
+            &["ok.arkavo.net"],
+            None,
+        );
+        assert!(caa_lookup_names(&no_profile_client, &wrong_profile).is_empty());
+        let bad_req_id = request_for(
+            "bad\nid",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net"],
+            &["ok.arkavo.net"],
+            None,
+        );
+        assert!(caa_lookup_names(&client, &bad_req_id).is_empty());
         assert_eq!(issuer.log().size(), 0);
     }
 
