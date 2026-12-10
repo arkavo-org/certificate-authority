@@ -115,9 +115,13 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "const-oid",
+ "coset",
  "der",
  "http",
+ "hyper-util",
+ "libc",
  "mtc",
+ "mtc-rustls",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -152,6 +156,7 @@ dependencies = [
  "base64 0.22.1",
  "ciborium",
  "coset",
+ "libc",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -1442,6 +1447,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "coset",
  "der",
  "mtc",
  "rustls",
@@ -2441,8 +2447,10 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]

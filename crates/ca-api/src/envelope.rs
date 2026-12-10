@@ -26,6 +26,8 @@ use std::sync::Mutex;
 
 /// Maximum accepted length in bytes of the base64url `jti` claim.
 const MAX_JTI_LEN: usize = 128;
+/// Maximum accepted length in bytes of the `iss` claim.
+const MAX_ISS_LEN: usize = 128;
 /// Default maximum number of tracked nonces in [`ReplayGuard`].
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
 /// Default grace retention past `exp` (seconds) to close 1-second boundary races
@@ -73,6 +75,7 @@ pub enum Operation {
 
 /// Signed claims.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Claims {
     /// Client identifier (informational; authorization uses the key).
     pub iss: String,
@@ -271,6 +274,13 @@ pub fn verify_request(
     if !header.crit.is_empty() {
         return Err(EnvelopeError::Malformed("critical headers not supported"));
     }
+    if !header.iv.is_empty()
+        || !header.partial_iv.is_empty()
+        || !header.counter_signatures.is_empty()
+        || !header.rest.is_empty()
+    {
+        return Err(EnvelopeError::Malformed("unexpected protected header"));
+    }
     match &header.content_type {
         Some(coset::RegisteredLabel::Text(t)) if t == PAYLOAD_CONTENT_TYPE => {}
         _ => return Err(EnvelopeError::Malformed("content type")),
@@ -289,12 +299,27 @@ pub fn verify_request(
         .payload
         .as_ref()
         .ok_or(EnvelopeError::Malformed("detached payload"))?;
+    // Enforce canonical deterministic CBOR encoding so `request_sha256` and
+    // outer wire bytes are strictly non-malleable.
+    let canonical = CoseSign1Builder::new()
+        .protected(header.clone())
+        .payload(payload.clone())
+        .signature(sign1.signature.clone())
+        .build()
+        .to_tagged_vec()
+        .map_err(|_| EnvelopeError::Malformed("cbor"))?;
+    if canonical.as_slice() != bytes {
+        return Err(EnvelopeError::Malformed("non-canonical cbor"));
+    }
     sign1
         .verify_signature(b"", |sig, tbs| key.verify(tbs, sig))
         .map_err(|_| EnvelopeError::BadSignature)?;
 
     let claims: Claims =
         serde_json::from_slice(payload).map_err(|_| EnvelopeError::Malformed("claims"))?;
+    if claims.iss.is_empty() || claims.iss.len() > MAX_ISS_LEN {
+        return Err(EnvelopeError::Rejected("issuer"));
+    }
     if claims.aud != policy.audience {
         return Err(EnvelopeError::Rejected("audience"));
     }
@@ -532,5 +557,84 @@ mod tests {
         assert!(!guard.check_and_insert("k", "jti-3", 1060, 1000));
         // After grace window expires (1060 + 60 = 1120), entries evict at 1121.
         assert!(guard.check_and_insert("k", "jti-3", 1181, 1121));
+    }
+
+    #[test]
+    fn rejects_unexpected_protected_header_and_unknown_claim_fields() -> Result<(), EnvelopeError> {
+        let (key, policy, guard) = setup()?;
+        let pk = key.public_key().clone();
+        let kid = pk.key_id();
+        let lookup = |k: &str| (k == kid).then(|| pk.clone());
+        let claims = Claims {
+            iss: "ra-1".into(),
+            aud: AUD.into(),
+            iat: 1000,
+            exp: 1060,
+            jti: URL_SAFE_NO_PAD.encode([7u8; 16]),
+            op: Operation::IssueStatus,
+            body: serde_json::json!({ "issuance_id": "x" }),
+        };
+        let payload = serde_json::to_vec(&claims).map_err(|_| EnvelopeError::Malformed("test"))?;
+        let protected = HeaderBuilder::new()
+            .algorithm_label(cose_alg(key.level()))
+            .key_id(kid.as_bytes().to_vec())
+            .content_type(PAYLOAD_CONTENT_TYPE.to_string())
+            .iv(vec![1, 2, 3, 4])
+            .build();
+        let with_iv = CoseSign1Builder::new()
+            .protected(protected)
+            .payload(payload)
+            .try_create_signature(b"", |tbs| key.sign(tbs))?
+            .build()
+            .to_tagged_vec()
+            .map_err(|_| EnvelopeError::Malformed("test"))?;
+        assert!(matches!(
+            verify_request(
+                &with_iv,
+                lookup,
+                &policy,
+                &guard,
+                Operation::IssueStatus,
+                1000
+            ),
+            Err(EnvelopeError::Malformed("unexpected protected header"))
+        ));
+
+        // Unknown JSON claim field must be rejected.
+        let bad_payload = serde_json::to_vec(&serde_json::json!({
+            "iss": "ra-1",
+            "aud": AUD,
+            "iat": 1000,
+            "exp": 1060,
+            "jti": URL_SAFE_NO_PAD.encode([8u8; 16]),
+            "op": "issue-status",
+            "body": { "issuance_id": "x" },
+            "extra": "unexpected"
+        }))
+        .map_err(|_| EnvelopeError::Malformed("test"))?;
+        let protected_ok = HeaderBuilder::new()
+            .algorithm_label(cose_alg(key.level()))
+            .key_id(kid.as_bytes().to_vec())
+            .content_type(PAYLOAD_CONTENT_TYPE.to_string())
+            .build();
+        let bad_claims = CoseSign1Builder::new()
+            .protected(protected_ok)
+            .payload(bad_payload)
+            .try_create_signature(b"", |tbs| key.sign(tbs))?
+            .build()
+            .to_tagged_vec()
+            .map_err(|_| EnvelopeError::Malformed("test"))?;
+        assert!(matches!(
+            verify_request(
+                &bad_claims,
+                lookup,
+                &policy,
+                &guard,
+                Operation::IssueStatus,
+                1000
+            ),
+            Err(EnvelopeError::Malformed("claims"))
+        ));
+        Ok(())
     }
 }

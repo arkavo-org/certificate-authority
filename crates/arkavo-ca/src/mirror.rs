@@ -109,14 +109,89 @@ impl IssuerAccess<'_> {
     }
 }
 
+/// Reusable PQ-TLS HTTP client targeting a validated mirror base URL.
+#[derive(Clone)]
+pub struct MirrorClient {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl MirrorClient {
+    /// Validates `mirror_url` and builds a reusable PQ-TLS client.
+    ///
+    /// In non-test builds only `https://` with a `mirror_root` PEM is accepted.
+    /// Rejects whitespace, credentials, query strings, and fragments.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the URL, trust root PEM, or PQ-TLS client configuration is invalid.
+    pub fn new(mirror_url: &str, mirror_root: Option<&str>) -> Result<Self, MirrorError> {
+        let (client, base_url) = http_client(mirror_url, mirror_root)?;
+        Ok(Self { client, base_url })
+    }
+
+    /// Normalized mirror base URL without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+/// Validates a mirror base URL and its trust-root pairing.
+///
+/// # Errors
+///
+/// Rejects empty/untrimmed strings, credentials (`user:pass@`), query strings,
+/// fragments, missing hosts, `https://` without `mirror_root`, and non-`https`
+/// schemes (except loopback `http://` in test builds).
+pub fn validate_mirror_url(
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+) -> Result<reqwest::Url, MirrorError> {
+    if mirror_url.is_empty() || mirror_url != mirror_url.trim() {
+        return Err(protocol("mirror url"));
+    }
+    let parsed = reqwest::Url::parse(mirror_url).map_err(|_| protocol("mirror url"))?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(protocol("mirror url"));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(protocol("mirror url"));
+    };
+    match parsed.scheme() {
+        "https" => {
+            if mirror_root.is_none() {
+                return Err(protocol("mirror root"));
+            }
+        }
+        #[cfg(test)]
+        "http" => {
+            if mirror_root.is_some() {
+                return Err(protocol("mirror root requires https"));
+            }
+            if !matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost") {
+                return Err(protocol("http mirror requires loopback in tests"));
+            }
+        }
+        _ => {
+            let _ = host;
+            return Err(protocol("mirror url scheme"));
+        }
+    }
+    Ok(parsed)
+}
+
 /// Runs the mirror handshake once and issues certificates whose subtree signature verified.
 ///
 /// `mirror_public` is the ML-DSA-44 SPKI the CA verifies with. It is not a [`Signer`].
 /// An empty `add-checkpoint` 200 is not a mirror signature. Rows stay `logged`, with
 /// `certificate_pem` empty, when the mirror refuses or a signature does not verify.
 ///
-/// `mirror_root` is a PEM trust anchor required when `mirror_url` is `https`,
-/// and rejected when `mirror_url` is `http`.
+/// `mirror_root` is a PEM trust anchor required when `mirror_url` is `https`.
 ///
 /// # Errors
 ///
@@ -129,12 +204,12 @@ pub async fn publish(
     mirror_url: &str,
     mirror_root: Option<&str>,
 ) -> Result<(), MirrorError> {
+    let client = MirrorClient::new(mirror_url, mirror_root)?;
     publish_inner(
         IssuerAccess::Direct(issuer),
         cosigner,
         mirror_public,
-        mirror_url,
-        mirror_root,
+        &client,
     )
     .await
 }
@@ -152,22 +227,25 @@ pub(crate) async fn publish_locked(
     mirror_url: &str,
     mirror_root: Option<&str>,
 ) -> Result<(), MirrorError> {
-    publish_inner(
-        IssuerAccess::Locked(issuer),
-        cosigner,
-        mirror_public,
-        mirror_url,
-        mirror_root,
-    )
-    .await
+    let client = MirrorClient::new(mirror_url, mirror_root)?;
+    publish_locked_with_client(issuer, cosigner, mirror_public, &client).await
+}
+
+/// Same as [`publish_locked`], reusing a pre-built [`MirrorClient`] across ticks.
+pub(crate) async fn publish_locked_with_client(
+    issuer: &tokio::sync::Mutex<Issuer>,
+    cosigner: &dyn Signer,
+    mirror_public: &MlDsaPublicKey,
+    client: &MirrorClient,
+) -> Result<(), MirrorError> {
+    publish_inner(IssuerAccess::Locked(issuer), cosigner, mirror_public, client).await
 }
 
 async fn publish_inner(
     mut issuer: IssuerAccess<'_>,
     cosigner: &dyn Signer,
     mirror_public: &MlDsaPublicKey,
-    mirror_url: &str,
-    mirror_root: Option<&str>,
+    mirror_client: &MirrorClient,
 ) -> Result<(), MirrorError> {
     let snapshot = issuer
         .with(|issuer| {
@@ -185,7 +263,7 @@ async fn publish_inner(
             let mut items = Vec::with_capacity(logged.len());
             for row in logged {
                 let inclusion = issuer.log().inclusion(row.index)?;
-                let entry_bytes = issuer.log().entry(row.index)?.to_vec();
+                let entry_bytes = issuer.log().entry(row.index)?;
                 items.push((row, inclusion, entry_bytes));
             }
             Ok(Some((checkpoint, items)))
@@ -200,10 +278,11 @@ async fn publish_inner(
     if text.size() != checkpoint.size || text.origin() != LOG_ORIGIN {
         return Err(protocol("checkpoint"));
     }
-    let (client, base_url) = http_client(mirror_url, mirror_root)?;
+    let client = &mirror_client.client;
+    let base_url = &mirror_client.base_url;
     let acknowledged = post_checkpoint(
-        &client,
-        &base_url,
+        client,
+        base_url,
         &mut issuer,
         checkpoint.size,
         previous_size(&checkpoint),
@@ -211,8 +290,8 @@ async fn publish_inner(
     )
     .await?;
     let (cosigned_size, cosigned_text, mirror_sig) = upload_entries(
-        &client,
-        &base_url,
+        client,
+        base_url,
         &mut issuer,
         acknowledged,
         checkpoint.size,
@@ -230,8 +309,8 @@ async fn publish_inner(
             Some(half) if (half.start, half.end) == (inclusion.start, inclusion.end) => half,
             _ => previous.insert(
                 sign_half(
-                    &client,
-                    &base_url,
+                    client,
+                    base_url,
                     &mut issuer,
                     cosigned_size,
                     &inclusion,
@@ -245,7 +324,12 @@ async fn publish_inner(
         issuer
             .with(|issuer| issuer.mark_issued(&row.issuance_id, &pem))
             .await?;
-        tracing::info!("issuance.issued");
+        tracing::info!(
+            issuance_id = %row.issuance_id,
+            serial = %row.serial,
+            log_index = row.index,
+            "issuance.issued"
+        );
     }
     Ok(())
 }
@@ -267,18 +351,7 @@ fn http_client(
     mirror_url: &str,
     mirror_root: Option<&str>,
 ) -> Result<(reqwest::Client, String), MirrorError> {
-    if mirror_url.is_empty() || mirror_url != mirror_url.trim() {
-        return Err(protocol("mirror url"));
-    }
-    let parsed = reqwest::Url::parse(mirror_url).map_err(|_| protocol("mirror url"))?;
-    if parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.host_str().is_none()
-    {
-        return Err(protocol("mirror url"));
-    }
+    let parsed = validate_mirror_url(mirror_url, mirror_root)?;
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = arkavo_ca_api::pqtls::provider().install_default();
     }
@@ -288,20 +361,12 @@ fn http_client(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30));
-    match parsed.scheme() {
-        "https" => {
-            let pem = mirror_root.ok_or_else(|| protocol("mirror root"))?;
-            let roots =
-                arkavo_ca_api::pqtls::root_store(&arkavo_ca_api::pqtls::certs_from_pem(pem)?)?;
-            let config = arkavo_ca_api::pqtls::client_config(roots, None)?;
-            builder = builder.tls_backend_preconfigured(config);
-        }
-        "http" => {
-            if mirror_root.is_some() {
-                return Err(protocol("mirror root requires https"));
-            }
-        }
-        _ => return Err(protocol("mirror url scheme")),
+    if parsed.scheme() == "https" {
+        let pem = mirror_root.ok_or_else(|| protocol("mirror root"))?;
+        let roots =
+            arkavo_ca_api::pqtls::root_store(&arkavo_ca_api::pqtls::certs_from_pem(pem)?)?;
+        let config = arkavo_ca_api::pqtls::client_config(roots, None)?;
+        builder = builder.tls_backend_preconfigured(config);
     }
     let normalized = parsed.as_str().trim_end_matches('/').to_owned();
     Ok((builder.build()?, normalized))
@@ -532,7 +597,7 @@ fn upload_body(
         let proof = subtree_consistency_proof(end, &subtree, log)?;
         let mut entries = Vec::new();
         for index in range_start..range_end {
-            entries.push(log.entry(index)?.to_vec());
+            entries.push(log.entry(index)?);
         }
         EntryPackage { entries, proof }.write_to(&mut body)?;
     }
@@ -1267,7 +1332,9 @@ mod tests {
     fn http_client_rejects_whitespace_query_and_http_with_root() {
         assert!(super::http_client(" https://127.0.0.1:8701", None).is_err());
         assert!(super::http_client("https://127.0.0.1:8701?x=1", Some("pem")).is_err());
+        assert!(super::http_client("https://user:pass@127.0.0.1:8701", Some("pem")).is_err());
         assert!(super::http_client("http://127.0.0.1:8701", Some("pem")).is_err());
+        assert!(super::http_client("http://example.com:8701", None).is_err());
         assert!(super::http_client("https://127.0.0.1:8701", None).is_err());
     }
 }

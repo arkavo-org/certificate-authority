@@ -20,7 +20,7 @@ use const_oid::db::rfc5280::{
 };
 use der::asn1::OctetString;
 use der::flagset::FlagSet;
-use der::{Decode, Reader};
+use der::{Decode, Encode, Reader};
 use sha2::{Digest, Sha256};
 use x509_cert::certificate::Version;
 use x509_cert::ext::Extension;
@@ -64,6 +64,10 @@ pub const NAMESPACE: &str = "namespace";
 pub const VALIDATION_STALE: &str = "validation-stale";
 /// COSE `kid` is not this client.
 pub const WRONG_CLIENT: &str = "wrong-client";
+/// CSR public key matches a CA/mirror/infrastructure key.
+pub const FORBIDDEN_KEY: &str = "forbidden-key";
+/// `request_id` is empty or exceeds the length bound.
+pub const REQUEST_ID: &str = "request-id";
 
 const HOUR: u64 = 3600;
 /// Maximum `notAfter - notBefore` for a 7-day inclusive validity period
@@ -71,6 +75,9 @@ const HOUR: u64 = 3600;
 const SEVEN_DAYS_INCLUSIVE: u64 = 604_799;
 const MAX_FUTURE_SECS: u64 = 60;
 const MAX_NAMES: usize = 100;
+const MAX_REQUEST_ID_LEN: usize = 128;
+const MAX_CSR_DER_LEN: usize = 32 * 1024;
+const MAX_CSR_B64_LEN: usize = 44 * 1024;
 const CA_ANCHOR: &str = "32473.1001";
 
 /// Configured RA. v0 is [`Client::v0`].
@@ -225,6 +232,7 @@ fn policy(detail: &'static str) -> IssueError {
 pub struct Issuer {
     log: IssuanceLog,
     store: Store,
+    blocked_spkis: Vec<Vec<u8>>,
 }
 
 struct Decision {
@@ -243,7 +251,11 @@ impl Issuer {
     pub fn open(log_dir: &Path, signer: &dyn Signer, db_path: &Path) -> Result<Self, IssueError> {
         let log = IssuanceLog::open(log_dir, signer)?;
         let store = Store::open(db_path)?;
-        let mut issuer = Self { log, store };
+        let mut issuer = Self {
+            log,
+            store,
+            blocked_spkis: vec![signer.public_key().spki_der()],
+        };
         let pending = issuer.store.pending_append()?;
         let mut count = 0;
         issuer.store.check_rows(|row| {
@@ -256,10 +268,10 @@ impl Issuer {
                 return Err(LogError::Diverged.into());
             }
             let stored = match &pending {
-                Some((index, bytes)) if *index == count => bytes.as_slice(),
+                Some((index, bytes)) if *index == count => bytes.clone(),
                 _ => issuer.log.entry(count)?,
             };
-            verify_stored_row(&row, stored)?;
+            verify_stored_row(&row, &stored)?;
             count += 1;
             Ok(())
         })?;
@@ -289,6 +301,16 @@ impl Issuer {
         self.store.finish_append()
     }
 
+    /// Registers infrastructure SPKIs (mirror, RA client, TLS leaves/roots,
+    /// bundle signer) that must never be issued as subscriber certificates.
+    pub fn block_spkis(&mut self, spkis: impl IntoIterator<Item = Vec<u8>>) {
+        for spki in spkis {
+            if !spki.is_empty() && !self.blocked_spkis.iter().any(|existing| existing == &spki) {
+                self.blocked_spkis.push(spki);
+            }
+        }
+    }
+
     /// Borrow the issuance log. [`IssuanceLog::size`] is unchanged by a refusal.
     #[must_use]
     pub fn log(&self) -> &IssuanceLog {
@@ -314,6 +336,15 @@ impl Issuer {
         if kid != client.kid {
             return Err(policy(WRONG_CLIENT));
         }
+        if request.request_id.is_empty()
+            || request.request_id.len() > MAX_REQUEST_ID_LEN
+            || !request
+                .request_id
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return Err(policy(REQUEST_ID));
+        }
         self.recover_append()?;
         let hash = body_sha256(request)?;
         if let Some(existing) = self.store.by_request(kid, &request.request_id)? {
@@ -322,7 +353,7 @@ impl Issuer {
             }
             return Err(IssueError::Conflict);
         }
-        let decision = evaluate(client, request, now)?;
+        let decision = evaluate(client, request, now, &self.blocked_spkis)?;
         let not_before = i64::try_from(decision.not_before).map_err(|_| IssueError::Encoding)?;
         let not_after = i64::try_from(decision.not_after).map_err(|_| IssueError::Encoding)?;
         let created_at = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
@@ -492,9 +523,18 @@ fn body_sha256(request: &IssueRequest) -> Result<[u8; 32], IssueError> {
     Ok(hash)
 }
 
-fn evaluate(client: &Client, request: &IssueRequest, now: u64) -> Result<Decision, IssueError> {
+fn evaluate(
+    client: &Client,
+    request: &IssueRequest,
+    now: u64,
+    blocked_spkis: &[Vec<u8>],
+) -> Result<Decision, IssueError> {
     allow_profile(client, request.profile)?;
     let (csr_der, csr) = proof_of_possession(&request.csr)?;
+    let csr_spki_der = csr.info.public_key.to_der().map_err(|_| policy(LINT))?;
+    if blocked_spkis.iter().any(|blocked| blocked == &csr_spki_der) {
+        return Err(policy(FORBIDDEN_KEY));
+    }
     if request.identifiers.is_empty() {
         return Err(policy(NAME_SET));
     }
@@ -544,12 +584,18 @@ fn allow_profile(client: &Client, profile: Profile) -> Result<(), IssueError> {
 }
 
 fn proof_of_possession(csr_b64: &str) -> Result<(Vec<u8>, CertReq), IssueError> {
-    if csr_b64.is_empty() || !csr_b64.bytes().all(is_base64url) {
+    if csr_b64.is_empty()
+        || csr_b64.len() > MAX_CSR_B64_LEN
+        || !csr_b64.bytes().all(is_base64url)
+    {
         return Err(policy(POP_FAILED));
     }
     let der = URL_SAFE_NO_PAD
         .decode(csr_b64)
         .map_err(|_| policy(POP_FAILED))?;
+    if der.len() > MAX_CSR_DER_LEN {
+        return Err(policy(POP_FAILED));
+    }
     let csr = CertReq::from_der(&der).map_err(|_| policy(POP_FAILED))?;
     if csr.signature.has_unused_bits() {
         return Err(policy(POP_FAILED));
@@ -1084,7 +1130,7 @@ mod tests {
         assert_eq!(issuer.log().size(), 1);
 
         let encoded = issuer.log().entry(0).expect("entry");
-        let decoded = mtc::MtcLogEntry::decode(encoded).expect("decode");
+        let decoded = mtc::MtcLogEntry::decode(&encoded).expect("decode");
         assert!(decoded.extensions.is_empty());
         assert!(matches!(decoded.body, mtc::MtcLogEntryBody::Tbs(_)));
 
@@ -1130,7 +1176,7 @@ mod tests {
             if appended {
                 conn.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON append_intent BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").expect("trigger");
             } else {
-                std::fs::create_dir(log.join("size.tmp")).expect("block size commit");
+                std::fs::create_dir(log.join("size")).expect("block size commit");
             }
             let request = request_for(
                 "retry",
@@ -1150,7 +1196,7 @@ mod tests {
                 conn.execute_batch("DROP TRIGGER interrupt")
                     .expect("remove trigger");
             } else {
-                std::fs::remove_dir(log.join("size.tmp")).expect("unblock size commit");
+                std::fs::remove_dir(log.join("size")).expect("unblock size commit");
             }
             let signer = SoftwareSigner::open(SignerRole::CaCosigner, &dir.join("cosigner.pem"))
                 .expect("signer");
@@ -1291,5 +1337,71 @@ mod tests {
         let reopened = Issuer::open(&log_dir, &signer, &db_path).expect("reopen");
         assert_eq!(reopened.log().size(), 1);
         assert_eq!(reopened.status("legacy-id").expect("row").serial, serial);
+    }
+
+    #[test]
+    fn rejects_blocked_infrastructure_spki_and_bad_field_lengths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let infra_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("infra key");
+        let infra_params =
+            CertificateParams::new(vec!["mtc.example.test".to_owned()]).expect("params");
+        let infra_csr = infra_params.serialize_request(&infra_key).expect("csr");
+        let parsed = CertReq::from_der(infra_csr.der()).expect("parse csr");
+        let infra_spki = parsed.info.public_key.to_der().expect("spki der");
+        issuer.block_spkis([infra_spki]);
+
+        let blocked_req = IssueRequest {
+            request_id: "req-infra".to_owned(),
+            profile: Profile::MtcTlsServer,
+            csr: URL_SAFE_NO_PAD.encode(infra_csr.der()),
+            identifiers: vec![Identifier {
+                kind: "dns".to_owned(),
+                value: "mtc.example.test".to_owned(),
+                validation: Validation {
+                    method: "http-01".to_owned(),
+                    validated_at: NOW,
+                },
+            }],
+            validity_hint: ValidityHint::default(),
+        };
+        let err = issuer
+            .issue(&Client::v0(), "ra-1", &blocked_req, NOW)
+            .expect_err("blocked spki");
+        assert_eq!(err.detail(), Some(FORBIDDEN_KEY));
+        assert_eq!(issuer.log().size(), 0);
+
+        // Empty and oversized request_id are rejected before SQLite lookup.
+        let mut empty_id = blocked_req.clone();
+        empty_id.request_id.clear();
+        assert_eq!(
+            issuer
+                .issue(&Client::v0(), "ra-1", &empty_id, NOW)
+                .expect_err("empty request_id")
+                .detail(),
+            Some(REQUEST_ID)
+        );
+        let mut huge_id = blocked_req.clone();
+        huge_id.request_id = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+        assert_eq!(
+            issuer
+                .issue(&Client::v0(), "ra-1", &huge_id, NOW)
+                .expect_err("huge request_id")
+                .detail(),
+            Some(REQUEST_ID)
+        );
+
+        // Oversized CSR rejected before base64 decoding.
+        let mut huge_csr = blocked_req;
+        huge_csr.request_id = "req-huge-csr".to_owned();
+        huge_csr.csr = "A".repeat(MAX_CSR_B64_LEN + 1);
+        assert_eq!(
+            issuer
+                .issue(&Client::v0(), "ra-1", &huge_csr, NOW)
+                .expect_err("huge csr")
+                .detail(),
+            Some(POP_FAILED)
+        );
+        assert_eq!(issuer.log().size(), 0);
     }
 }

@@ -16,6 +16,7 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 webpki.workspace = true
 aws-lc-rs.workspace = true
+coset.workspace = true
 x509-cert.workspace = true
 der.workspace = true
 thiserror.workspace = true

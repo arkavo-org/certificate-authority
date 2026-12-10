@@ -36,7 +36,9 @@ coset = "0.4"
 der = { version = "0.8", features = ["alloc", "derive", "oid", "pem"] }
 hex = "0.4"
 http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
+libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs_unstable", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
@@ -52,7 +54,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "signal", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout", "load-shed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }

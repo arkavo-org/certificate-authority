@@ -487,50 +487,66 @@ pub(crate) fn pem_decode_private(text: &str, label: &str) -> Result<Zeroizing<Ve
         .map_err(|_| KeyError::Encoding("PEM base64"))
 }
 
-/// Opens a private key file once, verifies it is not a symlink and has exact
-/// mode `0600` on the open descriptor, and reads its contents into a zeroizing
-/// buffer.
+/// Maximum size in bytes accepted when reading a private key file.
+const MAX_PRIVATE_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Opens a private key file atomically with `O_NOFOLLOW`, verifies it is a
+/// regular file with exact mode `0600` on the open descriptor, and enforces
+/// [`MAX_PRIVATE_KEY_FILE_BYTES`].
+fn open_private_file(path: &Path) -> Result<std::fs::File, KeyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path).map_err(|source| {
+            if source.raw_os_error() == Some(libc::ELOOP) {
+                KeyError::Permissions(path.display().to_string())
+            } else {
+                KeyError::Io {
+                    path: path.display().to_string(),
+                    source,
+                }
+            }
+        })?;
+        let meta = file.metadata().map_err(|source| KeyError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !meta.is_file() || meta.permissions().mode() & 0o7777 != 0o600 {
+            return Err(KeyError::Permissions(path.display().to_string()));
+        }
+        if meta.len() > MAX_PRIVATE_KEY_FILE_BYTES {
+            return Err(KeyError::Encoding("private key file too large"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(KeyError::Permissions(path.display().to_string()))
+    }
+}
+
+/// Opens a private key file once with `O_NOFOLLOW`, verifies it is a regular
+/// file with exact mode `0600` on the open descriptor, and reads up to
+/// [`MAX_PRIVATE_KEY_FILE_BYTES`] into a zeroizing buffer.
 pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
     let io = |source| KeyError::Io {
         path: path.display().to_string(),
         source,
     };
-    let link_meta = std::fs::symlink_metadata(path).map_err(io)?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(KeyError::Permissions(path.display().to_string()));
+    let file = open_private_file(path)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_PRIVATE_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(io)?;
+    if raw.len() as u64 > MAX_PRIVATE_KEY_FILE_BYTES {
+        return Err(KeyError::Encoding("private key file too large"));
     }
-    let mut file = std::fs::File::open(path).map_err(io)?;
-    let meta = file.metadata().map_err(io)?;
-    verify_private_metadata(path, &link_meta, &meta)?;
-    let mut text = Zeroizing::new(String::new());
-    file.read_to_string(&mut text).map_err(io)?;
-    Ok(text)
-}
-
-fn verify_private_metadata(
-    path: &Path,
-    link_meta: &std::fs::Metadata,
-    open_meta: &std::fs::Metadata,
-) -> Result<(), KeyError> {
-    if !open_meta.is_file() {
-        return Err(KeyError::Permissions(path.display().to_string()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
-            return Err(KeyError::Permissions(path.display().to_string()));
-        }
-        if open_meta.permissions().mode() & 0o7777 != 0o600 {
-            return Err(KeyError::Permissions(path.display().to_string()));
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (link_meta, open_meta);
-        Err(KeyError::Permissions(path.display().to_string()))
-    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| KeyError::Encoding("private key UTF-8"))?;
+    Ok(Zeroizing::new(text))
 }
 
 /// Refuses symlinks and private files whose mode is not `0600`.
@@ -538,17 +554,8 @@ fn verify_private_metadata(
 /// # Errors
 /// Fails if the file can't be inspected, is a symlink, or does not have mode `0600`.
 pub fn check_private_permissions(path: &Path) -> Result<(), KeyError> {
-    let io = |source| KeyError::Io {
-        path: path.display().to_string(),
-        source,
-    };
-    let link_meta = std::fs::symlink_metadata(path).map_err(io)?;
-    if link_meta.file_type().is_symlink() {
-        return Err(KeyError::Permissions(path.display().to_string()));
-    }
-    let file = std::fs::File::open(path).map_err(io)?;
-    let open_meta = file.metadata().map_err(io)?;
-    verify_private_metadata(path, &link_meta, &open_meta)
+    let _ = open_private_file(path)?;
+    Ok(())
 }
 
 /// Creates a new file with mode 0600 (fails if it exists).
@@ -640,6 +647,29 @@ mod tests {
                     "mode {bad_mode:04o} should be refused"
                 );
             }
+            // Symlinks must be rejected atomically via O_NOFOLLOW.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let link = dir.join("k.link.pem");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(matches!(
+                MlDsaKey::load_pem_file(&link),
+                Err(KeyError::Permissions(_))
+            ));
+            assert!(matches!(
+                check_private_permissions(&link),
+                Err(KeyError::Permissions(_))
+            ));
+
+            // Oversized private key files must be refused before unbounded reads.
+            let huge = dir.join("huge.pem");
+            let _ = std::fs::remove_file(&huge);
+            let big = vec![b'A'; usize::try_from(MAX_PRIVATE_KEY_FILE_BYTES + 1)?];
+            write_private_file(&huge, &big)?;
+            assert!(matches!(
+                MlDsaKey::load_pem_file(&huge),
+                Err(KeyError::Encoding(_))
+            ));
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())

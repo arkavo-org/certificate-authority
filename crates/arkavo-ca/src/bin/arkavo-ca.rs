@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkavo_ca::http::{CaHttp, CaHttpConfig, CaHttpError};
+use arkavo_ca::http::{
+    CaHttp, CaHttpConfig, CaHttpError, MAX_PUBLIC_CONNECTIONS, MAX_RESTRICTED_CONNECTIONS,
+    hardened_server,
+};
+use arkavo_ca::mirror::{MirrorClient, MirrorError};
 use arkavo_ca::public_router;
 use arkavo_ca::{
     Signer, SignerError, SignerRole, SoftwareSigner, require_distinct_spkis, restricted_router,
@@ -28,6 +32,8 @@ enum StartupError {
     Tls(#[from] TlsError),
     #[error(transparent)]
     Http(#[from] CaHttpError),
+    #[error(transparent)]
+    Mirror(#[from] MirrorError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -56,6 +62,18 @@ struct Args {
     /// RA client COSE public key PEM (`PUBLIC KEY`, ML-DSA-87).
     #[arg(long)]
     ra_client_spki: PathBuf,
+    /// Optional trust-bundle distribution signer PEM (`PRIVATE KEY`, mode 0600, ML-DSA-87).
+    #[arg(long)]
+    bundle_signer: Option<PathBuf>,
+    /// Optional HTTPS log prefix URL embedded in the CA certificate and trust bundle.
+    #[arg(long)]
+    log_prefix: Option<String>,
+    /// Optional CA anchor notBefore Unix seconds (must be paired with `--ca-not-after`).
+    #[arg(long)]
+    ca_not_before: Option<u64>,
+    /// Optional CA anchor notAfter Unix seconds (must be paired with `--ca-not-before`).
+    #[arg(long)]
+    ca_not_after: Option<u64>,
     /// Restricted mTLS listen address.
     #[arg(long, default_value = "127.0.0.1:8445")]
     restricted_listen: SocketAddr,
@@ -99,24 +117,18 @@ async fn main() -> Result<(), StartupError> {
     if args.mirror_url.is_some() != args.mirror_root.is_some() {
         return Err(StartupError::Message("mirror url and mirror root"));
     }
+    if args.ca_not_before.is_some() != args.ca_not_after.is_some() {
+        return Err(StartupError::Message("ca validity requires both bounds"));
+    }
+    let ca_validity = args.ca_not_before.zip(args.ca_not_after);
     let mirror_config = match (args.mirror_url, args.mirror_root) {
         (Some(url), Some(root)) => {
-            if url != url.trim() || !url.starts_with("https://") {
-                return Err(StartupError::Message("mirror url must be https"));
-            }
-            let parsed =
-                reqwest::Url::parse(&url).map_err(|_| StartupError::Message("mirror url"))?;
-            if parsed.scheme() != "https"
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-                || parsed.host_str().is_none()
-            {
-                return Err(StartupError::Message("mirror url"));
-            }
             let pem = std::fs::read_to_string(&root)?;
             let mirror_root_certs = pqtls::certs_from_pem(&pem)?;
             let _ = pqtls::root_store(&mirror_root_certs)?;
-            Some((url, pem, mirror_root_certs))
+            // Shared URL validator & reusable PQ-TLS client validated at startup.
+            let mirror_client = MirrorClient::new(&url, Some(&pem))?;
+            Some((mirror_client, mirror_root_certs))
         }
         _ => None,
     };
@@ -124,6 +136,13 @@ async fn main() -> Result<(), StartupError> {
         SignerRole::CaCosigner,
         &args.ca_cosigner,
     )?);
+    let bundle_signer = match &args.bundle_signer {
+        Some(path) => Some(Arc::new(SoftwareSigner::open(
+            SignerRole::LogOperator,
+            path,
+        )?)),
+        None => None,
+    };
     let mirror = load_public_key(&args.mirror_spki, MlDsaLevel::L44)?;
     let client_key = load_public_key(&args.ra_client_spki, MlDsaLevel::L87)?;
     let restricted_chain = pqtls::load_certs(&args.restricted_cert)?;
@@ -136,12 +155,15 @@ async fn main() -> Result<(), StartupError> {
     let _ = MlDsaPublicKey::from_spki_der(&public_leaf)?;
     let client_root_spkis = chain_spkis(&client_root_certs)?;
     let mirror_root_spkis = match &mirror_config {
-        Some((_, _, certs)) => chain_spkis(certs)?,
+        Some((_, certs)) => chain_spkis(certs)?,
         None => Vec::new(),
     };
     let cosigner_spki = signer.public_key().spki_der();
     let mirror_spki = mirror.spki_der();
     let client_spki = client_key.spki_der();
+    let bundle_signer_spki = bundle_signer
+        .as_ref()
+        .map(|s| s.public_key().spki_der());
     let mut distinct: Vec<(&str, &[u8])> = vec![
         ("ca-cosigner", cosigner_spki.as_slice()),
         ("mirror", mirror_spki.as_slice()),
@@ -149,6 +171,9 @@ async fn main() -> Result<(), StartupError> {
         ("public-leaf", public_leaf.as_slice()),
         ("ra-client", client_spki.as_slice()),
     ];
+    if let Some(spki) = &bundle_signer_spki {
+        distinct.push(("bundle-signer", spki.as_slice()));
+    }
     for spki in &client_root_spkis {
         distinct.push(("client-auth-root", spki.as_slice()));
     }
@@ -156,6 +181,9 @@ async fn main() -> Result<(), StartupError> {
         distinct.push(("mirror-root", spki.as_slice()));
     }
     require_distinct_spkis(distinct)?;
+    let mut blocked_spkis = vec![restricted_leaf, public_leaf];
+    blocked_spkis.extend(client_root_spkis);
+    blocked_spkis.extend(mirror_root_spkis);
     let restricted_key = pqtls::load_private_key(&args.restricted_key)?;
     let public_key = pqtls::load_private_key(&args.public_key)?;
     let restricted_tls =
@@ -168,10 +196,14 @@ async fn main() -> Result<(), StartupError> {
         mirror,
         client_key,
         public_origin: format!("https://{}", args.public_listen),
+        bundle_signer: bundle_signer.map(|s| s as Arc<dyn Signer>),
+        log_prefix_url: args.log_prefix,
+        ca_validity,
+        blocked_spkis,
     })?;
     let restricted_cfg = RustlsConfig::from_config(Arc::new(restricted_tls));
     let public_cfg = RustlsConfig::from_config(Arc::new(public_tls));
-    let mirror_thread = mirror_config.map(|(url, pem, _)| {
+    let mirror_thread = mirror_config.map(|(mirror_client, _)| {
         let publisher = state.clone();
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -186,7 +218,7 @@ async fn main() -> Result<(), StartupError> {
             };
             runtime.block_on(async move {
                 loop {
-                    if let Err(err) = publisher.publish_once(&url, Some(pem.as_str())).await {
+                    if let Err(err) = publisher.publish_with_client(&mirror_client).await {
                         tracing::warn!("mirror publish failed: {err}");
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -194,21 +226,40 @@ async fn main() -> Result<(), StartupError> {
             });
         })
     });
-    let restricted_state = state.clone();
-    let restricted = tokio::spawn(async move {
-        axum_server::bind_rustls(args.restricted_listen, restricted_cfg)
-            .serve(restricted_router(restricted_state).into_make_service())
-            .await
+    // Isolate the unauthenticated public listener onto its own bounded Tokio
+    // runtime so a connection flood on :8443 cannot starve restricted issuance.
+    let (public_tx, public_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    let public_listen = args.public_listen;
+    let public_state = state.clone();
+    let public_thread = std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .and_then(|runtime| {
+                runtime.block_on(async move {
+                    let server = axum_server::bind_rustls(public_listen, public_cfg);
+                    hardened_server(server, MAX_PUBLIC_CONNECTIONS)
+                        .serve(public_router(public_state).into_make_service())
+                        .await
+                })
+            });
+        let _ = public_tx.send(result);
     });
-    let public = tokio::spawn(async move {
-        axum_server::bind_rustls(args.public_listen, public_cfg)
-            .serve(public_router(state).into_make_service())
+    let restricted = tokio::spawn(async move {
+        let server = axum_server::bind_rustls(args.restricted_listen, restricted_cfg);
+        hardened_server(server, MAX_RESTRICTED_CONNECTIONS)
+            .serve(restricted_router(state).into_make_service())
             .await
     });
     tokio::select! {
         result = restricted => result??,
-        result = public => result??,
+        result = public_rx => match result {
+            Ok(inner) => inner?,
+            Err(_) => return Err(StartupError::Message("public listener stopped")),
+        },
     }
+    drop(public_thread);
     drop(mirror_thread);
     Ok(())
 }

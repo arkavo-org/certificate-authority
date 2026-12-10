@@ -31,6 +31,7 @@ impl Profile {
 
 /// How the RA validated control of an identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Validation {
     /// Validation method, e.g. `http-01`, `dns-01`, `tls-alpn-01`.
     pub method: String,
@@ -40,6 +41,7 @@ pub struct Validation {
 
 /// An identifier the RA validated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identifier {
     /// Identifier type. Only `dns` is defined.
     #[serde(rename = "type")]
@@ -55,6 +57,7 @@ pub struct Identifier {
 /// A hint in the past, shorter than one hour, or longer than seven days is
 /// rejected. The CA does not clamp it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ValidityHint {
     /// Requested notAfter, Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +66,7 @@ pub struct ValidityHint {
 
 /// `POST /v1/issue` body (`op = "issue"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueRequest {
     /// Idempotency key, unique per client. Retries with the same key return the
     /// same issuance.
@@ -112,6 +116,7 @@ pub struct IssueResponse {
 
 /// `POST /v1/issue/status` body (`op = "issue-status"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatusRequest {
     /// Handle from [`IssueResponse::issuance_id`].
     pub issuance_id: String,
@@ -196,5 +201,18 @@ mod tests {
         );
         assert!(serde_json::from_str::<Profile>("\"x509-tls-server\"").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn request_types_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<StatusRequest>(r#"{"issuance_id":"id","extra":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<IssueRequest>(
+                r#"{"request_id":"r","profile":"mtc-tls-server","csr":"AA","identifiers":[],"extra":true}"#
+            )
+            .is_err()
+        );
     }
 }

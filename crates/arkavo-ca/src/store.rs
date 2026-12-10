@@ -85,15 +85,11 @@ impl Store {
         {
             std::fs::create_dir_all(parent)?;
         }
-        if !path.exists() {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(path)?;
+        precreate_private(path)?;
+        // Pre-create SQLite WAL sidecar files with mode 0600 before enabling
+        // WAL mode so they are never transiently created with a wider umask.
+        for suffix in ["-wal", "-shm"] {
+            precreate_private(&sidecar_path(path, suffix))?;
         }
         let conn = Connection::open(path)?;
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -333,20 +329,51 @@ fn record(raw: RawRow) -> Result<IssuanceRecord, IssueError> {
     })
 }
 
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn precreate_private(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn restrict_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::Permissions::from_mode(0o600);
-        if path.exists() {
-            std::fs::set_permissions(path, mode)?;
-        }
-        for suffix in ["-wal", "-shm"] {
-            let mut name = path.as_os_str().to_owned();
-            name.push(suffix);
-            let sidecar = PathBuf::from(name);
-            if sidecar.exists() {
-                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let targets = [
+            path.to_path_buf(),
+            sidecar_path(path, "-wal"),
+            sidecar_path(path, "-shm"),
+        ];
+        for target in &targets {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(libc::O_NOFOLLOW);
+            match opts.open(target) {
+                Ok(file) => {
+                    if !file.metadata()?.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "database path is not a regular file",
+                        ));
+                    }
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
     }

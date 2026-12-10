@@ -612,3 +612,72 @@ fn rejects_incomplete_ranges_and_zero_quorum() {
     let bytes = serde_json::to_vec(&value).expect("encode");
     assert!(MtcServerVerifier::from_bundle(&bytes).is_err());
 }
+
+#[test]
+fn signed_bundle_enforces_signature_freshness_and_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use aws_lc_rs::signature::ML_DSA_87_SIGNING;
+    use coset::{CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
+
+    let fix = fixture();
+    let trust_key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+    let trust_spki = ml_dsa_spki(MlDsaLevel::L87, trust_key.public_key().as_ref())?.to_der()?;
+    let other_key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+    let other_spki = ml_dsa_spki(MlDsaLevel::L87, other_key.public_key().as_ref())?.to_der()?;
+
+    let now_secs = fix.now.as_secs();
+    let issued_at = now_secs - 60;
+    let expires_at = now_secs + 3600;
+    let mut value: serde_json::Value = serde_json::from_slice(&fix.bundle)?;
+    value["sequence"] = serde_json::json!(5);
+    value["issued_at"] = serde_json::json!(issued_at);
+    value["expires_at"] = serde_json::json!(expires_at);
+    let payload = serde_json::to_vec(&value)?;
+
+    let sign_bundle = |pair: &PqdsaKeyPair, bytes: &[u8]| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let protected = HeaderBuilder::new()
+            .algorithm(iana::Algorithm::ML_DSA_87)
+            .content_type("application/json".to_owned())
+            .build();
+        let sign1 = CoseSign1Builder::new()
+            .protected(protected)
+            .payload(bytes.to_vec())
+            .try_create_signature(crate::TRUST_BUNDLE_AAD, |tbs| sign_message(pair, tbs))?
+            .build();
+        Ok(sign1.to_tagged_vec()?)
+    };
+
+    let cose = sign_bundle(&trust_key, &payload)?;
+
+    // Valid signed bundle loads and verifies leaf.
+    let verifier = MtcServerVerifier::from_signed_bundle(&cose, &trust_spki, 5, fix.now)?;
+    assert_eq!(verifier.bundle_sequence(), Some(5));
+    verify_at(&verifier, &fix.leaf, DNS_NAME, fix.now)?;
+
+    // Expired bundle fails closed at TLS verification time even after loading.
+    let past_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(expires_at + 1));
+    assert!(matches!(
+        verify_at(&verifier, &fix.leaf, DNS_NAME, past_expiry),
+        Err(rustls::Error::InvalidCertificate(CertificateError::Expired))
+    ));
+
+    // Wrong trust key rejected.
+    assert!(MtcServerVerifier::from_signed_bundle(&cose, &other_spki, 1, fix.now).is_err());
+
+    // Rollback (sequence 5 < min_sequence 6) rejected.
+    assert!(MtcServerVerifier::from_signed_bundle(&cose, &trust_spki, 6, fix.now).is_err());
+
+    // Freshness window enforced at load time.
+    let before_issued = UnixTime::since_unix_epoch(std::time::Duration::from_secs(issued_at - 1));
+    assert!(MtcServerVerifier::from_signed_bundle(&cose, &trust_spki, 1, before_issued).is_err());
+    assert!(MtcServerVerifier::from_signed_bundle(&cose, &trust_spki, 1, past_expiry).is_err());
+
+    // Missing sequence/freshness metadata rejected by from_signed_bundle.
+    let unsigned_meta_cose = sign_bundle(&trust_key, &fix.bundle)?;
+    assert!(
+        MtcServerVerifier::from_signed_bundle(&unsigned_meta_cose, &trust_spki, 1, fix.now)
+            .is_err()
+    );
+
+    Ok(())
+}

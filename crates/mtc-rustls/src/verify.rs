@@ -29,7 +29,11 @@ pub struct MtcServerVerifier {
 }
 
 impl MtcServerVerifier {
-    /// Accept `bundle.json` bytes.
+    /// Accept pre-authenticated, locally pinned `bundle.json` bytes.
+    ///
+    /// For network-distributed bundles, prefer [`Self::from_signed_bundle`]
+    /// so the bundle's ML-DSA-87 trust-distribution signature, monotonic
+    /// sequence number, and expiry window are verified before use.
     ///
     /// # Errors
     ///
@@ -38,6 +42,32 @@ impl MtcServerVerifier {
         Ok(Self {
             trust: bundle::parse(bytes)?,
         })
+    }
+
+    /// Verify and accept a `COSE_Sign1`-signed trust bundle (`bundle.cose`)
+    /// signed by an ML-DSA-87 trust-distribution key (`trust_spki_der`),
+    /// enforcing `sequence >= min_sequence` and `issued_at <= now <= expires_at`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid signatures, non-canonical CBOR, missing metadata,
+    /// rollback (`sequence < min_sequence`), expired or not-yet-valid bundles,
+    /// and any structural policy failure.
+    pub fn from_signed_bundle(
+        cose_bytes: &[u8],
+        trust_spki_der: &[u8],
+        min_sequence: u64,
+        now: UnixTime,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            trust: bundle::parse_signed(cose_bytes, trust_spki_der, min_sequence, now.as_secs())?,
+        })
+    }
+
+    /// Monotonic bundle sequence number, if present in the loaded bundle.
+    #[must_use]
+    pub fn bundle_sequence(&self) -> Option<u64> {
+        self.trust.sequence
     }
 
     fn check_revocation(&self, serial: u64) -> Result<(), TlsError> {
@@ -101,6 +131,16 @@ impl ServerCertVerifier for MtcServerVerifier {
             return Err(invalid(CertificateError::BadEncoding));
         }
         let now_secs = now.as_secs();
+        if let Some(issued_at) = self.trust.issued_at
+            && now_secs < issued_at
+        {
+            return Err(invalid(CertificateError::NotValidYet));
+        }
+        if let Some(expires_at) = self.trust.expires_at
+            && now_secs > expires_at
+        {
+            return Err(invalid(CertificateError::Expired));
+        }
         if now_secs < self.trust.ca_not_before {
             return Err(invalid(CertificateError::NotValidYet));
         }

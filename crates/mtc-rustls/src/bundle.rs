@@ -1,6 +1,11 @@
 //! Version-1 relying-party trust bundle.
 
+use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
 use base64::Engine;
+use coset::{
+    CoseSign1, CoseSign1Builder, RegisteredLabel, RegisteredLabelWithPrivate,
+    TaggedCborSerializable, iana,
+};
 use der::{Decode, Encode};
 use mtc::{CaCertificate, MlDsaLevel, TrustAnchorId, ml_dsa_spki, require_ml_dsa};
 use serde::Deserialize;
@@ -8,12 +13,22 @@ use x509_cert::ext::pkix::SubjectKeyIdentifier;
 
 use crate::Error;
 
+/// Domain-separation external AAD for signed MTC trust bundles (`COSE_Sign1`).
+pub const TRUST_BUNDLE_AAD: &[u8] = b"arkavo-mtc-trust-bundle-v1";
 const SERIAL_SPACE_END: u128 = 1u128 << 64;
+const MAX_BUNDLE_BYTES: usize = 256 * 1024;
+const ML_DSA_87_SIG_LEN: usize = 4627;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BundleFile {
     version: u64,
+    #[serde(default)]
+    sequence: Option<u64>,
+    #[serde(default)]
+    issued_at: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
     mtc_cas: Vec<MtcCaJson>,
 }
 
@@ -84,6 +99,9 @@ struct Range {
 /// Trust anchors and revocation policy from one bundle.
 #[derive(Clone, Debug)]
 pub(crate) struct Trust {
+    pub(crate) sequence: Option<u64>,
+    pub(crate) issued_at: Option<u64>,
+    pub(crate) expires_at: Option<u64>,
     pub(crate) ca_id: TrustAnchorId,
     pub(crate) ca_raw: Vec<u8>,
     pub(crate) ca_not_before: u64,
@@ -123,12 +141,103 @@ impl Trust {
 /// Rejects a bundle that is not the v0 CA trust document, including
 /// `quorum.min < 1` and a missing reserved serial range.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Trust, Error> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(Error::Bundle("bundle too large"));
+    }
     let file: BundleFile = serde_json::from_slice(bytes)?;
     if file.version != 1 {
         return Err(Error::Bundle("version"));
     }
+    if file.sequence == Some(0) {
+        return Err(Error::Bundle("sequence"));
+    }
+    if file.issued_at.is_some() != file.expires_at.is_some() {
+        return Err(Error::Bundle("bundle validity"));
+    }
+    if let (Some(issued_at), Some(expires_at)) = (file.issued_at, file.expires_at)
+        && (issued_at == 0 || issued_at >= expires_at)
+    {
+        return Err(Error::Bundle("bundle validity"));
+    }
     let [ca] = <[MtcCaJson; 1]>::try_from(file.mtc_cas).map_err(|_| Error::Bundle("mtc cas"))?;
-    parse_ca(ca)
+    let mut trust = parse_ca(ca)?;
+    trust.sequence = file.sequence;
+    trust.issued_at = file.issued_at;
+    trust.expires_at = file.expires_at;
+    Ok(trust)
+}
+
+/// Verify and parse a `COSE_Sign1`-signed trust bundle with ML-DSA-87,
+/// enforcing monotonic `sequence >= min_sequence` and freshness
+/// `issued_at <= now_secs <= expires_at`.
+pub(crate) fn parse_signed(
+    cose_bytes: &[u8],
+    trust_spki_der: &[u8],
+    min_sequence: u64,
+    now_secs: u64,
+) -> Result<Trust, Error> {
+    if cose_bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(Error::Bundle("bundle too large"));
+    }
+    let raw_key = mldsa_raw(trust_spki_der, MlDsaLevel::L87)?;
+    let sign1 =
+        CoseSign1::from_tagged_slice(cose_bytes).map_err(|_| Error::Bundle("cose envelope"))?;
+    if !sign1.unprotected.is_empty() {
+        return Err(Error::Bundle("cose unprotected header"));
+    }
+    let header = &sign1.protected.header;
+    if !header.crit.is_empty()
+        || !header.iv.is_empty()
+        || !header.partial_iv.is_empty()
+        || !header.counter_signatures.is_empty()
+        || !header.rest.is_empty()
+    {
+        return Err(Error::Bundle("cose protected header"));
+    }
+    if header.alg != Some(RegisteredLabelWithPrivate::Assigned(iana::Algorithm::ML_DSA_87)) {
+        return Err(Error::Bundle("cose algorithm"));
+    }
+    match &header.content_type {
+        Some(RegisteredLabel::Text(ct)) if ct == "application/json" => {}
+        _ => return Err(Error::Bundle("cose content type")),
+    }
+    let payload = sign1
+        .payload
+        .as_ref()
+        .ok_or(Error::Bundle("cose detached payload"))?;
+    let canonical = CoseSign1Builder::new()
+        .protected(header.clone())
+        .payload(payload.clone())
+        .signature(sign1.signature.clone())
+        .build()
+        .to_tagged_vec()
+        .map_err(|_| Error::Bundle("cose cbor"))?;
+    if canonical.as_slice() != cose_bytes {
+        return Err(Error::Bundle("cose non-canonical cbor"));
+    }
+    sign1
+        .verify_signature(TRUST_BUNDLE_AAD, |sig, tbs| {
+            if sig.len() != ML_DSA_87_SIG_LEN {
+                return Err(Error::Bundle("cose signature"));
+            }
+            UnparsedPublicKey::new(&ML_DSA_87, &raw_key)
+                .verify(tbs, sig)
+                .map_err(|_| Error::Bundle("cose signature"))
+        })
+        .map_err(|_| Error::Bundle("cose signature"))?;
+    let trust = parse(payload)?;
+    let sequence = trust.sequence.ok_or(Error::Bundle("missing sequence"))?;
+    let issued_at = trust.issued_at.ok_or(Error::Bundle("missing issued_at"))?;
+    let expires_at = trust
+        .expires_at
+        .ok_or(Error::Bundle("missing expires_at"))?;
+    if sequence < min_sequence {
+        return Err(Error::Bundle("bundle rollback"));
+    }
+    if now_secs < issued_at || now_secs > expires_at {
+        return Err(Error::Bundle("bundle expired or not yet valid"));
+    }
+    Ok(trust)
 }
 
 fn parse_ca(ca: MtcCaJson) -> Result<Trust, Error> {
@@ -171,6 +280,9 @@ fn parse_ca(ca: MtcCaJson) -> Result<Trust, Error> {
         })
         .collect();
     Ok(Trust {
+        sequence: None,
+        issued_at: None,
+        expires_at: None,
         ca_id,
         ca_raw,
         ca_not_before,
@@ -316,14 +428,18 @@ fn one_certificate(pem: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn mldsa44_raw(spki_der: &[u8]) -> Result<Vec<u8>, Error> {
+    mldsa_raw(spki_der, MlDsaLevel::L44)
+}
+
+fn mldsa_raw(spki_der: &[u8], expected: MlDsaLevel) -> Result<Vec<u8>, Error> {
     let spki = x509_cert::SubjectPublicKeyInfo::from_der(spki_der)?;
-    if require_ml_dsa(&spki.algorithm)? != MlDsaLevel::L44 {
+    if require_ml_dsa(&spki.algorithm)? != expected {
         return Err(Error::Bundle("cosigner algorithm"));
     }
     let Some(raw) = spki.subject_public_key.as_bytes() else {
         return Err(Error::Bundle("cosigner spki"));
     };
-    if ml_dsa_spki(MlDsaLevel::L44, raw)?.to_der()? != spki_der {
+    if ml_dsa_spki(expected, raw)?.to_der()? != spki_der {
         return Err(Error::Bundle("cosigner spki"));
     }
     Ok(raw.to_vec())
