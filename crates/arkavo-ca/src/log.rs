@@ -487,7 +487,8 @@ impl IssuanceLog {
         }
         let bytes = accept_entry(entry)?;
         let index = self.size;
-        let serial = pack_serial(self.identity.log_number(), index).map_err(|_| LogError::Serial)?;
+        let serial =
+            pack_serial(self.identity.log_number(), index).map_err(|_| LogError::Serial)?;
         let fresh = self.plan_hashes(index, &bytes)?;
         self.write_bundle(index, &bytes)?;
         let written_tiles = self.write_hash_tiles(index, &fresh)?;
@@ -1133,8 +1134,7 @@ fn sign_checkpoint_note(
     let text = CheckpointText::new(identity.log_origin(), size, root, &[])
         .map_err(|_| LogError::Checkpoint)?;
     let name = cosigner_name(identity)?;
-    let message =
-        build_cosigned_message(&name, timestamp, identity.log_origin(), 0, size, &root);
+    let message = build_cosigned_message(&name, timestamp, identity.log_origin(), 0, size, &root);
     let raw = signer.sign(&message).map_err(|_| LogError::Signature)?;
     if raw.len() != MlDsaLevel::L44.signature_len() {
         return Err(LogError::Signature);

@@ -882,12 +882,16 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
         ],
     );
 
-    let log_operator_spki =
-        pem_decode(&std::fs::read_to_string(&log_operator_spki_path).expect("op spki"), "PUBLIC KEY")
-            .expect("op spki der");
-    let cose_spki_der =
-        pem_decode(&std::fs::read_to_string(&cose_spki).expect("cose spki"), "PUBLIC KEY")
-            .expect("cose spki der");
+    let log_operator_spki = pem_decode(
+        &std::fs::read_to_string(&log_operator_spki_path).expect("op spki"),
+        "PUBLIC KEY",
+    )
+    .expect("op spki der");
+    let cose_spki_der = pem_decode(
+        &std::fs::read_to_string(&cose_spki).expect("cose spki"),
+        "PUBLIC KEY",
+    )
+    .expect("cose spki der");
     let ca_raw = std::fs::read(&ca_public_raw).expect("ca raw");
     let mirror_raw = std::fs::read(&mirror_raw_path).expect("mirror raw");
 

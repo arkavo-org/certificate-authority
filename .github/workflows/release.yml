@@ -97,12 +97,15 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Sanitize ref name for filenames
+        run: echo "SAFE_REF=${GITHUB_REF_NAME//\//-}" >> "${GITHUB_ENV}"
+
       - name: Generate CycloneDX and SPDX SBOMs
         uses: anchore/sbom-action@78fc58e266e87a38d4194b2137a3d4e9bcaf7ca1 # v0.17.10
         with:
           path: .
           format: cyclonedx-json
-          output-file: dist/arkavo-ca-${{ github.ref_name }}.cdx.json
+          output-file: dist/arkavo-ca-${{ env.SAFE_REF }}.cdx.json
           upload-artifact: false
 
       - name: Generate SPDX JSON SBOM
@@ -110,7 +113,7 @@ jobs:
         with:
           path: .
           format: spdx-json
-          output-file: dist/arkavo-ca-${{ github.ref_name }}.spdx.json
+          output-file: dist/arkavo-ca-${{ env.SAFE_REF }}.spdx.json
           upload-artifact: false
 
       - name: Compute SHA256SUMS

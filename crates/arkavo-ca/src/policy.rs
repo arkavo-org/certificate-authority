@@ -1090,9 +1090,7 @@ fn san_names(csr: &CertReq) -> Result<BTreeSet<String>, IssueError> {
 /// `.test` (RFC 6761) and explicitly opted-in private enterprise names need no CAA lookup.
 /// Public names outside `.test` need CAA to be configured.
 fn caa_supported(kind: &str, value: &str, private_namespace: bool, caa_enabled: bool) -> bool {
-    kind == "dns"
-        && is_ldh(value)
-        && (name_bypasses_caa(value, private_namespace) || caa_enabled)
+    kind == "dns" && is_ldh(value) && (name_bypasses_caa(value, private_namespace) || caa_enabled)
 }
 
 fn name_bypasses_caa(name: &str, private_namespace: bool) -> bool {

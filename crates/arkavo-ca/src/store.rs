@@ -375,13 +375,11 @@ impl Store {
     }
 
     pub(crate) fn oldest_logged_created_at(&self) -> Result<Option<u64>, IssueError> {
-        let value: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT MIN(created_at) FROM committed_issuances WHERE state = 'logged'",
-                [],
-                |row| row.get(0),
-            )?;
+        let value: Option<i64> = self.conn.query_row(
+            "SELECT MIN(created_at) FROM committed_issuances WHERE state = 'logged'",
+            [],
+            |row| row.get(0),
+        )?;
         value
             .map(|ts| u64::try_from(ts).map_err(|_| IssueError::Encoding))
             .transpose()
@@ -396,11 +394,11 @@ impl Store {
     }
 
     pub(crate) fn checkpoint_wal(&self) -> Result<(), IssueError> {
-        let (busy, _log, _checkpointed): (i64, i64, i64) = self.conn.query_row(
-            "PRAGMA wal_checkpoint(TRUNCATE)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        let (busy, _log, _checkpointed): (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
         if busy != 0 {
             return Err(IssueError::Encoding);
         }

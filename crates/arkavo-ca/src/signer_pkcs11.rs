@@ -383,7 +383,7 @@ mod cryptoki_driver {
     /// sessions against the same HSM module without double `C_Initialize`.
     static SHARED_MODULES: OnceLock<Mutex<HashMap<PathBuf, Arc<Pkcs11>>>> = OnceLock::new();
 
-    fn shared_pkcs11_context(module_path: &Path) -> Result<Arc<Pkcs11>, SignerError> {
+    pub(super) fn shared_pkcs11_context(module_path: &Path) -> Result<Arc<Pkcs11>, SignerError> {
         if !module_path.is_absolute() {
             return Err(SignerError::Backend(
                 "PKCS#11 module_path must be an absolute path",
@@ -510,12 +510,8 @@ mod cryptoki_driver {
                 Some(path) => Some(load_expected_spki(path, role)?),
                 None => None,
             };
-            let token_public = find_token_public_key(
-                &session,
-                role,
-                &config.key_label,
-                key_id_bytes.as_deref(),
-            )?;
+            let token_public =
+                find_token_public_key(&session, role, &config.key_label, key_id_bytes.as_deref())?;
 
             let public_key = match (token_public, expected_spki) {
                 (Some(from_token), Some(from_pem)) => {
@@ -555,14 +551,15 @@ mod cryptoki_driver {
                 .lock()
                 .map_err(|_| SignerError::Backend("PKCS#11 session lock poisoned"))?;
             // Pure ML-DSA (`CKM_ML_DSA`), empty context, hedged signing.
-            let mechanism = Mechanism::MlDsa(SignAdditionalContext::new(HedgeType::Preferred, None));
+            let mechanism =
+                Mechanism::MlDsa(SignAdditionalContext::new(HedgeType::Preferred, None));
             guard
                 .sign(&mechanism, self.key_handle, msg)
                 .map_err(|_| SignerError::Backend("PKCS#11 C_Sign failed"))
         }
     }
 
-    fn select_slot(
+    pub(super) fn select_slot(
         ctx: &Pkcs11,
         slots: &[cryptoki::slot::Slot],
         slot_id: Option<u64>,
@@ -708,7 +705,9 @@ mod cryptoki_driver {
         } else if param == MlDsaParameterSetType::ML_DSA_87 {
             Ok(MlDsaLevel::L87)
         } else {
-            Err(SignerError::Backend("unsupported PKCS#11 ML-DSA parameter set"))
+            Err(SignerError::Backend(
+                "unsupported PKCS#11 ML-DSA parameter set",
+            ))
         }
     }
 
@@ -746,11 +745,10 @@ mod tests {
 
     #[test]
     fn pkcs11_attribute_validator_fails_closed_on_missing_or_unsafe_attributes() {
-        assert!(validate_private_key_attributes(
-            SignerRole::CaCosigner,
-            &valid_attrs(MlDsaLevel::L44)
-        )
-        .is_ok());
+        assert!(
+            validate_private_key_attributes(SignerRole::CaCosigner, &valid_attrs(MlDsaLevel::L44))
+                .is_ok()
+        );
 
         // Missing CKA_EXTRACTABLE fails closed.
         let mut missing_ext = valid_attrs(MlDsaLevel::L44);
@@ -852,8 +850,24 @@ mod tests {
             "unexpected error for bad pin: {err}"
         );
 
-        // 2. Two back-to-back opens (CaCosigner + LogOperator) on the same module/token
-        // reuse the shared PKCS#11 context and tolerate UserAlreadyLoggedIn.
+        // 2. Hold an active logged-in session open (simulating a live CaCosigner session)
+        // while opening LogOperator against the SAME module and token: exercises both
+        // shared module context caching AND RvError::UserAlreadyLoggedIn tolerance.
+        let ctx = cryptoki_driver::shared_pkcs11_context(std::path::Path::new(&lib_path))
+            .expect("shared ctx");
+        let slots = ctx.get_slots_with_token().expect("slots");
+        let slot = cryptoki_driver::select_slot(&ctx, &slots, None, Some("arkavo-ci-token"))
+            .expect("select slot");
+        let held_session = ctx.open_ro_session(slot).expect("open held session");
+        held_session
+            .login(
+                cryptoki::session::UserType::User,
+                Some(&cryptoki::types::AuthPin::new(
+                    "123456".to_owned().into_boxed_str(),
+                )),
+            )
+            .expect("initial login");
+
         for (role, label) in [
             (SignerRole::CaCosigner, "missing-ca-key"),
             (SignerRole::LogOperator, "missing-op-key"),
@@ -876,8 +890,9 @@ mod tests {
                         "PKCS#11 private key lookup must match exactly one ML-DSA key"
                     )
                 ),
-                "expected key lookup error after shared init + login for {role}, got: {err}"
+                "expected key lookup error after shared init + UserAlreadyLoggedIn for {role}, got: {err}"
             );
         }
+        drop(held_session);
     }
 }

@@ -221,13 +221,16 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
             .stdout
             .take()
             .ok_or(SignerError::Backend("KMS unwrap helper stdout unavailable"))?;
-        let reader_handle = std::thread::spawn(move || -> Result<Zeroizing<Vec<u8>>, ()> {
+        let (stdout_tx, stdout_rx) =
+            std::sync::mpsc::sync_channel::<Result<Zeroizing<Vec<u8>>, ()>>(1);
+        std::thread::spawn(move || {
             let mut buf = Zeroizing::new(Vec::new());
-            stdout_pipe
+            let res = stdout_pipe
                 .take(MAX_KMS_STDOUT_BYTES + 1)
                 .read_to_end(&mut buf)
-                .map_err(|_| ())?;
-            Ok(buf)
+                .map(|_| buf)
+                .map_err(|_| ());
+            let _ = stdout_tx.send(res);
         });
 
         let deadline = Instant::now() + self.timeout;
@@ -249,12 +252,27 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 }
             }
         };
-        let raw_stdout = reader_handle
-            .join()
-            .map_err(|_| SignerError::Backend("KMS unwrap helper reader panicked"))?
-            .map_err(|()| SignerError::Backend("KMS unwrap helper stdout read failed"))?;
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let raw_stdout = match stdout_rx.recv_timeout(remaining) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(())) => {
+                return Err(SignerError::Backend("KMS unwrap helper stdout read failed"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(SignerError::Backend("KMS unwrap helper stdout timed out"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SignerError::Backend(
+                    "KMS unwrap helper reader disconnected",
+                ));
+            }
+        };
         if raw_stdout.len() as u64 > MAX_KMS_STDOUT_BYTES {
-            return Err(SignerError::Backend("KMS unwrap helper stdout exceeded cap"));
+            return Err(SignerError::Backend(
+                "KMS unwrap helper stdout exceeded cap",
+            ));
         }
         if !exit_status.success() {
             return Err(SignerError::Backend("KMS unwrap helper exited non-zero"));
@@ -272,7 +290,9 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
             raw_stdout
         };
         if decoded.len() != KEY_LEN {
-            return Err(SignerError::Backend("KMS helper returned invalid DEK length"));
+            return Err(SignerError::Backend(
+                "KMS helper returned invalid DEK length",
+            ));
         }
         let mut dek = Zeroizing::new([0u8; KEY_LEN]);
         dek.copy_from_slice(&decoded);
@@ -339,16 +359,16 @@ impl EnvelopeSealedSigner {
         passphrase: &[u8],
     ) -> Result<Self, SignerError> {
         if passphrase.is_empty() {
-            return Err(SignerError::Backend("envelope passphrase must not be empty"));
+            return Err(SignerError::Backend(
+                "envelope passphrase must not be empty",
+            ));
         }
         let WrapMetadata::PassphrasePbkdf2 {
             salt_b64,
             iterations,
         } = &envelope.wrap
         else {
-            return Err(SignerError::Backend(
-                "envelope is not passphrase-wrapped",
-            ));
+            return Err(SignerError::Backend("envelope is not passphrase-wrapped"));
         };
         if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(iterations) {
             return Err(SignerError::Backend(
@@ -364,7 +384,13 @@ impl EnvelopeSealedSigner {
         let iter = NonZeroU32::new(*iterations)
             .ok_or(SignerError::Backend("invalid PBKDF2 iterations"))?;
         let mut dek = Zeroizing::new([0u8; KEY_LEN]);
-        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iter, &salt, passphrase, &mut *dek);
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            iter,
+            &salt,
+            passphrase,
+            &mut *dek,
+        );
         unseal_with_dek(role, envelope, &dek)
     }
 
@@ -511,7 +537,13 @@ pub fn seal_key_with_passphrase(
     let iter =
         NonZeroU32::new(iterations).ok_or(SignerError::Backend("invalid PBKDF2 iterations"))?;
     let mut dek = Zeroizing::new([0u8; KEY_LEN]);
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iter, &salt, passphrase, &mut *dek);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iter,
+        &salt,
+        passphrase,
+        &mut *dek,
+    );
     let wrap = WrapMetadata::PassphrasePbkdf2 {
         salt_b64: STANDARD.encode(salt),
         iterations,
@@ -621,7 +653,9 @@ fn unseal_with_dek(
     }
     let expected_role = role.to_string();
     if envelope.role != expected_role {
-        return Err(SignerError::Backend("envelope role does not match signer role"));
+        return Err(SignerError::Backend(
+            "envelope role does not match signer role",
+        ));
     }
     let expected_level = role.level();
     let actual_level = MlDsaLevel::from_name(&envelope.algorithm)
@@ -638,7 +672,9 @@ fn unseal_with_dek(
         .map_err(|_| SignerError::Backend("invalid envelope SPKI base64"))?;
     let expected_pub = MlDsaPublicKey::from_spki_der(&expected_spki)?;
     if expected_pub.level() != expected_level || expected_pub.key_id() != envelope.key_id {
-        return Err(SignerError::Backend("envelope public key metadata mismatch"));
+        return Err(SignerError::Backend(
+            "envelope public key metadata mismatch",
+        ));
     }
 
     let nonce_vec = STANDARD
@@ -673,9 +709,8 @@ fn unseal_with_dek(
 }
 
 fn envelope_aad(role: &str, alg: &str, key_id: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(
-        SEALED_KEY_AAD_PREFIX.len() + role.len() + alg.len() + key_id.len() + 2,
-    );
+    let mut aad =
+        Vec::with_capacity(SEALED_KEY_AAD_PREFIX.len() + role.len() + alg.len() + key_id.len() + 2);
     aad.extend_from_slice(SEALED_KEY_AAD_PREFIX);
     aad.extend_from_slice(role.as_bytes());
     aad.push(0);
@@ -747,20 +782,24 @@ mod tests {
     #[test]
     fn pbkdf2_iteration_bounds_are_enforced_on_seal_and_unseal() {
         let key = MlDsaKey::generate(MlDsaLevel::L44).expect("key");
-        assert!(seal_key_with_passphrase(
-            SignerRole::CaCosigner,
-            &key,
-            b"secret",
-            MIN_PBKDF2_ITERATIONS - 1,
-        )
-        .is_err());
-        assert!(seal_key_with_passphrase(
-            SignerRole::CaCosigner,
-            &key,
-            b"secret",
-            MAX_PBKDF2_ITERATIONS + 1,
-        )
-        .is_err());
+        assert!(
+            seal_key_with_passphrase(
+                SignerRole::CaCosigner,
+                &key,
+                b"secret",
+                MIN_PBKDF2_ITERATIONS - 1,
+            )
+            .is_err()
+        );
+        assert!(
+            seal_key_with_passphrase(
+                SignerRole::CaCosigner,
+                &key,
+                b"secret",
+                MAX_PBKDF2_ITERATIONS + 1,
+            )
+            .is_err()
+        );
 
         // Tampering an envelope to exceed MAX_PBKDF2_ITERATIONS fails closed before deriving.
         let mut env = seal_key_with_passphrase(
@@ -776,12 +815,14 @@ mod tests {
         {
             *iterations = MAX_PBKDF2_ITERATIONS + 1;
         }
-        assert!(EnvelopeSealedSigner::from_envelope_with_passphrase(
-            SignerRole::CaCosigner,
-            &env,
-            b"secret",
-        )
-        .is_err());
+        assert!(
+            EnvelopeSealedSigner::from_envelope_with_passphrase(
+                SignerRole::CaCosigner,
+                &env,
+                b"secret",
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -819,6 +860,24 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "timeout should kill hung KMS helper promptly"
+        );
+
+        // 3b. Parent exiting 0 while leaving a grandchild holding stdout open must ALSO time out.
+        let orphan_script = dir.path().join("orphan.sh");
+        std::fs::write(
+            &orphan_script,
+            "#!/bin/sh\nPATH=/usr/bin:/bin\n(sleep 30) &\nexit 0\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&orphan_script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let orphan = CommandKmsUnwrapper::new(orphan_script, Vec::new(), false)
+            .with_timeout(Duration::from_millis(200));
+        let start = Instant::now();
+        assert!(orphan.unwrap_dek("k1", b"wrapped").is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "grandchild holding stdout pipe must not bypass timeout"
         );
 
         // 4. Child environment is cleared: only ARKAVO_KMS_KEY_ID is passed, not PATH/HOME/etc.

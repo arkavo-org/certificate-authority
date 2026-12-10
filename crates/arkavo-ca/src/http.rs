@@ -293,9 +293,7 @@ impl CaHttp {
             let profiles = match reg.profiles {
                 Some(profiles) => {
                     if profiles.is_empty() {
-                        return Err(CaHttpError::Config(
-                            "RA client profiles must not be empty",
-                        ));
+                        return Err(CaHttpError::Config("RA client profiles must not be empty"));
                     }
                     profiles
                 }
@@ -1295,8 +1293,7 @@ async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response
         }
         encoded
     };
-    let Ok(cose) =
-        sign_landmarks_document(operator, state.inner.identity.log_origin(), &encoded)
+    let Ok(cose) = sign_landmarks_document(operator, state.inner.identity.log_origin(), &encoded)
     else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
     };
@@ -1601,9 +1598,7 @@ fn unix_now() -> Result<u64, axum::response::Response> {
 }
 
 fn valid_client_kid(kid: &str) -> bool {
-    !kid.is_empty()
-        && kid.len() <= 128
-        && kid.bytes().all(|byte| byte.is_ascii_graphic())
+    !kid.is_empty() && kid.len() <= 128 && kid.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn envelope_problem(

@@ -114,7 +114,8 @@ impl CaIdentity {
         let log_origin = format!("oid/1.3.6.1.4.1.{ca_id_dotted}.0.{log_number}");
 
         KeyName::new(ca_cosigner_name.clone()).map_err(|_| IdentityError::InvalidDerivedName)?;
-        KeyName::new(mirror_cosigner_name.clone()).map_err(|_| IdentityError::InvalidDerivedName)?;
+        KeyName::new(mirror_cosigner_name.clone())
+            .map_err(|_| IdentityError::InvalidDerivedName)?;
         landmarks_aad(&log_origin).map_err(|_| IdentityError::InvalidDerivedName)?;
 
         Ok(Self {
@@ -205,7 +206,10 @@ impl CaIdentity {
     /// Canonical public `/landmarks` route path (`/mtc/ca/<ca-id>/<log-number>/landmarks`).
     #[must_use]
     pub fn canonical_landmarks_path(&self) -> String {
-        format!("/mtc/ca/{}/{}/landmarks", self.ca_id_dotted, self.log_number)
+        format!(
+            "/mtc/ca/{}/{}/landmarks",
+            self.ca_id_dotted, self.log_number
+        )
     }
 
     /// Returns `true` if either the CA or mirror Trust Anchor ID uses IANA
@@ -322,7 +326,8 @@ mod tests {
         assert!(doc.uses_documentation_pen());
         assert!(doc.validate_pen_policy(false, false).is_ok());
         assert_eq!(
-            doc.validate_pen_policy(true, false).expect_err("disallowed"),
+            doc.validate_pen_policy(true, false)
+                .expect_err("disallowed"),
             IdentityError::DocumentationPenDisallowed
         );
         assert!(doc.validate_pen_policy(true, true).is_ok());

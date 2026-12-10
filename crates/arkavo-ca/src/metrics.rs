@@ -62,9 +62,16 @@ impl CaMetrics {
     pub fn render_prometheus(&self, gauges: GaugeSnapshot) -> String {
         let mut out = String::with_capacity(1024);
 
-        out.push_str("# HELP ca_policy_rejected_total Total issuance requests rejected by CA policy.\n");
+        out.push_str(
+            "# HELP ca_policy_rejected_total Total issuance requests rejected by CA policy.\n",
+        );
         out.push_str("# TYPE ca_policy_rejected_total counter\n");
-        write_labeled_counters(&mut out, "ca_policy_rejected_total", "reason", &self.policy_rejected);
+        write_labeled_counters(
+            &mut out,
+            "ca_policy_rejected_total",
+            "reason",
+            &self.policy_rejected,
+        );
 
         out.push_str("# HELP ca_envelope_rejected_total Total restricted API requests rejected at COSE envelope verification.\n");
         out.push_str("# TYPE ca_envelope_rejected_total counter\n");
@@ -75,9 +82,16 @@ impl CaMetrics {
             &self.envelope_rejected,
         );
 
-        out.push_str("# HELP mirror_rejected_total Total mirror publish or landmark upload rejections.\n");
+        out.push_str(
+            "# HELP mirror_rejected_total Total mirror publish or landmark upload rejections.\n",
+        );
         out.push_str("# TYPE mirror_rejected_total counter\n");
-        write_labeled_counters(&mut out, "mirror_rejected_total", "status", &self.mirror_rejected);
+        write_labeled_counters(
+            &mut out,
+            "mirror_rejected_total",
+            "status",
+            &self.mirror_rejected,
+        );
 
         out.push_str("# HELP ca_issuance_logged_age_seconds Age in seconds of the oldest un-issued logged row.\n");
         out.push_str("# TYPE ca_issuance_logged_age_seconds gauge\n");
@@ -87,13 +101,19 @@ impl CaMetrics {
             gauges.issuance_logged_age_seconds
         );
 
-        out.push_str("# HELP ca_log_size Number of committed entries in the authoritative issuance log.\n");
+        out.push_str(
+            "# HELP ca_log_size Number of committed entries in the authoritative issuance log.\n",
+        );
         out.push_str("# TYPE ca_log_size gauge\n");
         let _ = writeln!(out, "ca_log_size {}", gauges.log_size);
 
         out.push_str("# HELP ca_mirror_cosigned_size Tree size most recently confirmed cosigned by the mirror.\n");
         out.push_str("# TYPE ca_mirror_cosigned_size gauge\n");
-        let _ = writeln!(out, "ca_mirror_cosigned_size {}", gauges.mirror_cosigned_size);
+        let _ = writeln!(
+            out,
+            "ca_mirror_cosigned_size {}",
+            gauges.mirror_cosigned_size
+        );
 
         out.push_str("# HELP ca_active_landmarks Number of currently unexpired landmarks.\n");
         out.push_str("# TYPE ca_active_landmarks gauge\n");

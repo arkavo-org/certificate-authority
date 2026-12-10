@@ -268,11 +268,13 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                     ));
                 }
             };
-            let kms_wrap = kms_wrap_command.as_deref().map(|program| KmsWrapCommandConfig {
-                program,
-                args: &kms_wrap_arg,
-                base64_output: kms_base64_output,
-            });
+            let kms_wrap = kms_wrap_command
+                .as_deref()
+                .map(|program| KmsWrapCommandConfig {
+                    program,
+                    args: &kms_wrap_arg,
+                    base64_output: kms_base64_output,
+                });
             let key_id = seal_key_with_kms(
                 signer_role,
                 &key_in,

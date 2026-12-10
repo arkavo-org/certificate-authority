@@ -316,7 +316,9 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         args.ca_cosigner_passphrase_file.as_ref(),
         args.ca_cosigner_kek_file.as_ref(),
     )?
-    .ok_or(StartupError::Message("ca-cosigner configuration is required"))?;
+    .ok_or(StartupError::Message(
+        "ca-cosigner configuration is required",
+    ))?;
 
     let bundle_signer = resolve_signer_config(
         false,
@@ -528,9 +530,8 @@ fn resolve_signer_config(
         Some(b) => b,
         None => {
             let has_pkcs11 = file_pkcs11.is_some();
-            let has_envelope = file_envelope.is_some()
-                || cli_passphrase_file.is_some()
-                || cli_kek_file.is_some();
+            let has_envelope =
+                file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some();
             if has_pkcs11 && has_envelope {
                 return Err(StartupError::Message(
                     "signer cannot configure both pkcs11 and kms-envelope backends",
@@ -575,10 +576,7 @@ fn resolve_signer_config(
             }))
         }
         SignerBackend::Pkcs11 => {
-            if file_envelope.is_some()
-                || cli_passphrase_file.is_some()
-                || cli_kek_file.is_some()
-            {
+            if file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some() {
                 return Err(StartupError::Message(
                     "pkcs11 signer backend conflicts with kms-envelope configuration",
                 ));
@@ -630,9 +628,7 @@ fn parse_dcv_methods(raw: Option<&[String]>) -> Result<Vec<ValidationMethod>, St
         return Ok(ValidationMethod::ALL.to_vec());
     };
     if list.is_empty() {
-        return Err(StartupError::Message(
-            "allow-dcv-method must not be empty",
-        ));
+        return Err(StartupError::Message("allow-dcv-method must not be empty"));
     }
     let mut parsed = Vec::with_capacity(list.len());
     for item in list {
@@ -651,7 +647,9 @@ fn parse_profiles(raw: Option<&[String]>) -> Result<Vec<Profile>, StartupError> 
         return Ok(vec![Profile::MtcTlsServer]);
     };
     if list.is_empty() {
-        return Err(StartupError::Message("RA client profiles must not be empty"));
+        return Err(StartupError::Message(
+            "RA client profiles must not be empty",
+        ));
     }
     let mut parsed = Vec::with_capacity(list.len());
     for item in list {
@@ -923,8 +921,8 @@ async fn main() -> Result<(), StartupError> {
     let drain_timeout = cfg.shutdown_timeout;
     let restricted_tls = Arc::new(restricted_tls);
     let public_tls = Arc::new(public_tls);
-    let landmark_interval = (cfg.landmark_interval_secs > 0)
-        .then(|| Duration::from_secs(cfg.landmark_interval_secs));
+    let landmark_interval =
+        (cfg.landmark_interval_secs > 0).then(|| Duration::from_secs(cfg.landmark_interval_secs));
 
     let (mirror_thread, mirror_done_rx) = match mirror_config {
         Some((mirror_client, _)) => {
@@ -1143,8 +1141,7 @@ async fn main() -> Result<(), StartupError> {
     // Signal all listeners and the mirror publisher to stop accepting new work and drain
     // concurrently against a single bounded deadline.
     let _ = shutdown_tx.send(true);
-    let drain_deadline =
-        tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
 
     let restricted_drain = async {
         if !restricted_done
@@ -1205,13 +1202,24 @@ async fn main() -> Result<(), StartupError> {
     }
 
     if mirror_stopped {
-        if let Err(err) = state.shutdown().await {
-            tracing::error!(error = %err, "ca.shutdown.wal_checkpoint_failed");
-            if fatal_error.is_none() {
-                fatal_error = Some(err.into());
+        match tokio::time::timeout(drain_timeout, state.shutdown()).await {
+            Ok(Ok(())) => {
+                tracing::info!("ca.shutdown.complete");
             }
-        } else {
-            tracing::info!("ca.shutdown.complete");
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "ca.shutdown.wal_checkpoint_failed");
+                if fatal_error.is_none() {
+                    fatal_error = Some(err.into());
+                }
+            }
+            Err(_) => {
+                tracing::error!("ca.shutdown.wal_checkpoint_timed_out");
+                if fatal_error.is_none() {
+                    fatal_error = Some(StartupError::Message(
+                        "graceful shutdown timed out waiting for SQLite WAL checkpoint",
+                    ));
+                }
+            }
         }
     }
 
@@ -1613,8 +1621,7 @@ passphrase_file = "/run/secrets/pass"
 
         // Software backend with [ca_cosigner_envelope] fails closed.
         let sw_conflict_args =
-            Args::try_parse_from(["arkavo-ca", "--ca-cosigner-backend", "software"])
-                .expect("args");
+            Args::try_parse_from(["arkavo-ca", "--ca-cosigner-backend", "software"]).expect("args");
         assert!(resolve_config(&sw_conflict_args, &env_cfg).is_err());
     }
 

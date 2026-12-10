@@ -49,7 +49,7 @@ Served on an isolated Tokio runtime so public traffic cannot starve restricted i
 | `GET` | `/trust` | JSON index of public trust and landmark URLs. |
 | `GET` | `/trust/bundle.json` | Version-1 MTC trust bundle (`ca_certificate_pem`, cosigners, quorum policy, PLANTS-09 §7.5 `revoked_ranges`). |
 | `GET` | `/trust/bundle.cose` | ML-DSA-87 `COSE_Sign1`-signed trust bundle (external AAD `arkavo-mtc-trust-bundle-v1`, monotonic `sequence`, `issued_at`/`expires_at`). Returns `404` when `--bundle-signer` is not configured. |
-| `GET` | `/trust/mtc-ca-1001.pem` | RFC 9925 unsigned MTC CA certificate (`id-alg-unsigned`, zero-length `signatureValue`). |
+| `GET` | `/trust/ca.pem` | RFC 9925 unsigned MTC CA certificate (`id-alg-unsigned`, zero-length `signatureValue`). Also served at `/trust/mtc-ca-1001.pem` when using the default `32473.1001` dev identity. |
 | `GET` | `/trust/landmarks` | Live `c2sp.org/mtc-tlog@v0.2.0` `/landmarks` document (`text/plain; charset=utf-8`). |
 | `GET` | `/trust/landmarks.cose` | ML-DSA-87 `COSE_Sign1` envelope over exact `mtc-tlog` bytes (protected `content_type = "text/plain"`, external AAD `arkavo-mtc-landmarks-v1\n` \|\| `log_origin`). Returns `404` when `--bundle-signer` is not configured. |
 | `GET` | `/mtc/ca/<ca-id>/<log-number>/landmarks` | Alias serving the live `mtc-tlog@v0.2.0` `/landmarks` document at the canonical log path derived from `--ca-trust-anchor-id` and `--log-number`. |
@@ -126,7 +126,7 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 | `--landmark-interval-secs <SECS>` | `3600` | Periodic landmark allocation cadence in seconds (`0` disables automatic allocation). |
 | `--max-active-landmarks <COUNT>` | `220` | Active and rolling 7-day landmark cap (`1..=220`, CQRP §2.6.2). |
 | `--allow-short-landmark-interval` | `false` | Opt-in for testbeds where `landmark-interval-secs * max-active-landmarks < 7 days`. |
-| `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. |
+| `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` (dev `.test` + `32473` only) | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. Required for non-documentation PENs or non-`.test` namespaces. |
 | `--ca-not-before <UNIX>` / `--ca-not-after <UNIX>` | `2026-01-01` .. `2036-01-01` | Optional CA anchor validity bounds (must be paired). |
 | `--restricted-listen <ADDR>` | `127.0.0.1:8445` | Restricted mTLS API listen address. |
 | `--public-listen <ADDR>` | `127.0.0.1:8443` | Public trust/landmarks listen address. |
@@ -155,6 +155,16 @@ cargo test --workspace --exclude mtc-testbed --offline --locked
 
 # Run strict clippy checks across all targets
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+
+# Bootstrap keys, internal PKI, sealed envelopes, and offline wiring checks
+arkavo-mtc-ctl init-internal-pki --out-dir ./pki
+arkavo-mtc-ctl issue-service-cert --ca-cert ./pki/server-root.pem --ca-key ./pki/server-root.key \
+  --role server --cn ca-restricted --san-ip 127.0.0.1 --cert-out ./certs/restricted.pem --key-out ./certs/restricted.key
+arkavo-mtc-ctl keygen --role ca-cosigner --private-out ./keys/ca-cosigner.pem --public-out ./keys/ca-cosigner.spki.pem
+# Seal a key with passphrase, local 32-byte raw/base64 KEK, or external --kms-wrap-command
+arkavo-mtc-ctl seal-key --role ca-cosigner --key-in ./keys/ca-cosigner.pem \
+  --envelope-out ./keys/ca-cosigner.sealed.json --passphrase-file /run/secrets/pass
+arkavo-mtc-ctl verify-wiring --ca-config ./ca.toml
 
 # Security & dependency policy checks
 cargo audit

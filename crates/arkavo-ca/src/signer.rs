@@ -148,7 +148,10 @@ pub enum SignerConfig {
 ///
 /// Fails closed if backend configuration is ambiguous/missing, permissions are
 /// invalid, or the key cannot be opened for `role`.
-pub fn open_signer(role: SignerRole, config: &SignerConfig) -> Result<Arc<dyn Signer>, SignerError> {
+pub fn open_signer(
+    role: SignerRole,
+    config: &SignerConfig,
+) -> Result<Arc<dyn Signer>, SignerError> {
     match config {
         SignerConfig::Software { path } => {
             Ok(Arc::new(SoftwareSigner::open(role, path)?) as Arc<dyn Signer>)

@@ -217,10 +217,8 @@ impl CaFileConfig {
 
     /// Reads and parses a TOML configuration file from disk.
     ///
-    /// Opens with `O_NOFOLLOW` on Unix to avoid symlink TOCTOU, refuses
-    /// non-regular files and world-writable files, and refuses group-writable
-    /// files when the config specifies external executable/module paths
-    /// (`kms_command` or PKCS#11 `module_path`).
+    /// Opens with `O_NOFOLLOW` on Unix to avoid symlink TOCTOU, and refuses
+    /// non-regular files as well as group- or world-writable config files.
     ///
     /// # Errors
     ///
@@ -243,24 +241,27 @@ impl CaFileConfig {
             source,
         })?;
         if !meta.is_file() {
-            return Err(ConfigError::Permissions("config path must be a regular file"));
+            return Err(ConfigError::Permissions(
+                "config path must be a regular file",
+            ));
         }
         #[cfg(unix)]
-        let file_mode = {
+        {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o002 != 0 {
+            if mode & 0o022 != 0 {
                 return Err(ConfigError::Permissions(
-                    "config file must not be world-writable",
+                    "config file must not be group- or world-writable",
                 ));
             }
-            mode
-        };
+        }
         if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
             return Err(ConfigError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(
-            usize::try_from(meta.len()).unwrap_or(MAX_CONFIG_FILE_BYTES).min(MAX_CONFIG_FILE_BYTES),
+            usize::try_from(meta.len())
+                .unwrap_or(MAX_CONFIG_FILE_BYTES)
+                .min(MAX_CONFIG_FILE_BYTES),
         );
         file.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
@@ -275,26 +276,7 @@ impl CaFileConfig {
             path: path.display().to_string(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
-        let cfg = Self::from_toml_str(&text)?;
-        #[cfg(unix)]
-        {
-            let has_exec_path = cfg.ca_cosigner_pkcs11.is_some()
-                || cfg.bundle_signer_pkcs11.is_some()
-                || cfg
-                    .ca_cosigner_envelope
-                    .as_ref()
-                    .is_some_and(|e| e.kms_command.is_some())
-                || cfg
-                    .bundle_signer_envelope
-                    .as_ref()
-                    .is_some_and(|e| e.kms_command.is_some());
-            if has_exec_path && (file_mode & 0o020 != 0) {
-                return Err(ConfigError::Permissions(
-                    "config file with kms_command or pkcs11 module_path must not be group-writable",
-                ));
-            }
-        }
-        Ok(cfg)
+        Self::from_toml_str(&text)
     }
 }
 
@@ -384,7 +366,8 @@ extra_unknown = 123
         // 1. World-writable config refused.
         let world_cfg = dir.path().join("world.toml");
         std::fs::write(&world_cfg, "log_number = 1\n").expect("write");
-        std::fs::set_permissions(&world_cfg, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        std::fs::set_permissions(&world_cfg, std::fs::Permissions::from_mode(0o666))
+            .expect("chmod");
         assert!(matches!(
             CaFileConfig::load(&world_cfg),
             Err(ConfigError::Permissions(_))

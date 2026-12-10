@@ -398,9 +398,13 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     // Log operator backed by EnvelopeSealedSigner (passphrase-PBKDF2, zeroized memory).
     let op_raw = MlDsaKey::generate(MlDsaLevel::L87).expect("operator key");
     let op_pub = op_raw.public_key().clone();
-    let op_env =
-        seal_key_with_passphrase(SignerRole::LogOperator, &op_raw, b"hsm-ceremony-passphrase", 100_000)
-            .expect("seal");
+    let op_env = seal_key_with_passphrase(
+        SignerRole::LogOperator,
+        &op_raw,
+        b"hsm-ceremony-passphrase",
+        100_000,
+    )
+    .expect("seal");
     let env_path = dir.path().join("operator.sealed.json");
     let pass_path = dir.path().join("operator.pass");
     write_envelope_file(&env_path, &op_env).expect("write env");
@@ -448,11 +452,9 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     let mirror_tls = Arc::new(
         pqtls::server_config(
             pqtls::certs_from_pem(&leaf_pem).expect("certs"),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(
-                    pem_decode(&leaf_key_pem, "PRIVATE KEY").expect("key"),
-                ),
-            ),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                pem_decode(&leaf_key_pem, "PRIVATE KEY").expect("key"),
+            )),
             None,
         )
         .expect("server tls"),
@@ -594,8 +596,14 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     let parsed_cert = SubscriberCertificate::from_der(&standalone_der).expect("parse cert");
     assert_eq!(parsed_cert.log_number, 2);
     assert_eq!(parsed_cert.issuer.dotted(), "54321.1001");
-    assert_eq!(parsed_cert.proof.signatures[0].cosigner_id.dotted(), "54321.1001");
-    assert_eq!(parsed_cert.proof.signatures[1].cosigner_id.dotted(), "54321.1002");
+    assert_eq!(
+        parsed_cert.proof.signatures[0].cosigner_id.dotted(),
+        "54321.1001"
+    );
+    assert_eq!(
+        parsed_cert.proof.signatures[1].cosigner_id.dotted(),
+        "54321.1002"
+    );
 
     let landmark_der = pem_decode(&landmark_pem, "CERTIFICATE").expect("landmark der");
     let parsed_lm = SubscriberCertificate::from_der(&landmark_der).expect("parse lm");
@@ -621,7 +629,11 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         Vec::new(),
     )
     .await;
-    assert_eq!(st, StatusCode::NOT_FOUND, "non-default CA ID must not expose legacy /trust/mtc-ca-1001.pem");
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "non-default CA ID must not expose legacy /trust/mtc-ca-1001.pem"
+    );
     let _ = old_ca_pem_status_bytes;
     let (st, ca_pem_bytes) = oneshot_req(
         public_router(ca.clone()),
@@ -632,31 +644,31 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, trust_idx_bytes) = oneshot_req(
-        public_router(ca.clone()),
-        "GET",
-        "/trust",
-        None,
-        Vec::new(),
-    )
-    .await;
+    let (st, trust_idx_bytes) =
+        oneshot_req(public_router(ca.clone()), "GET", "/trust", None, Vec::new()).await;
     assert_eq!(st, StatusCode::OK);
     let trust_idx: serde_json::Value = serde_json::from_slice(&trust_idx_bytes).expect("trust idx");
-    assert_eq!(trust_idx["ca_certificate_url"], "https://127.0.0.1:8443/trust/ca.pem");
+    assert_eq!(
+        trust_idx["ca_certificate_url"],
+        "https://127.0.0.1:8443/trust/ca.pem"
+    );
     let ca_cert = CaCertificate::from_der(
-        &pem_decode(std::str::from_utf8(&ca_pem_bytes).expect("utf8"), "CERTIFICATE").expect("pem"),
+        &pem_decode(
+            std::str::from_utf8(&ca_pem_bytes).expect("utf8"),
+            "CERTIFICATE",
+        )
+        .expect("pem"),
     )
     .expect("ca cert");
     assert_eq!(ca_cert.id.dotted(), "54321.1001");
-    assert_eq!(ca_cert.prefix_urls, vec![format!("{mirror_url}/mtc/ca/54321.1001")]);
+    assert_eq!(
+        ca_cert.prefix_urls,
+        vec![format!("{mirror_url}/mtc/ca/54321.1001")]
+    );
 
-    let verifier = MtcServerVerifier::from_signed_bundle(
-        &bundle_cose,
-        &op_pub.spki_der(),
-        1,
-        UnixTime::now(),
-    )
-    .expect("mtc-rustls verifier accepts custom PEN + envelope-signed bundle");
+    let verifier =
+        MtcServerVerifier::from_signed_bundle(&bundle_cose, &op_pub.spki_der(), 1, UnixTime::now())
+            .expect("mtc-rustls verifier accepts custom PEN + envelope-signed bundle");
     let cert_der = rustls::pki_types::CertificateDer::from(standalone_der);
     let server_name = rustls::pki_types::ServerName::try_from("prod.example.test").expect("sni");
     rustls::client::danger::ServerCertVerifier::verify_server_cert(
@@ -670,11 +682,19 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     .expect("mtc-rustls verifies PKCS#11 cosigned MTC under non-32473 PEN");
 
     // Also verify /healthz, /readyz, and /metrics on admin_router!
-    let (st, health_bytes) = oneshot_req(admin_router(ca.clone()), "GET", "/healthz", None, Vec::new()).await;
+    let (st, health_bytes) = oneshot_req(
+        admin_router(ca.clone()),
+        "GET",
+        "/healthz",
+        None,
+        Vec::new(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&health_bytes).contains("\"ok\""));
 
-    let (st, ready_bytes) = oneshot_req(admin_router(ca.clone()), "GET", "/readyz", None, Vec::new()).await;
+    let (st, ready_bytes) =
+        oneshot_req(admin_router(ca.clone()), "GET", "/readyz", None, Vec::new()).await;
     assert_eq!(st, StatusCode::OK);
     let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).expect("ready json");
     assert_eq!(ready["ready"], true);
@@ -682,7 +702,14 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     assert_eq!(ready["mirror_cosigned_size"], 1);
     assert_eq!(ready["mirror_lag"], 0);
 
-    let (st, metrics_bytes) = oneshot_req(admin_router(ca.clone()), "GET", "/metrics", None, Vec::new()).await;
+    let (st, metrics_bytes) = oneshot_req(
+        admin_router(ca.clone()),
+        "GET",
+        "/metrics",
+        None,
+        Vec::new(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let metrics_text = String::from_utf8(metrics_bytes).expect("metrics utf8");
     assert!(metrics_text.contains("ca_envelope_rejected_total{reason=\"audience\"} 1"));
@@ -708,7 +735,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         .expect("cosigner")
         .write_pem_file(&cosigner_path)
         .expect("write");
-    let signer = Arc::new(SoftwareSigner::open(SignerRole::CaCosigner, &cosigner_path).expect("open"));
+    let signer =
+        Arc::new(SoftwareSigner::open(SignerRole::CaCosigner, &cosigner_path).expect("open"));
     let mirror = MlDsaKey::generate(MlDsaLevel::L44)
         .expect("mirror")
         .public_key()
@@ -782,7 +810,9 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
     });
     assert!(matches!(
         doc_pen_err,
-        Err(CaHttpError::Identity(IdentityError::DocumentationPenDisallowed))
+        Err(CaHttpError::Identity(
+            IdentityError::DocumentationPenDisallowed
+        ))
     ));
 
     // Configure CAA resolver permitting ONLY app.arkavo.net, forbidding denied.arkavo.net.
@@ -1018,7 +1048,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
     assert_eq!(st, StatusCode::OK);
 
     // 7. Because max_mirror_lag = 0 and 3 entries are un-mirrored, /readyz returns 503!
-    let (st, ready_bytes) = oneshot_req(admin_router(ca.clone()), "GET", "/readyz", None, Vec::new()).await;
+    let (st, ready_bytes) =
+        oneshot_req(admin_router(ca.clone()), "GET", "/readyz", None, Vec::new()).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).expect("ready");
     assert_eq!(ready["ready"], false);
@@ -1026,7 +1057,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
     assert_eq!(ready["mirror_lag"], 3);
 
     // Check policy rejection counters in /metrics.
-    let (st, metrics_bytes) = oneshot_req(admin_router(ca), "GET", "/metrics", None, Vec::new()).await;
+    let (st, metrics_bytes) =
+        oneshot_req(admin_router(ca), "GET", "/metrics", None, Vec::new()).await;
     assert_eq!(st, StatusCode::OK);
     let metrics = String::from_utf8(metrics_bytes).expect("metrics");
     assert!(metrics.contains("ca_policy_rejected_total{reason=\"caa-forbidden\"} 1"));
@@ -1065,28 +1097,44 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
             self.0.sign_pure_ml_dsa(msg)
         }
     }
-    let pkcs11 = Pkcs11Signer::from_session(SignerRole::CaCosigner, Box::new(SharedMock(Arc::clone(&session))))
-        .expect("open");
+    let pkcs11 = Pkcs11Signer::from_session(
+        SignerRole::CaCosigner,
+        Box::new(SharedMock(Arc::clone(&session))),
+    )
+    .expect("open");
     let ok_sig = pkcs11.sign(b"hello").expect("sign");
-    pkcs11.public_key().verify(b"hello", &ok_sig).expect("verify");
+    pkcs11
+        .public_key()
+        .verify(b"hello", &ok_sig)
+        .expect("verify");
 
     session.set_fail_sign(true);
-    assert!(matches!(pkcs11.sign(b"hello"), Err(SignerError::Backend(_))));
+    assert!(matches!(
+        pkcs11.sign(b"hello"),
+        Err(SignerError::Backend(_))
+    ));
     session.set_fail_sign(false);
 
     session.set_truncate_sig(true);
-    assert!(matches!(pkcs11.sign(b"hello"), Err(SignerError::SignatureLength)));
+    assert!(matches!(
+        pkcs11.sign(b"hello"),
+        Err(SignerError::SignatureLength)
+    ));
     session.set_truncate_sig(false);
 
     session.set_corrupt_sig(true);
-    assert!(matches!(pkcs11.sign(b"hello"), Err(SignerError::Backend(_))));
+    assert!(matches!(
+        pkcs11.sign(b"hello"),
+        Err(SignerError::Backend(_))
+    ));
     session.set_corrupt_sig(false);
 
     // 3. Envelope-sealed key with FileKekUnwrapper + role-swap / tamper / wrong-KEK refusals.
     let key44 = MlDsaKey::generate(MlDsaLevel::L44).expect("l44");
     let kek = [0x42u8; 32];
     let dek = [0x99u8; 32];
-    let wrapped_dek = wrap_dek_with_kek(&kek, "arn:aws:kms:us-east-1:0000:key/test", &dek).expect("wrap");
+    let wrapped_dek =
+        wrap_dek_with_kek(&kek, "arn:aws:kms:us-east-1:0000:key/test", &dek).expect("wrap");
     let env = seal_key_with_kms_dek(
         SignerRole::CaCosigner,
         &key44,
@@ -1106,7 +1154,10 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
         EnvelopeSealedSigner::open_with_unwrapper(SignerRole::CaCosigner, &env_path, &unwrapper)
             .expect("unseal");
     let sig = sealed_signer.sign(b"kms-sealed").expect("sign");
-    sealed_signer.public_key().verify(b"kms-sealed", &sig).expect("verify");
+    sealed_signer
+        .public_key()
+        .verify(b"kms-sealed", &sig)
+        .expect("verify");
 
     // Wrong role fails closed.
     assert!(
@@ -1118,8 +1169,12 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
     write_private_file(&bad_kek_path, &[0x11u8; 32]).expect("write bad kek");
     let bad_unwrapper = FileKekUnwrapper::new(bad_kek_path);
     assert!(
-        EnvelopeSealedSigner::open_with_unwrapper(SignerRole::CaCosigner, &env_path, &bad_unwrapper)
-            .is_err()
+        EnvelopeSealedSigner::open_with_unwrapper(
+            SignerRole::CaCosigner,
+            &env_path,
+            &bad_unwrapper
+        )
+        .is_err()
     );
     // Wrong passphrase fails closed.
     let pass_env = seal_key_with_passphrase(
@@ -1299,10 +1354,7 @@ private_namespace = true
     assert!(ready, "admin /healthz did not become ready");
 
     // Check /readyz and /metrics over live HTTP.
-    for (path, needle) in [
-        ("/readyz", "\"ready\":true"),
-        ("/metrics", "ca_log_size 0"),
-    ] {
+    for (path, needle) in [("/readyz", "\"ready\":true"), ("/metrics", "ca_log_size 0")] {
         let mut stream = tokio::net::TcpStream::connect(&admin_addr)
             .await
             .expect("connect");
@@ -1340,7 +1392,10 @@ private_namespace = true
     let wal_path = dir.path().join("index.sqlite-wal");
     if wal_path.exists() {
         let wal_len = std::fs::metadata(&wal_path).expect("wal meta").len();
-        assert_eq!(wal_len, 0, "SQLite WAL should be checkpointed and truncated");
+        assert_eq!(
+            wal_len, 0,
+            "SQLite WAL should be checkpointed and truncated"
+        );
     }
     let reopened_signer = SoftwareSigner::open(SignerRole::CaCosigner, &cosigner_path).expect("sw");
     let reopened = arkavo_ca::Issuer::open_with_identity(
@@ -1427,16 +1482,46 @@ async fn live_ca_sigterm_cancels_stalled_mirror_request_within_bounded_timeout()
 
     let dir = tempfile::tempdir().expect("tempdir");
     let (mirror_root_pem, mirror_leaf_pem, mirror_leaf_key_pem) = self_signed_tls_server();
-    let (_r1, restricted_cert_pem, restricted_key_pem) = self_signed_tls_server();
+    let (restricted_root_pem, restricted_cert_pem, restricted_key_pem) = self_signed_tls_server();
     let (_r2, public_cert_pem, public_key_pem) = self_signed_tls_server();
-    let (client_root_pem, _, _) = self_signed_tls_server();
+
+    // Create a client-auth root + client leaf so we can submit a real PQ-mTLS POST /v1/issue.
+    let client_root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("client root key");
+    let mut client_root_params = CertificateParams::default();
+    client_root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    client_root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    client_root_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-client-root");
+    let client_root_cert = client_root_params
+        .self_signed(&client_root_key)
+        .expect("client root cert");
+    let client_root_pem = client_root_cert.pem();
+    let client_root_issuer = RcgenIssuer::new(client_root_params, client_root_key);
+    let client_leaf_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("client leaf key");
+    let mut client_leaf_params = CertificateParams::default();
+    client_leaf_params.is_ca = IsCa::NoCa;
+    client_leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    client_leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    client_leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-ra-client");
+    let client_leaf_cert = client_leaf_params
+        .signed_by(&client_leaf_key, &client_root_issuer)
+        .expect("client leaf cert");
+    let client_leaf_pem = client_leaf_cert.pem();
+    let client_leaf_key_pem = client_leaf_key.serialize_pem();
 
     // Start a deliberately stalling HTTPS mirror: accepts requests and hangs for 60 seconds.
     let stall_hit = Arc::new(tokio::sync::Notify::new());
+    let stall_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stall_hit_clone = Arc::clone(&stall_hit);
+    let stall_reached_clone = Arc::clone(&stall_reached);
     let stalled_router = Router::new().fallback(move || {
         let notify = Arc::clone(&stall_hit_clone);
+        let reached = Arc::clone(&stall_reached_clone);
         async move {
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
             notify.notify_waiters();
             tokio::time::sleep(Duration::from_secs(60)).await;
             StatusCode::OK
@@ -1447,11 +1532,9 @@ async fn live_ca_sigterm_cancels_stalled_mirror_request_within_bounded_timeout()
     let mirror_tls = Arc::new(
         pqtls::server_config(
             pqtls::certs_from_pem(&mirror_leaf_pem).expect("certs"),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(
-                    pem_decode(&mirror_leaf_key_pem, "PRIVATE KEY").expect("key"),
-                ),
-            ),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                pem_decode(&mirror_leaf_key_pem, "PRIVATE KEY").expect("key"),
+            )),
             None,
         )
         .expect("mirror tls"),
@@ -1576,9 +1659,65 @@ private_namespace = true
     }
     assert!(ready, "admin listener did not come up");
 
-    // Wait briefly so the mirror loop has an active in-flight HTTP call (if any entries)
-    // or is mid-publish/sleep. Even on empty log, publish_with_client talks to mirror for checkpoint.
-    let _ = tokio::time::timeout(Duration::from_secs(2), stall_hit.notified()).await;
+    // Issue one real certificate over PQ-mTLS so the log becomes non-empty and the mirror
+    // publisher actively enters an in-flight HTTPS request against the 60s stalled mirror.
+    let roots = pqtls::root_store(&pqtls::certs_from_pem(&restricted_root_pem).expect("roots"))
+        .expect("root store");
+    let client_chain = pqtls::certs_from_pem(&client_leaf_pem).expect("client cert");
+    let client_key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pem_decode(&client_leaf_key_pem, "PRIVATE KEY").expect("client key"),
+        ));
+    let tls_cfg = Arc::new(
+        pqtls::client_config(roots, Some((client_chain, client_key))).expect("client tls"),
+    );
+    let now = now_secs();
+    let (req_body, _) = issue_req("stall-test-1", "svc.corp.internal", "dns-01", now);
+    let cose = sign_request_with_kid(
+        &ra_key,
+        "ra-stall",
+        "ra-stall",
+        "oid/1.3.6.1.4.1.54321.1001",
+        Operation::Issue,
+        &req_body,
+        now,
+    )
+    .expect("sign cose");
+    let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{restricted_port}"))
+        .await
+        .expect("tcp");
+    let mut tls = tokio_rustls::TlsConnector::from(tls_cfg)
+        .connect(
+            rustls::pki_types::ServerName::try_from("127.0.0.1").expect("sni"),
+            tcp,
+        )
+        .await
+        .expect("pq-mtls");
+    let hdr = format!(
+        "POST /v1/issue HTTP/1.1\r\nHost: 127.0.0.1:{restricted_port}\r\nContent-Type: {COSE_SIGN1_MEDIA_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        cose.len()
+    );
+    tls.write_all(hdr.as_bytes()).await.expect("write hdr");
+    tls.write_all(&cose).await.expect("write body");
+    tls.flush().await.expect("flush");
+    let mut raw_resp = Vec::new();
+    tls.read_to_end(&mut raw_resp).await.expect("read resp");
+    assert!(
+        String::from_utf8_lossy(&raw_resp).contains("202 Accepted"),
+        "issue failed: {}",
+        String::from_utf8_lossy(&raw_resp)
+    );
+
+    // Assert the mirror publisher actually reached and blocked on the stalled mock mirror!
+    if !stall_reached.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::timeout(Duration::from_secs(5), stall_hit.notified())
+            .await
+            .expect("mirror publisher must reach stalled mirror before SIGTERM");
+    }
+    assert!(
+        stall_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "stalled mirror handler must have been entered"
+    );
 
     let started_shutdown = std::time::Instant::now();
     let pid = child.id().to_string();

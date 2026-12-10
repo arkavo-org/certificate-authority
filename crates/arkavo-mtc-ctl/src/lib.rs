@@ -484,7 +484,8 @@ pub fn issue_service_cert(
     let cert_pem = cert.pem();
     let leaf_der = pem_decode(&cert_pem, "CERTIFICATE")?;
     let leaf_x509 = x509_cert::Certificate::from_der(&leaf_der)?;
-    if leaf_x509.tbs_certificate().issuer().to_der()? != ca_x509.tbs_certificate().subject().to_der()?
+    if leaf_x509.tbs_certificate().issuer().to_der()?
+        != ca_x509.tbs_certificate().subject().to_der()?
     {
         return Err(CtlError::Validation(
             "signed leaf issuer DN does not match CA subject DN".to_owned(),
@@ -718,7 +719,15 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
     if let Some(p) = &args.server_root {
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
-        record_role_identity(&mut entries, "server-root", pub_key, p, "--server-root")?;
+        // In the standard bootstrap layout, ca.toml's mirror_root points to the same internal
+        // server-auth root as --server-root. Treat identical SPKIs as the same root identity;
+        // a different server-root remains a distinct entry checked for pairwise uniqueness.
+        let already_as_mirror_root = entries
+            .iter()
+            .any(|(role, existing_pub, _)| role == "mirror-root" && *existing_pub == pub_key);
+        if !already_as_mirror_root {
+            record_role_identity(&mut entries, "server-root", pub_key, p, "--server-root")?;
+        }
     }
     if let Some(p) = &args.client_auth_root {
         let pem = fs::read_to_string(p)?;
@@ -831,7 +840,11 @@ fn collect_from_ca_config(
                     check_private_permissions(kek)?;
                 }
                 let pub_key = load_envelope_pub(&env_cfg.envelope_path, MlDsaLevel::L44)?;
-                entries.push(("ca-cosigner".to_owned(), pub_key, env_cfg.envelope_path.clone()));
+                entries.push((
+                    "ca-cosigner".to_owned(),
+                    pub_key,
+                    env_cfg.envelope_path.clone(),
+                ));
             }
         }
         SignerBackend::Pkcs11 => {
@@ -864,7 +877,11 @@ fn collect_from_ca_config(
                     check_private_permissions(kek)?;
                 }
                 let pub_key = load_envelope_pub(&env_cfg.envelope_path, MlDsaLevel::L87)?;
-                entries.push(("log-operator".to_owned(), pub_key, env_cfg.envelope_path.clone()));
+                entries.push((
+                    "log-operator".to_owned(),
+                    pub_key,
+                    env_cfg.envelope_path.clone(),
+                ));
             }
         }
         Some(SignerBackend::Pkcs11) => {
@@ -892,10 +909,7 @@ fn collect_from_ca_config(
         for (idx, client) in clients.iter().enumerate() {
             let label = format!(
                 "ra-client:{}",
-                client
-                    .kid
-                    .as_deref()
-                    .unwrap_or(&idx.to_string())
+                client.kid.as_deref().unwrap_or(&idx.to_string())
             );
             let pub_key = load_spki_pem(&client.spki, MlDsaLevel::L87, &label)?;
             entries.push((label, pub_key, client.spki.clone()));
@@ -963,8 +977,9 @@ fn ca_params_from_x509(cert: &x509_cert::Certificate) -> Result<CertificateParam
 
     for rdn in cert.tbs_certificate().subject().iter_rdn() {
         for atv in rdn.iter() {
-            let text = std::str::from_utf8(atv.value.value())
-                .map_err(|_| CtlError::Validation("CA subject DN attribute is not UTF-8".to_owned()))?;
+            let text = std::str::from_utf8(atv.value.value()).map_err(|_| {
+                CtlError::Validation("CA subject DN attribute is not UTF-8".to_owned())
+            })?;
             let dn_type = if atv.oid == cn_oid {
                 DnType::CommonName
             } else if atv.oid == org_oid {
@@ -1022,8 +1037,9 @@ fn validate_ca_eku_for_role(
     else {
         return Ok(());
     };
-    let eku = X509ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())
-        .map_err(|_| CtlError::Validation("signing CA has malformed ExtendedKeyUsage".to_owned()))?;
+    let eku = X509ExtendedKeyUsage::from_der(ext.extn_value.as_bytes()).map_err(|_| {
+        CtlError::Validation("signing CA has malformed ExtendedKeyUsage".to_owned())
+    })?;
     let required = match role {
         ServiceCertRole::Server => der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1"),
         ServiceCertRole::Client => der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2"),
@@ -1101,13 +1117,15 @@ fn run_kms_wrap_command(
         .stdout
         .take()
         .ok_or_else(|| CtlError::Validation("KMS wrap command stdout unavailable".to_owned()))?;
-    let reader_handle = std::thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout_pipe
             .by_ref()
             .take((MAX_KMS_WRAP_STDOUT_BYTES + 1) as u64)
-            .read_to_end(&mut buf);
-        res.map(|_| buf)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = stdout_tx.send(res);
     });
     let deadline = Instant::now() + KMS_WRAP_TIMEOUT;
     let status = loop {
@@ -1117,7 +1135,6 @@ fn run_kms_wrap_command(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader_handle.join();
                     return Err(CtlError::Validation(
                         "KMS wrap command timed out".to_owned(),
                     ));
@@ -1126,9 +1143,22 @@ fn run_kms_wrap_command(
             }
         }
     };
-    let stdout = reader_handle
-        .join()
-        .map_err(|_| CtlError::Validation("KMS wrap command reader panicked".to_owned()))??;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50));
+    let stdout = match stdout_rx.recv_timeout(remaining) {
+        Ok(res) => res?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(CtlError::Validation(
+                "KMS wrap command stdout timed out".to_owned(),
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(CtlError::Validation(
+                "KMS wrap command reader disconnected".to_owned(),
+            ));
+        }
+    };
     if !status.success() {
         return Err(CtlError::Validation(
             "KMS wrap command exited with non-zero status".to_owned(),
@@ -1191,8 +1221,9 @@ fn load_spki_pem(
 
 fn load_envelope_pub(path: &Path, expected: MlDsaLevel) -> Result<MlDsaPublicKey, CtlError> {
     let bytes = read_private_file_bytes(path)?;
-    let env: arkavo_ca::SealedKeyEnvelope = serde_json::from_slice(&bytes)
-        .map_err(|_| CtlError::Validation(format!("invalid envelope JSON at {}", path.display())))?;
+    let env: arkavo_ca::SealedKeyEnvelope = serde_json::from_slice(&bytes).map_err(|_| {
+        CtlError::Validation(format!("invalid envelope JSON at {}", path.display()))
+    })?;
     let spki_der = aws_base64_decode(&env.public_key_spki_b64)?;
     let key = MlDsaPublicKey::from_spki_der(&spki_der)?;
     if key.level() != expected {
@@ -1253,7 +1284,9 @@ fn extract_mldsa_seed_from_pkcs8(pkcs8_der: &[u8]) -> Result<Zeroizing<[u8; 32]>
     let mut outer = SliceReader::new(pkcs8_der)?;
     let seq_header = der::Header::decode(&mut outer)?;
     if seq_header.tag() != der::Tag::Sequence {
-        return Err(CtlError::Validation("PKCS#8 outer tag is not SEQUENCE".to_owned()));
+        return Err(CtlError::Validation(
+            "PKCS#8 outer tag is not SEQUENCE".to_owned(),
+        ));
     }
     // version INTEGER
     let _version = outer.decode::<der::asn1::Uint>()?;
