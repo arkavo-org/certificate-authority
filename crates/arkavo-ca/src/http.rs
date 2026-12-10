@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpListener;
@@ -39,9 +39,7 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::log::AllocatedLandmark;
-use crate::mirror::{
-    MirrorClient, encode_landmarks, parse_https_base_url, sign_landmarks_document,
-};
+use crate::mirror::{MirrorClient, parse_https_base_url, sign_landmarks_document};
 use crate::{Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod};
 
 const AUDIENCE: &str = "oid/1.3.6.1.4.1.32473.1001";
@@ -134,9 +132,15 @@ pub struct CaHttp {
     inner: Arc<Inner>,
 }
 
+struct LandmarksCache {
+    history: Vec<AllocatedLandmark>,
+    signed: Option<(String, Vec<u8>)>,
+}
+
 struct Inner {
     issuer: Arc<Mutex<Issuer>>,
     publish_lock: Mutex<()>,
+    landmarks_cache: RwLock<LandmarksCache>,
     signer: Arc<dyn Signer>,
     log_operator: Option<Arc<dyn Signer>>,
     mirror: MlDsaPublicKey,
@@ -222,10 +226,15 @@ impl CaHttp {
             namespace_suffix: ".test".to_owned(),
             allowed_validation_methods,
         };
+        let initial_landmarks = issuer.log().landmarks().to_vec();
         Ok(Self {
             inner: Arc::new(Inner {
                 issuer: Arc::new(Mutex::new(issuer)),
                 publish_lock: Mutex::new(()),
+                landmarks_cache: RwLock::new(LandmarksCache {
+                    history: initial_landmarks,
+                    signed: None,
+                }),
                 signer: config.signer,
                 log_operator: config.bundle_signer,
                 mirror: config.mirror,
@@ -299,11 +308,14 @@ impl CaHttp {
 
     /// Latest allocated landmark number (`0` when no landmarks exist yet).
     pub async fn latest_landmark_number(&self) -> u64 {
-        let issuer = self.inner.issuer.lock().await;
-        issuer
-            .log()
-            .latest_landmark()
-            .map_or(0, |landmark| landmark.number)
+        let Ok(cache) = self.inner.landmarks_cache.read() else {
+            let issuer = self.inner.issuer.lock().await;
+            return issuer
+                .log()
+                .latest_landmark()
+                .map_or(0, |landmark| landmark.number);
+        };
+        cache.history.last().map_or(0, |landmark| landmark.number)
     }
 
     /// `allocated_at` (Unix seconds) of the latest persisted landmark, if any.
@@ -311,11 +323,14 @@ impl CaHttp {
     /// Used to time the landmark cadence from durable state rather than from
     /// process start, so frequent restarts do not postpone allocation.
     pub async fn latest_landmark_allocated_at(&self) -> Option<u64> {
-        let issuer = self.inner.issuer.lock().await;
-        issuer
-            .log()
-            .latest_landmark()
-            .map(|landmark| landmark.allocated_at)
+        let Ok(cache) = self.inner.landmarks_cache.read() else {
+            let issuer = self.inner.issuer.lock().await;
+            return issuer
+                .log()
+                .latest_landmark()
+                .map(|landmark| landmark.allocated_at);
+        };
+        cache.history.last().map(|landmark| landmark.allocated_at)
     }
 
     /// Allocates the next landmark at `now` covering mirror-cosigned entries
@@ -329,7 +344,14 @@ impl CaHttp {
         now: u64,
     ) -> Result<Option<AllocatedLandmark>, IssueError> {
         let mut issuer = self.inner.issuer.lock().await;
-        issuer.allocate_landmark(now)
+        let result = issuer.allocate_landmark(now);
+        if let Ok(Some(allocated)) = result
+            && let Ok(mut cache) = self.inner.landmarks_cache.write()
+        {
+            cache.history.push(allocated);
+            cache.signed = None;
+        }
+        result
     }
 
     /// Allocates the next landmark using the current system clock.
@@ -723,17 +745,32 @@ async fn ca_pem(State(state): State<CaHttp>) -> axum::response::Response {
     pem_response(&state.inner.ca_pem)
 }
 
+fn encode_cached_landmarks(history: &[AllocatedLandmark], now: u64) -> Option<String> {
+    let items: Vec<mtc::Landmark> = history
+        .iter()
+        .copied()
+        .map(AllocatedLandmark::to_landmark)
+        .collect();
+    mtc::LandmarkDocument::from_history(&items, now)
+        .ok()?
+        .encode(now)
+        .ok()
+}
+
 async fn landmarks_text(State(state): State<CaHttp>) -> axum::response::Response {
     let now = match unix_now() {
         Ok(now) => now,
         Err(response) => return response,
     };
-    // Hold the issuer lock only long enough to read landmark history.
+    // Read exclusively from the isolated landmark snapshot cache so public GETs
+    // never contend with restricted issuance on the `issuer` mutex.
     let encoded = {
-        let issuer = state.inner.issuer.lock().await;
-        match encode_landmarks(&issuer, now) {
-            Ok((_, encoded)) => encoded,
-            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+        let Ok(cache) = state.inner.landmarks_cache.read() else {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+        };
+        match encode_cached_landmarks(&cache.history, now) {
+            Some(encoded) => encoded,
+            None => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
         }
     };
     (
@@ -765,18 +802,35 @@ async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response
         Ok(now) => now,
         Err(response) => return response,
     };
-    // Read landmark history under the issuer lock, then sign (ML-DSA-87) after
-    // releasing it so public GETs cannot serialize with restricted issuance.
+    // Serve from the isolated landmark cache without acquiring `issuer`, and
+    // cache the signed COSE_Sign1 envelope keyed by exact encoded document text
+    // so unauthenticated public GETs cannot trigger per-request ML-DSA signing.
     let encoded = {
-        let issuer = state.inner.issuer.lock().await;
-        match encode_landmarks(&issuer, now) {
-            Ok((_, encoded)) => encoded,
-            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+        let Ok(cache) = state.inner.landmarks_cache.read() else {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+        };
+        let Some(encoded) = encode_cached_landmarks(&cache.history, now) else {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
+        };
+        if let Some((cached_text, cached_cose)) = &cache.signed
+            && cached_text == &encoded
+        {
+            return cose_landmarks_response(cached_cose.clone());
         }
+        encoded
     };
     let Ok(cose) = sign_landmarks_document(operator, &encoded) else {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
     };
+    if let Ok(mut cache) = state.inner.landmarks_cache.write()
+        && encode_cached_landmarks(&cache.history, now).as_deref() == Some(encoded.as_str())
+    {
+        cache.signed = Some((encoded, cose.clone()));
+    }
+    cose_landmarks_response(cose)
+}
+
+fn cose_landmarks_response(cose: Vec<u8>) -> axum::response::Response {
     (
         StatusCode::OK,
         [
@@ -1920,6 +1974,31 @@ mod tests {
             arkavo_ca_api::verify_landmarks(&cose_bytes, crate::LOG_ORIGIN, &op_pub)
                 .expect("verify non-empty landmarks cose");
         assert_eq!(verified_bytes, text_bytes);
+
+        // Public /trust/landmarks and /trust/landmarks.cose never acquire the
+        // `issuer` mutex and serve identical cached COSE bytes without re-signing.
+        let _hold_issuer = fixture.app.lock().await;
+        let (status, _, text_while_locked) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/landmarks",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text_while_locked, text_bytes);
+
+        let (status, _, cached_cose) = oneshot(
+            public_router(fixture.app.clone()),
+            "GET",
+            "/trust/landmarks.cose",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached_cose, cose_bytes);
     }
 
     #[tokio::test]

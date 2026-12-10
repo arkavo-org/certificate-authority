@@ -174,6 +174,7 @@ async fn mtc_example_test_enrollment() {
         pki.server_root.display().to_string(),
         "--landmark-interval-secs".to_owned(),
         "2".to_owned(),
+        "--allow-short-landmark-interval".to_owned(),
     ];
     assert_eq!(flag(&ca_args, "--client-auth-root"), client_root_arg);
     assert_eq!(

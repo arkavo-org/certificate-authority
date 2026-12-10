@@ -104,6 +104,7 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 | `--allow-dcv-method <METHOD>` | `http-01`, `dns-01`, `tls-alpn-01` | Repeatable strict DCV method allowlist. |
 | `--landmark-interval-secs <SECS>` | `3600` | Periodic landmark allocation cadence in seconds (`0` disables automatic allocation). |
 | `--max-active-landmarks <COUNT>` | `220` | Active and rolling 7-day landmark cap (`1..=220`, CQRP §2.6.2). |
+| `--allow-short-landmark-interval` | `false` | Opt-in for testbeds where `landmark-interval-secs * max-active-landmarks < 7 days`. |
 | `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. |
 | `--ca-not-before <UNIX>` / `--ca-not-after <UNIX>` | `2026-01-01` .. `2036-01-01` | Optional CA anchor validity bounds (must be paired). |
 | `--restricted-listen <ADDR>` | `127.0.0.1:8445` | Restricted mTLS API listen address. |

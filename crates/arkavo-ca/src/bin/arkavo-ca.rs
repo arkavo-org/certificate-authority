@@ -79,6 +79,9 @@ struct Args {
     /// Maximum active / rolling 7-day landmarks (`1..=220`, CQRP §2.6.2).
     #[arg(long, default_value_t = mtc::CQRP_MAX_ACTIVE_LANDMARKS)]
     max_active_landmarks: usize,
+    /// Permit testbed cadences where `landmark_interval_secs * max_active_landmarks < 7 days`.
+    #[arg(long, default_value_t = false)]
+    allow_short_landmark_interval: bool,
     /// Optional HTTPS log prefix URL embedded in the CA certificate and trust bundle.
     #[arg(long)]
     log_prefix: Option<String>,
@@ -142,6 +145,7 @@ async fn main() -> Result<(), StartupError> {
     // A cadence faster than 7 days / max-active fills the rolling 7-day cap within
     // the week and then stalls allocation until older landmarks age out.
     if args.landmark_interval_secs > 0
+        && !args.allow_short_landmark_interval
         && args
             .landmark_interval_secs
             .saturating_mul(args.max_active_landmarks as u64)
