@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fs_guard::check_open_file_metadata;
+use crate::hwm::HwmCommandConfig;
 use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
@@ -87,6 +89,9 @@ pub struct CaFileConfig {
     /// Explicit opt-in required to run with documentation PEN `32473` outside `.test`.
     #[serde(default)]
     pub allow_documentation_pen: Option<bool>,
+    /// Explicit opt-in required to run with `SignerBackend::Software` outside `.test`.
+    #[serde(default)]
+    pub allow_software_signer_in_production: Option<bool>,
     /// HTTPS CA log prefix URL embedded in the CA certificate and trust bundle.
     #[serde(default)]
     pub log_prefix: Option<String>,
@@ -163,6 +168,26 @@ pub struct CaFileConfig {
     /// Public trust/landmarks listen address (default `127.0.0.1:8443`).
     #[serde(default)]
     pub public_listen: Option<SocketAddr>,
+    /// Disable the in-process public trust/landmarks TLS listener completely so CA Core
+    /// requires zero internet ingress (`public_cert` and `public_key` are not required).
+    #[serde(default)]
+    pub disable_public_listen: Option<bool>,
+    /// Optional HTTPS public trust origin URL used in trust metadata when `disable_public_listen`
+    /// is enabled (defaults to `log_prefix` when omitted).
+    #[serde(default)]
+    pub public_trust_origin: Option<String>,
+    /// Optional directory where signed/public trust artifacts (`bundle.json`, `bundle.cose`,
+    /// `mtc-ca.pem`, `landmarks`, `landmarks.cose`) are atomically exported on startup and
+    /// landmark allocation for external CDN/object-storage/mirror pipelines.
+    #[serde(default)]
+    pub trust_export_dir: Option<PathBuf>,
+    /// Optional HTTPS base URL to push signed/public trust artifacts out of CA Core over PQ-TLS
+    /// (paired with `trust_publish_root`).
+    #[serde(default)]
+    pub trust_publish_url: Option<String>,
+    /// PEM trust root for `trust_publish_url` (paired with `trust_publish_url`).
+    #[serde(default)]
+    pub trust_publish_root: Option<PathBuf>,
     /// Optional loopback/admin plain HTTP listen address exposing `/healthz`, `/readyz`, `/metrics`.
     #[serde(default)]
     pub admin_listen: Option<SocketAddr>,
@@ -188,13 +213,28 @@ pub struct CaFileConfig {
     #[serde(default)]
     pub max_mirror_lag: Option<u64>,
 
-    // --- Mirror ---
+    // --- Mirror & DR High-Water Mark (#24) ---
     /// HTTPS mirror submission base URL (paired with `mirror_root`).
     #[serde(default)]
     pub mirror_url: Option<String>,
     /// PEM trust root for `mirror_url` (paired with `mirror_url`).
     #[serde(default)]
     pub mirror_root: Option<PathBuf>,
+    /// Optional HTTPS mirror monitoring/public prefix URL (e.g., `https://mirror/mtc/ca/<id>/<log>`)
+    /// checked on startup to detect disk rollback against `GET <url>/checkpoint`.
+    #[serde(default)]
+    pub mirror_monitor_url: Option<String>,
+    /// Optional PEM trust root for `mirror_monitor_url` (falls back to `mirror_root` when omitted).
+    #[serde(default)]
+    pub mirror_monitor_root: Option<PathBuf>,
+    /// Optional external file-backed fenced high-water mark path (must reside outside `log_dir`).
+    #[serde(default)]
+    pub hwm_file: Option<PathBuf>,
+    /// Optional external CAS helper command for fenced high-water mark persistence
+    /// (suitable for DynamoDB conditional writes, GCS generation preconditions, Azure Blob
+    /// leases, or etcd transactions).
+    #[serde(default)]
+    pub hwm_command: Option<HwmCommandConfig>,
 
     // --- CAA ---
     /// Issuer domain accepted in RFC 8659 CAA `issue` properties.
@@ -240,21 +280,8 @@ impl CaFileConfig {
             path: path.display().to_string(),
             source,
         })?;
-        if !meta.is_file() {
-            return Err(ConfigError::Permissions(
-                "config path must be a regular file",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o022 != 0 {
-                return Err(ConfigError::Permissions(
-                    "config file must not be group- or world-writable",
-                ));
-            }
-        }
+        check_open_file_metadata(&meta, false, false)
+            .map_err(|err| ConfigError::Permissions(err.message()))?;
         if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
             return Err(ConfigError::TooLarge);
         }
@@ -276,7 +303,29 @@ impl CaFileConfig {
             path: path.display().to_string(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
-        Self::from_toml_str(&text)
+        let parsed = Self::from_toml_str(&text)?;
+        // When external command execution (`kms_command` or `hwm_command`) is configured,
+        // additionally refuse config files writable by the unprivileged CA user so a
+        // compromised CA process cannot rewrite command paths/arguments before restart.
+        if parsed.uses_external_commands() {
+            check_open_file_metadata(&meta, false, true)
+                .map_err(|err| ConfigError::Permissions(err.message()))?;
+        }
+        Ok(parsed)
+    }
+
+    /// Returns `true` if this configuration invokes any external helper command
+    /// (`kms_command` or `hwm_command`).
+    #[must_use]
+    pub fn uses_external_commands(&self) -> bool {
+        self.ca_cosigner_envelope
+            .as_ref()
+            .is_some_and(|env| env.kms_command.is_some())
+            || self
+                .bundle_signer_envelope
+                .as_ref()
+                .is_some_and(|env| env.kms_command.is_some())
+            || self.hwm_command.is_some()
     }
 }
 
@@ -382,7 +431,8 @@ extra_unknown = 123
         symlink(&ok_cfg, &link_cfg).expect("symlink");
         assert!(CaFileConfig::load(&link_cfg).is_err());
 
-        // 3. Group-writable config with kms_command refused; 0640 accepted.
+        // 3. Group-writable and owner-writable (unprivileged user) config with kms_command
+        //    are refused (#25); read-only 0440 is accepted.
         let exec_cfg = dir.path().join("exec.toml");
         std::fs::write(
             &exec_cfg,
@@ -399,6 +449,11 @@ kms_command = "/usr/local/bin/kms-decrypt"
             Err(ConfigError::Permissions(_))
         ));
         std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert!(matches!(
+            CaFileConfig::load(&exec_cfg),
+            Err(ConfigError::Permissions(_))
+        ));
+        std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o440)).expect("chmod");
         assert!(CaFileConfig::load(&exec_cfg).is_ok());
     }
 }

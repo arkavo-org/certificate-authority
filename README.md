@@ -21,7 +21,7 @@ MTC-only post-quantum Certificate Authority workspace implementing [`draft-ietf-
 
 - **What `arkavo-ca` owns:**
   - Role-bound non-exporting `Signer` handles (`SignerRole::CaCosigner` ML-DSA-44 for checkpoints/subtrees; optional `SignerRole::LogOperator` ML-DSA-87 for `COSE_Sign1` trust bundles and `/landmarks` publication).
-  - Authoritative SHA-256 issuance log (`size`, `checkpoint`, `coverage.log`, `landmarks.log`, `tile/...`, `writer.lock`) and SQLite WAL index (`issuances`, `append_intent`, `mirror_state`, mode `0600`).
+  - Authoritative SHA-256 issuance log (`size`, `checkpoint`, `coverage.log`, `landmarks.log`, `tile/...`, `writer.lock`) and SQLite WAL index (`issuances`, `append_intent`, `mirror_state`, `replay_guard`, mode `0600`).
   - Independent issuance policy enforcement and pre-issuance `TBSCertificateLogEntry` linting.
   - Startup verification that all configured SPKIs (`ca-cosigner`, `mirror`, `restricted-leaf`, `public-leaf`, `ra-client`, optional `bundle-signer`, `client-auth-root`, `mirror-root`) are pairwise distinct and blocked from subscriber CSR issuance.
 - **What `arkavo-ca` never sees or holds:**
@@ -40,9 +40,11 @@ Requires PQ TLS 1.3 mutual authentication chaining exclusively to `--client-auth
 | `POST` | `/v1/issue` | Enforces independent CA policy, reserves durable `append_intent`, appends `TBSCertificateLogEntry` to issuance log 1 (`serial = (1 << 48) \| index`), and returns `202 Accepted` (`state: "logged"`). Idempotent per `(client_kid, request_id)`; body mismatch returns `409 Conflict`. Policy refusals return synchronous `403 Forbidden` (`application/problem+json`) without logging. |
 | `POST` | `/v1/issue/status` | Returns client-scoped issuance state (`logged` or `issued`), `serial`, `not_before`, `not_after`, standalone `certificate_pem` once mirror-cosigned, and `landmark_certificate_pem` (`None` prior to landmark allocation or if expired before receiving a landmark; `Some(pem)` once covered by an allocated cosigned landmark). |
 
-### Public Trust & Landmark Endpoints (`--public-listen`, default `127.0.0.1:8443`)
+### Public Trust & Landmark Serving (`--public-listen` or Decoupled Export/Push)
 
-Served on an isolated Tokio runtime so public traffic cannot starve restricted issuance:
+For production deployments, **disable the in-process public listener** (`--disable-public-listen` / `disable_public_listen = true`) and export or push the self-authenticating trust artifacts out of CA Core (`--trust-export-dir` or `--trust-publish-url` + `--trust-publish-root`) to an external mirror, object-storage bucket, or CDN pipeline so CA Core requires **zero internet ingress** and zero unauthenticated HTTP parsing inside the signing process. Exported/pushed artifacts: `bundle.json`, `bundle.cose`, `mtc-ca.pem`, `landmarks`, and `landmarks.cose`.
+
+When `--public-listen` (default `127.0.0.1:8443`) is enabled for dev/test or private loopback serving, it runs on an isolated Tokio runtime so public traffic cannot starve restricted issuance:
 
 | Method | Path | Content |
 |---|---|---|
@@ -93,6 +95,14 @@ Before any log append, `arkavo-ca` enforces all checks fail-closed:
 
 - `#![forbid(unsafe_code)]`, `clippy::all = "deny"`, and no `unwrap`/`expect`/`panic` in production code.
 - PQ-only TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`, ML-DSA-44/65/87 `CertificateVerify`), HTTP/1.1-only with bounded headers, body limits, concurrent connection semaphores, handshake/header/request timeouts, and load shedding.
+- **Signer production guards:** `SignerBackend::Software` is refused for any namespace outside `.test` unless `--allow-software-signer-in-production` is explicitly configured (mirroring `--allow-documentation-pen`). Note that `kms-envelope` implements **KMS-wrapped in-memory software signing** (the ML-DSA key is decrypted into zeroized CA process memory on startup for local signing—it is **not** remote HSM signing); use `pkcs11` for non-exportable hardware signing. When `kms_command` (or `[hwm_command]`) is configured, both the TOML config file and helper binary fail closed if they are symlinks or writable by group, others, or the unprivileged CA user.
+- **DR equivocation prevention & persistent replay guard:**
+  - Pluggable `HighWaterMarkStore` with fenced compare-and-set semantics (`FileHighWaterMarkStore` via `--hwm-file` stored outside `--log-dir`, or `CommandHighWaterMarkStore` via `[hwm_command]` suitable for DynamoDB conditional writes, GCS object generation preconditions, Azure Blob leases, or etcd transactions). Before signing any checkpoint or subtree, `arkavo-ca` durably advances `(log_number, size, root)` under its fencing token; if fencing or CAS fails, it poisons the log handle and refuses to sign or append.
+  - On startup, `arkavo-ca` verifies `local_size >= max(external_hwm.size, mirror_checkpoint.size)` and matching Merkle root hash (fetching and verifying `GET <mirror-monitor-url>/checkpoint` when `--mirror-monitor-url` is configured) before enabling issuance or signing, failing closed on any rollback.
+  - **Clean DR recovery paths:**
+    1. *Verified tail rebuild (`recover_tail_from_mirror`):* When `local_size < mirror_checkpoint.size` **and** `external_hwm.size <= mirror_checkpoint.size` proves no CA-signed checkpoint exists beyond the mirror, rebuild missing local tail entries up to `mirror_cosigned_size` from verified mirror `tlog-tiles` entry bundles and verify the exact Merkle root hash before resuming.
+    2. *Escalate `--log-number` (`1..=5`):* Whenever `external_hwm.size > mirror_checkpoint.size` or local tail completeness cannot be proven, **never resume the rolled-back log**—provision a fresh log directory and SQLite index on the next `--log-number` (`1..=5`).
+  - Active `(kid, jti)` COSE replay-guard entries (within `exp + grace`) are persisted durably in SQLite (`replay_guard`) and rehydrated on startup so replays remain rejected across restarts.
 - Crash-safe `append_intent` write-ahead reservation reconciled against on-disk tiles on startup, streaming O(1)-RAM tile verification, atomic temp+fsync+rename durability for `size`, `checkpoint`, and `landmarks.log`, and `0600` `O_NOFOLLOW` enforcement on private keys and SQLite WAL files.
 
 ## CLI Flags
@@ -113,7 +123,8 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 | `--mirror-trust-anchor-id <OID>` | `32473.1002` | Mirror Trust Anchor ID (`RELATIVE-OID`, distinct from CA Trust Anchor ID). |
 | `--log-number <U16>` | `1` | Issuance log number (`1..=5`). |
 | `--allow-documentation-pen` | `false` | Explicit opt-in required to run with documentation PEN `32473.*` outside `.test`. |
-| `--ca-cosigner-backend <MODE>` | `software` | CA cosigner backend (`software` \| `pkcs11` \| `kms-envelope`). |
+| `--allow-software-signer-in-production` | `false` | Explicit opt-in required to run with `SignerBackend::Software` outside `.test`. |
+| `--ca-cosigner-backend <MODE>` | `software` | CA cosigner backend (`software` \| `pkcs11` \| `kms-envelope`). Note: `kms-envelope` is KMS-wrapped in-memory software signing, not remote HSM signing. |
 | `--ca-cosigner <PATH>` | *(required)* | CA cosigner PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-44) or sealed envelope JSON. |
 | `--mirror-spki <PATH>` | *(required)* | Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44). |
 | `--ra-client-spki <PATH>` | *(required)* | Registered RA COSE client SPKI PEM (`PUBLIC KEY`, ML-DSA-87; repeatable, or configure `[[ra_clients]]` in TOML). |
@@ -129,11 +140,17 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 | `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` (dev `.test` + `32473` only) | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. Required for non-documentation PENs or non-`.test` namespaces. |
 | `--ca-not-before <UNIX>` / `--ca-not-after <UNIX>` | `2026-01-01` .. `2036-01-01` | Optional CA anchor validity bounds (must be paired). |
 | `--restricted-listen <ADDR>` | `127.0.0.1:8445` | Restricted mTLS API listen address. |
-| `--public-listen <ADDR>` | `127.0.0.1:8443` | Public trust/landmarks listen address. |
+| `--public-listen <ADDR>` | `127.0.0.1:8443` | Public trust/landmarks listen address (conflicts with `--disable-public-listen`). |
+| `--disable-public-listen` | `false` | Disable the in-process public TLS listener completely (`--public-cert`/`--public-key` not required) for zero internet ingress to CA Core. |
+| `--public-trust-origin <URL>` | derived | Optional HTTPS public trust origin URL used when `--disable-public-listen` is set. |
+| `--trust-export-dir <PATH>` | *(off)* | Atomically export signed/public trust artifacts (`bundle.json`, `bundle.cose`, `mtc-ca.pem`, `landmarks`, `landmarks.cose`) on startup and landmark updates. |
+| `--trust-publish-url <URL>` / `--trust-publish-root <PATH>` | *(optional, paired)* | Push signed/public trust artifacts out of CA Core over PQ-TLS on startup and landmark updates. |
 | `--restricted-cert <PATH>` / `--restricted-key <PATH>` | *(required)* | Restricted listener ML-DSA TLS certificate chain and `0600` key PEM. |
-| `--public-cert <PATH>` / `--public-key <PATH>` | *(required)* | Public listener ML-DSA TLS certificate chain and `0600` key PEM. |
+| `--public-cert <PATH>` / `--public-key <PATH>` | *(required unless `--disable-public-listen`)* | Public listener ML-DSA TLS certificate chain and `0600` key PEM. |
 | `--client-auth-root <PATH>` | *(required)* | Dedicated client-auth trust root PEM for restricted mTLS. |
 | `--mirror-url <URL>` / `--mirror-root <PATH>` | *(optional, paired)* | HTTPS mirror submission base URL and server trust root PEM. |
+| `--mirror-monitor-url <URL>` / `--mirror-monitor-root <PATH>` | *(optional)* | HTTPS mirror monitoring prefix (`https://mirror/mtc/ca/<id>/<log>`) checked on startup (`GET /checkpoint`) to fail closed on disk rollback (root defaults to `--mirror-root`). |
+| `--hwm-file <PATH>` | *(optional)* | External file-backed fenced high-water mark path (must reside outside `--log-dir`). For DynamoDB/GCS/Azure/etcd CAS, configure `[hwm_command]` in TOML. |
 | `--ra-namespace-suffix <SUFFIX>` | `.test` | RA client namespace; names must be strictly below it. Outside `.test` it needs at least two labels, no special-use TLD or listed public suffix, and `--caa-issuer-domain`. |
 | `--caa-issuer-domain <DOMAIN>` | *(off)* | Issuer domain accepted in CAA `issue` properties (for example `ca.arkavo.net`). Enables CAA for names outside `.test`. |
 | `--caa-dns-server <IP[:PORT]>` | `/etc/resolv.conf` | Repeatable recursive resolver for CAA lookups; use a DNSSEC-validating resolver. |

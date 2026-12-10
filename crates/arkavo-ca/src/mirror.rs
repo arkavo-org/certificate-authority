@@ -20,14 +20,17 @@ use hyper_util::rt::TokioIo;
 use mtc::{Cosignature, MtcProof, SubscriberCertificate, TrustAnchorId};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use signed_note::{KeyName, Note, NoteSignature, NoteVerifier, SignatureType, compute_key_id};
+use signed_note::{
+    KeyName, Note, NoteSignature, NoteVerifier, SignatureType, VerifierList, compute_key_id,
+};
 use tlog_checkpoint::CheckpointText;
-use tlog_core::{Subtree, consistency_proof, subtree_consistency_proof};
+use tlog_core::{Hash, Subtree, consistency_proof, subtree_consistency_proof};
 use tlog_cosignature::subtree_v1::SubtreeV1NoteVerifier;
 use tlog_mirror::{
     AddEntriesRequestHeader, EntryPackage, MIRROR_INFO_CONTENT_TYPE, MirrorInfo, PACKAGE_ALIGNMENT,
     package_ranges,
 };
+use tlog_tiles::TlogTile;
 use tlog_witness::{
     parse_sign_subtree_response, serialize_add_checkpoint_request, serialize_sign_subtree_request,
 };
@@ -48,6 +51,7 @@ const MAX_FUTURE_SECS: u64 = 60;
 const MAX_ADD_ENTRY_ATTEMPTS: u32 = 8;
 const MAX_TOTAL_ADD_ENTRY_REQUESTS: u32 = 256;
 const MAX_MIRROR_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_MIRROR_TILE_BYTES: usize = 8 * 1024 * 1024;
 const MIRROR_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MIRROR_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 64 * 1024;
@@ -303,6 +307,19 @@ impl Drop for PooledConnection {
     }
 }
 
+/// Verified cosigned checkpoint fetched from a mirror monitoring prefix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirrorCheckpoint {
+    /// Committed tree size cosigned by both CA and mirror.
+    pub size: u64,
+    /// SHA-256 Merkle tree root hash at `size`.
+    pub hash: Hash,
+    /// CA cosigner timestamp (POSIX seconds, non-zero).
+    pub ca_timestamp: u64,
+    /// Valid signed note carrying the checkpoint text and ONLY the verified CA signature.
+    pub ca_note: Vec<u8>,
+}
+
 /// Reusable PQ-TLS HTTP/1.1 client targeting a validated mirror base URL.
 #[derive(Clone)]
 pub struct MirrorClient {
@@ -330,6 +347,184 @@ impl MirrorClient {
     pub fn base_url(&self) -> &str {
         self.url.as_str()
     }
+
+    /// Fetches `GET <base>/checkpoint` from the mirror monitoring prefix and
+    /// verifies BOTH the CA cosigner and mirror cosigner ML-DSA-44 signatures.
+    ///
+    /// Returns `Ok(None)` if the mirror responds `404 Not Found` (brand-new log
+    /// with no committed checkpoint yet). Fails closed on any transport error,
+    /// unexpected status, origin mismatch, or invalid/missing signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MirrorError`] on HTTP, TLS, parsing, or signature failure.
+    pub async fn fetch_checkpoint(
+        &self,
+        identity: &CaIdentity,
+        ca_public: &MlDsaPublicKey,
+        mirror_public: &MlDsaPublicKey,
+    ) -> Result<Option<MirrorCheckpoint>, MirrorError> {
+        let target = format!("{}/checkpoint", self.url.base_path);
+        let (status, _, bytes) = send_http_request(
+            self,
+            Method::GET,
+            &target,
+            None,
+            Vec::new(),
+            MAX_MIRROR_RESPONSE_BYTES,
+        )
+        .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status != StatusCode::OK {
+            return Err(protocol(format!("mirror checkpoint {status}")));
+        }
+        let parsed = parse_verified_mirror_checkpoint(&bytes, identity, ca_public, mirror_public)?;
+        Ok(Some(parsed))
+    }
+
+    /// Fetches `tlog-tiles` entry bundles covering `[start..end)` from
+    /// `GET <base>/tile/entries/...` for verified DR tail recovery.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `start > end`, any bundle request returns non-200, or
+    /// any entry bundle fails exact decoding.
+    pub async fn fetch_entries(&self, start: u64, end: u64) -> Result<Vec<Vec<u8>>, MirrorError> {
+        if start > end {
+            return Err(protocol("mirror fetch_entries invalid range"));
+        }
+        if start == end {
+            return Ok(Vec::new());
+        }
+        let full = u64::from(TlogTile::FULL_WIDTH);
+        let first_tile = start / full;
+        let last_tile = (end - 1) / full;
+        let count = usize::try_from(end - start)
+            .map_err(|_| protocol("mirror fetch_entries range too large"))?;
+        let mut entries = Vec::with_capacity(count);
+        for tile_index in first_tile..=last_tile {
+            let tile_start = tile_index * full;
+            let width = u32::try_from((end - tile_start).min(full))
+                .map_err(|_| protocol("mirror tile width"))?;
+            let path = crate::tiles::bundle_path(tile_index, width);
+            let target = format!("{}/{path}", self.url.base_path);
+            let (status, _, bytes) = send_http_request(
+                self,
+                Method::GET,
+                &target,
+                None,
+                Vec::new(),
+                MAX_MIRROR_TILE_BYTES,
+            )
+            .await?;
+            if status != StatusCode::OK {
+                return Err(protocol(format!("mirror entry tile {path} {status}")));
+            }
+            let decoded = crate::tiles::decode_bundle_exact(&bytes, width)
+                .map_err(|_| protocol("malformed mirror entry bundle"))?;
+            let skip = usize::try_from(start.saturating_sub(tile_start))
+                .map_err(|_| protocol("mirror tile offset"))?;
+            for entry in decoded.into_iter().skip(skip) {
+                if entries.len() < count {
+                    entries.push(entry);
+                }
+            }
+        }
+        if entries.len() != count {
+            return Err(protocol("mirror entry tile count mismatch"));
+        }
+        Ok(entries)
+    }
+
+    /// Pushes one signed/public trust artifact to `POST <base>/<relative_path>`.
+    ///
+    /// Accepts `200 OK`, `201 Created`, or `204 No Content`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on network/TLS error or non-2xx rejection.
+    pub async fn post_trust_artifact(
+        &self,
+        relative_path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<(), MirrorError> {
+        let trimmed = relative_path.trim_start_matches('/');
+        let target = format!("{}/{trimmed}", self.url.base_path);
+        let (status, _, _) = send_http_request(
+            self,
+            Method::POST,
+            &target,
+            Some(content_type),
+            body,
+            MAX_MIRROR_RESPONSE_BYTES,
+        )
+        .await?;
+        if !matches!(
+            status,
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT
+        ) {
+            return Err(protocol(format!("trust artifact {trimmed} {status}")));
+        }
+        Ok(())
+    }
+}
+
+/// Parses and verifies a mirror-served checkpoint note carrying valid ML-DSA-44
+/// cosignatures from BOTH `ca_public` and `mirror_public`.
+pub fn parse_verified_mirror_checkpoint(
+    bytes: &[u8],
+    identity: &CaIdentity,
+    ca_public: &MlDsaPublicKey,
+    mirror_public: &MlDsaPublicKey,
+) -> Result<MirrorCheckpoint, MirrorError> {
+    let ca_verifier = verifier_for(identity.ca_cosigner_name(), ca_public)?;
+    let mirror_verifier = verifier_for(identity.mirror_cosigner_name(), mirror_public)?;
+    let note = Note::from_bytes(bytes)?;
+    let text = CheckpointText::from_bytes(note.text())?;
+    if text.origin() != identity.log_origin() || !text.extension().is_empty() {
+        return Err(protocol("mirror checkpoint origin mismatch"));
+    }
+    let list = VerifierList::new(vec![
+        Box::new(ca_verifier.clone()),
+        Box::new(mirror_verifier.clone()),
+    ]);
+    let (verified, _unverified) = note.verify(&list)?;
+
+    let mut ca_sig: Option<(u64, NoteSignature)> = None;
+    let mut mirror_ok = false;
+    for sig in verified {
+        if sig.name().as_str() == identity.ca_cosigner_name() && sig.id() == ca_verifier.key_id() {
+            let ts = checkpoint_timestamp(sig.signature())
+                .filter(|ts| *ts != 0)
+                .ok_or_else(|| protocol("invalid CA checkpoint timestamp"))?;
+            ca_sig = Some((ts, sig));
+        } else if sig.name().as_str() == identity.mirror_cosigner_name()
+            && sig.id() == mirror_verifier.key_id()
+        {
+            let _ts = checkpoint_timestamp(sig.signature())
+                .filter(|ts| *ts != 0)
+                .ok_or_else(|| protocol("invalid mirror checkpoint timestamp"))?;
+            mirror_ok = true;
+        }
+    }
+    let Some((ca_timestamp, ca_signature)) = ca_sig else {
+        return Err(protocol("mirror checkpoint missing verified CA signature"));
+    };
+    if !mirror_ok {
+        return Err(protocol(
+            "mirror checkpoint missing verified mirror signature",
+        ));
+    }
+    let ca_note = Note::new(note.text(), &[ca_signature])?.to_bytes();
+    Ok(MirrorCheckpoint {
+        size: text.size(),
+        hash: *text.hash(),
+        ca_timestamp,
+        ca_note,
+    })
 }
 
 /// Validates a mirror base URL and its trust-root pairing.
@@ -352,6 +547,63 @@ pub fn validate_mirror_url(
         return Err(protocol("mirror root requires https"));
     }
     Ok(parsed)
+}
+
+/// Recovers a stale local log and SQLite index up to the mirror's verified
+/// cosigned checkpoint using `tlog-tiles` entry bundles fetched from `client`.
+///
+/// Fails closed if:
+/// - `hwm_store` proves any CA-signed checkpoint exists beyond the mirror's
+///   cosigned checkpoint (in which case tail completeness cannot be proven and
+///   the operator must escalate to the next `--log-number` `1..=5`),
+/// - the mirror checkpoint fails CA + mirror signature verification, or
+/// - any fetched entry fails canonical validation or Merkle root verification.
+///
+/// # Errors
+///
+/// Returns [`MirrorError`] on transport, signature, rollback, or storage failure.
+pub async fn recover_tail_from_mirror(
+    log_dir: &std::path::Path,
+    signer: &dyn Signer,
+    db_path: &std::path::Path,
+    identity: CaIdentity,
+    hwm_store: Option<Arc<dyn crate::hwm::HighWaterMarkStore>>,
+    client: &MirrorClient,
+    mirror_public: &MlDsaPublicKey,
+) -> Result<Issuer, MirrorError> {
+    let Some(mirror_cp) = client
+        .fetch_checkpoint(&identity, signer.public_key(), mirror_public)
+        .await?
+    else {
+        return Ok(Issuer::open_with_identity_and_hwm(
+            log_dir, signer, db_path, identity, hwm_store,
+        )?);
+    };
+    let local_size = {
+        let log = IssuanceLog::open_for_tail_recovery(
+            log_dir,
+            signer,
+            identity.clone(),
+            hwm_store.clone(),
+            mirror_cp.size,
+            mirror_cp.hash,
+        )?;
+        log.size()
+    };
+    let missing_entries = if local_size < mirror_cp.size {
+        client.fetch_entries(local_size, mirror_cp.size).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Issuer::recover_tail_from_mirror_entries(
+        log_dir,
+        signer,
+        db_path,
+        identity,
+        hwm_store,
+        &mirror_cp,
+        &missing_entries,
+    )?)
 }
 
 /// Runs the mirror handshake once and issues certificates whose subtree signature verified.
@@ -634,17 +886,20 @@ fn http_client(mirror_url: &str, mirror_root: Option<&str>) -> Result<MirrorClie
     })
 }
 
-fn build_post_request(
+fn build_http_request(
     url: &ValidatedUrl,
+    method: Method,
     target: &str,
     content_type: Option<&str>,
     body: Bytes,
 ) -> Result<Request<Full<Bytes>>, MirrorError> {
     let mut builder = Request::builder()
-        .method(Method::POST)
+        .method(method.clone())
         .uri(target)
-        .header(HOST, &url.host_header)
-        .header(CONTENT_LENGTH, body.len());
+        .header(HOST, &url.host_header);
+    if method != Method::GET || !body.is_empty() {
+        builder = builder.header(CONTENT_LENGTH, body.len());
+    }
     if let Some(content_type) = content_type {
         builder = builder.header(CONTENT_TYPE, content_type);
     }
@@ -732,12 +987,34 @@ async fn post_bytes(
     body: Vec<u8>,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
     let target = format!("{}/mtc/mirror/{endpoint_name}", client.url.base_path);
-    let mut request = build_post_request(&client.url, &target, content_type, Bytes::from(body))?;
+    send_http_request(
+        client,
+        Method::POST,
+        &target,
+        content_type,
+        body,
+        MAX_MIRROR_RESPONSE_BYTES,
+    )
+    .await
+}
+
+async fn send_http_request(
+    client: &MirrorClient,
+    method: Method,
+    target: &str,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+    max_response_bytes: usize,
+) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
+    let mut request =
+        build_http_request(&client.url, method, target, content_type, Bytes::from(body))?;
 
     tokio::time::timeout(MIRROR_REQUEST_TIMEOUT, async {
         if let Some(mut pooled) = take_ready_connection(&client.pool, client.idle_timeout).await {
             match pooled.sender.try_send_request(request).await {
-                Ok(response) => return finish_response(client, pooled, response).await,
+                Ok(response) => {
+                    return finish_response(client, pooled, response, max_response_bytes).await;
+                }
                 Err(mut err) => {
                     drop(pooled);
                     if let Some(unsent) = err.take_message() {
@@ -759,7 +1036,7 @@ async fn post_bytes(
             .send_request(request)
             .await
             .map_err(|err| MirrorError::Http(err.to_string()))?;
-        finish_response(client, fresh, response).await
+        finish_response(client, fresh, response, max_response_bytes).await
     })
     .await
     .map_err(|_| MirrorError::Http("mirror request timed out".to_owned()))?
@@ -769,6 +1046,7 @@ async fn finish_response(
     client: &MirrorClient,
     mut conn: PooledConnection,
     response: http::Response<hyper::body::Incoming>,
+    max_response_bytes: usize,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
     let status = response.status();
     let keep_alive = response.version() == http::Version::HTTP_11
@@ -785,7 +1063,7 @@ async fn finish_response(
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        && len > MAX_MIRROR_RESPONSE_BYTES as u64
+        && len > max_response_bytes as u64
     {
         return Err(protocol("mirror response too large"));
     }
@@ -794,7 +1072,7 @@ async fn finish_response(
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|err| MirrorError::Http(err.to_string()))?;
         if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) > MAX_MIRROR_RESPONSE_BYTES {
+            if bytes.len().saturating_add(data.len()) > max_response_bytes {
                 return Err(protocol("mirror response too large"));
             }
             bytes.extend_from_slice(&data);

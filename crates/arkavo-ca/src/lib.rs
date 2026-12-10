@@ -2,7 +2,9 @@
 
 pub mod caa;
 pub mod config;
+pub mod fs_guard;
 pub mod http;
+pub mod hwm;
 pub mod identity;
 pub mod log;
 pub mod metrics;
@@ -13,17 +15,26 @@ mod signer_envelope;
 mod signer_pkcs11;
 
 pub use config::{CaFileConfig, ConfigError, RaClientFileConfig};
+pub use fs_guard::{FileGuardError, check_hardened_file};
 pub use http::{
     CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
-    MAX_RESTRICTED_CONNECTIONS, RaClientRegistration, admin_router, public_router,
-    restricted_router, serve_http_until, serve_tls, serve_tls_until, serve_tls_until_with_drain,
+    MAX_RESTRICTED_CONNECTIONS, PublicTrustArtifacts, RaClientRegistration, admin_router,
+    public_router, restricted_router, serve_http_until, serve_tls, serve_tls_until,
+    serve_tls_until_with_drain,
+};
+pub use hwm::{
+    CommandHighWaterMarkStore, DEFAULT_HWM_COMMAND_TIMEOUT, FileHighWaterMarkStore, HighWaterMark,
+    HighWaterMarkStore, HwmCommandConfig, HwmError, InMemoryHighWaterMarkStore,
 };
 pub use identity::{
     CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
     DOCUMENTATION_PEN, IdentityError, MAX_LOG_NUMBER, MIN_LOG_NUMBER,
 };
 pub use metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
-pub use mirror::{MIRROR_COSIGNER_NAME, MirrorError, publish, publish_landmarks};
+pub use mirror::{
+    MIRROR_COSIGNER_NAME, MirrorCheckpoint, MirrorError, parse_verified_mirror_checkpoint, publish,
+    publish_landmarks, recover_tail_from_mirror,
+};
 
 pub use caa::{CaaResolver, CaaVerdict, CaaVerdicts, DnsCaaResolver, MapCaaResolver};
 pub use log::{

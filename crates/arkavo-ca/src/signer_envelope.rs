@@ -1,12 +1,13 @@
 //! Envelope-sealed ML-DSA signer backend (`kms-envelope`).
 //!
-//! Stores a PKCS#8 ML-DSA private key encrypted at rest using AES-256-GCM with
-//! domain-separated AAD binding `(role, algorithm, key_id)`. The Data Encryption
-//! Key (DEK) is either derived from a `0600` passphrase file via PBKDF2-HMAC-SHA256
-//! or unwrapped from an external KMS ciphertext blob via [`KeyUnwrapper`].
-//!
-//! Decrypted PKCS#8 bytes live only inside [`zeroize::Zeroizing`] buffers during
-//! startup and are zeroized immediately after loading into [`MlDsaKey`].
+//! **Security model:** `kms-envelope` implements **KMS-wrapped in-memory software
+//! signing**, NOT remote HSM signing. It protects the PKCS#8 ML-DSA private key
+//! at rest using AES-256-GCM with domain-separated AAD binding `(role, algorithm,
+//! key_id)`. On startup, the Data Encryption Key (DEK) is derived from a `0600`
+//! passphrase file via PBKDF2-HMAC-SHA256 or unwrapped via [`KeyUnwrapper`], and
+//! the decrypted ML-DSA private key is held in CA process memory for local signing
+//! (with transient PKCS#8 buffers wrapped in [`zeroize::Zeroizing`]). Deployments
+//! requiring non-exportable hardware signing must use the `pkcs11` HSM backend.
 
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -25,7 +26,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::signer::{Signer, SignerError, SignerRole};
+use crate::fs_guard::check_hardened_file;
+use crate::signer::{Signer, SignerBackend, SignerError, SignerRole};
 
 /// Envelope schema version.
 pub const SEALED_KEY_VERSION: u32 = 1;
@@ -199,6 +201,8 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 "KMS unwrap helper program must be an absolute path",
             ));
         }
+        check_hardened_file(&self.program, true)
+            .map_err(|err| SignerError::Backend(err.message()))?;
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .env_clear()
@@ -426,6 +430,10 @@ impl EnvelopeSealedSigner {
 impl Signer for EnvelopeSealedSigner {
     fn role(&self) -> SignerRole {
         self.role
+    }
+
+    fn backend(&self) -> SignerBackend {
+        SignerBackend::KmsEnvelope
     }
 
     fn public_key(&self) -> &MlDsaPublicKey {
@@ -843,7 +851,7 @@ mod tests {
             "#!/bin/sh\nPATH=/usr/bin:/bin\nhead -c 4096 /dev/zero | tr '\\0' 'A'\n",
         )
         .expect("write");
-        std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
         let big = CommandKmsUnwrapper::new(big_script, Vec::new(), false);
         assert!(big.unwrap_dek("k1", b"wrapped").is_err());
@@ -851,7 +859,7 @@ mod tests {
         // 3. Hung helper is killed on timeout rather than hanging forever.
         let hang_script = dir.path().join("hang.sh");
         std::fs::write(&hang_script, "#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 30\n").expect("write");
-        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
         let hang = CommandKmsUnwrapper::new(hang_script, Vec::new(), false)
             .with_timeout(Duration::from_millis(200));
@@ -869,7 +877,7 @@ mod tests {
             "#!/bin/sh\nPATH=/usr/bin:/bin\n(sleep 30) &\nexit 0\n",
         )
         .expect("write");
-        std::fs::set_permissions(&orphan_script, std::fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(&orphan_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
         let orphan = CommandKmsUnwrapper::new(orphan_script, Vec::new(), false)
             .with_timeout(Duration::from_millis(200));
@@ -881,6 +889,7 @@ mod tests {
         );
 
         // 4. Child environment is cleared: only ARKAVO_KMS_KEY_ID is passed, not PATH/HOME/etc.
+        // Also verifies writable helper binaries (0700/0775/0777) and symlinks are refused (#25).
         let env_script = dir.path().join("env-check.sh");
         let dek = [0x5Au8; 32];
         let dek_b64 = STANDARD.encode(dek);
@@ -891,12 +900,29 @@ mod tests {
             ),
         )
         .expect("write");
-        std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o700))
+        for bad_mode in [0o700, 0o775, 0o777, 0o400] {
+            std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(bad_mode))
+                .expect("chmod");
+            let bad = CommandKmsUnwrapper::new(env_script.clone(), Vec::new(), true);
+            assert!(
+                bad.unwrap_dek("kms-test-key", b"wrapped").is_err(),
+                "helper mode {bad_mode:04o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
+        let link_script = dir.path().join("env-link.sh");
+        std::os::unix::fs::symlink(&env_script, &link_script).expect("symlink");
+        assert!(
+            CommandKmsUnwrapper::new(link_script, Vec::new(), true)
+                .unwrap_dek("kms-test-key", b"wrapped")
+                .is_err(),
+            "symlink helper must be rejected"
+        );
         let env_unwrapper = CommandKmsUnwrapper::new(env_script, Vec::new(), true);
         let unwrapped = env_unwrapper
             .unwrap_dek("kms-test-key", b"wrapped")
-            .expect("env-cleared helper succeeds");
+            .expect("env-cleared non-writable helper succeeds");
         assert_eq!(*unwrapped, dek);
     }
 }

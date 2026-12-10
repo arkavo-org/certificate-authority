@@ -300,6 +300,7 @@ ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
+allow_software_signer_in_production = true
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"
@@ -502,7 +503,7 @@ private_namespace = true
     // External --kms-wrap-command (identity wrapper for test) + CommandKmsUnwrapper round-trip.
     let wrap_cmd = dir.path().join("mock-kms-wrap.sh");
     std::fs::write(&wrap_cmd, "#!/bin/sh\n/bin/cat\n").expect("write wrap script");
-    std::fs::set_permissions(&wrap_cmd, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    std::fs::set_permissions(&wrap_cmd, std::fs::Permissions::from_mode(0o500)).expect("chmod");
     let sealed_cmd = keys_dir.join("ca-cosigner.cmd.json");
     assert_ok(&[
         "seal-key",
@@ -623,6 +624,7 @@ ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
+allow_software_signer_in_production = true
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"

@@ -839,6 +839,15 @@ fn collect_from_ca_config(
                 if let Some(kek) = &env_cfg.kek_file {
                     check_private_permissions(kek)?;
                 }
+                if let Some(cmd) = &env_cfg.kms_command {
+                    arkavo_ca::check_hardened_file(cmd, true).map_err(|err| {
+                        CtlError::Validation(format!(
+                            "ca_cosigner_envelope.kms_command {}: {}",
+                            cmd.display(),
+                            err.message()
+                        ))
+                    })?;
+                }
                 let pub_key = load_envelope_pub(&env_cfg.envelope_path, MlDsaLevel::L44)?;
                 entries.push((
                     "ca-cosigner".to_owned(),
@@ -875,6 +884,15 @@ fn collect_from_ca_config(
                 }
                 if let Some(kek) = &env_cfg.kek_file {
                     check_private_permissions(kek)?;
+                }
+                if let Some(cmd) = &env_cfg.kms_command {
+                    arkavo_ca::check_hardened_file(cmd, true).map_err(|err| {
+                        CtlError::Validation(format!(
+                            "bundle_signer_envelope.kms_command {}: {}",
+                            cmd.display(),
+                            err.message()
+                        ))
+                    })?;
                 }
                 let pub_key = load_envelope_pub(&env_cfg.envelope_path, MlDsaLevel::L87)?;
                 entries.push((
@@ -958,6 +976,15 @@ fn collect_from_ca_config(
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
         entries.push(("mirror-root".to_owned(), pub_key, p.clone()));
+    }
+    if let Some(hwm_cmd) = &cfg.hwm_command {
+        arkavo_ca::check_hardened_file(&hwm_cmd.program, true).map_err(|err| {
+            CtlError::Validation(format!(
+                "hwm_command.program {}: {}",
+                hwm_cmd.program.display(),
+                err.message()
+            ))
+        })?;
     }
     Ok(())
 }

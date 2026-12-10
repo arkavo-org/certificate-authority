@@ -6,11 +6,13 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use arkavo_ca_api::keys::pem_encode;
 use arkavo_ca_api::{
-    Identifier, IssuanceState, IssueRequest, MlDsaPublicKey, Profile, ValidityHint, format_serial,
+    Identifier, IssuanceState, IssueRequest, MlDsaPublicKey, Profile, Validation, ValidityHint,
+    format_serial,
 };
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -36,8 +38,10 @@ use x509_cert::request::{CertReq, CertReqInfo, ExtensionReq};
 use x509_cert::time::{Time, Validity};
 
 use crate::caa::{CaaVerdict, CaaVerdicts};
+use crate::hwm::HighWaterMarkStore;
 use crate::identity::CaIdentity;
 use crate::log::{AllocatedLandmark, Checkpoint, IssuanceLog, LandmarkInclusion, LogError};
+use crate::mirror::MirrorCheckpoint;
 use crate::signer::Signer;
 use crate::store::{NewIssuance, Store};
 use mtc::{
@@ -90,6 +94,11 @@ const MAX_NAMES: usize = 100;
 const MAX_REQUEST_ID_LEN: usize = 128;
 const MAX_CSR_DER_LEN: usize = 32 * 1024;
 const MAX_CSR_B64_LEN: usize = 44 * 1024;
+
+/// Reserved synthetic `client_kid` marking historical SQLite rows reconstructed
+/// from verified mirror entry tiles during DR tail recovery. Never valid as an
+/// external RA client `kid`.
+pub const RECOVERED_CLIENT_KID: &str = "__mirror_recovered__";
 
 /// Supported ACME domain-control validation methods accepted by CA policy
 /// (RFC 8555 §§8.3–8.4, RFC 8737).
@@ -371,7 +380,32 @@ impl Issuer {
         db_path: &Path,
         identity: CaIdentity,
     ) -> Result<Self, IssueError> {
-        let log = IssuanceLog::open_with_identity(log_dir, signer, identity)?;
+        Self::open_with_identity_and_hwm(log_dir, signer, db_path, identity, None)
+    }
+
+    /// Opens the log with an explicit validated [`CaIdentity`], an optional
+    /// external fenced [`HighWaterMarkStore`], and the SQLite index (`0600`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the log, database, external HWM fencing, or rollback
+    /// verification fails.
+    pub fn open_with_identity_and_hwm(
+        log_dir: &Path,
+        signer: &dyn Signer,
+        db_path: &Path,
+        identity: CaIdentity,
+        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+    ) -> Result<Self, IssueError> {
+        let log = IssuanceLog::open_with_identity_and_hwm(log_dir, signer, identity, hwm_store)?;
+        Self::finish_open(log, signer, db_path)
+    }
+
+    fn finish_open(
+        log: IssuanceLog,
+        signer: &dyn Signer,
+        db_path: &Path,
+    ) -> Result<Self, IssueError> {
         let store = Store::open(db_path)?;
         let mut issuer = Self {
             log,
@@ -412,6 +446,162 @@ impl Issuer {
             return Err(LogError::Diverged.into());
         }
         Ok(issuer)
+    }
+
+    /// Verifies on startup that the local log has not rolled back behind a
+    /// verified mirror checkpoint (`local_size >= mirror_size` and matching root).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`LogError::RollbackDetected`] on rollback or divergence.
+    pub fn verify_against_mirror_checkpoint(
+        &self,
+        mirror_checkpoint: &MirrorCheckpoint,
+    ) -> Result<(), IssueError> {
+        self.log
+            .verify_against_mirror_checkpoint(mirror_checkpoint.size, mirror_checkpoint.hash)?;
+        Ok(())
+    }
+
+    /// Explicitly recovers a stale local log and SQLite index up to a verified
+    /// `mirror_checkpoint` using verified entry bytes fetched from mirror tiles.
+    ///
+    /// Fails closed if:
+    /// - `hwm_store` shows any CA-signed checkpoint beyond `mirror_checkpoint.size`
+    ///   (tail completeness cannot be proven; escalate `--log-number` instead),
+    /// - any missing entry fails canonical decoding or Merkle root verification,
+    /// - existing local prefix rows diverge from the log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IssueError`] on rollback proof failure, divergence, or I/O error.
+    pub fn recover_tail_from_mirror_entries(
+        log_dir: &Path,
+        signer: &dyn Signer,
+        db_path: &Path,
+        identity: CaIdentity,
+        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+        mirror_checkpoint: &MirrorCheckpoint,
+        missing_entries: &[Vec<u8>],
+    ) -> Result<Self, IssueError> {
+        let log = IssuanceLog::open_for_tail_recovery(
+            log_dir,
+            signer,
+            identity,
+            hwm_store,
+            mirror_checkpoint.size,
+            mirror_checkpoint.hash,
+        )?;
+        let mut issuer = Self::finish_open(log, signer, db_path)?;
+        let start_size = issuer.log.size();
+        if mirror_checkpoint.size <= start_size {
+            issuer.verify_against_mirror_checkpoint(mirror_checkpoint)?;
+            return Ok(issuer);
+        }
+        issuer.log.adopt_recovered_mirror_tail(
+            signer,
+            missing_entries,
+            mirror_checkpoint.size,
+            mirror_checkpoint.hash,
+            &mirror_checkpoint.ca_note,
+        )?;
+        let log_number = issuer.log.identity().log_number();
+        let ca_id = issuer.log.identity().ca_trust_anchor_id().clone();
+        for (offset, raw) in missing_entries.iter().enumerate() {
+            let index = start_size
+                .checked_add(offset as u64)
+                .ok_or(IssueError::Encoding)?;
+            let decoded = MtcLogEntry::decode(raw).map_err(|_| LogError::Diverged)?;
+            let MtcLogEntryBody::Tbs(tbs) = decoded.body else {
+                return Err(LogError::Diverged.into());
+            };
+            let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
+            if tbs.issuer != issuer_dn {
+                return Err(LogError::Diverged.into());
+            }
+            let not_before = tbs.validity.not_before.to_unix_duration().as_secs();
+            let not_after = tbs.validity.not_after.to_unix_duration().as_secs();
+            let san_ext = tbs
+                .extensions
+                .as_deref()
+                .and_then(|exts| {
+                    exts.iter()
+                        .find(|ext| ext.extn_id == ID_CE_SUBJECT_ALT_NAME)
+                })
+                .ok_or(LogError::Diverged)?;
+            let san = SubjectAltName::from_der(san_ext.extn_value.as_bytes())
+                .map_err(|_| LogError::Diverged)?;
+            let mut identifiers = Vec::with_capacity(san.0.len());
+            for name in &san.0 {
+                let GeneralName::DnsName(dns) = name else {
+                    return Err(LogError::Diverged.into());
+                };
+                identifiers.push(Identifier {
+                    kind: "dns".to_owned(),
+                    value: dns.as_str().to_owned(),
+                    validation: Validation {
+                        method: "recovered".to_owned(),
+                        validated_at: not_before,
+                    },
+                });
+            }
+            let identifiers_json =
+                serde_json::to_string(&identifiers).map_err(|_| IssueError::Encoding)?;
+            let entry_digest = digest(&SHA256, raw);
+            let serial =
+                format_serial(mtc::pack_serial(log_number, index).map_err(|_| LogError::Serial)?);
+            let issuance_id = format!("recovered-{log_number}-{index}");
+            let request_id = format!("recovered-{log_number}-{index}");
+            let log_index_i64 = i64::try_from(index).map_err(|_| IssueError::Encoding)?;
+            let not_before_i64 = i64::try_from(not_before).map_err(|_| IssueError::Encoding)?;
+            let not_after_i64 = i64::try_from(not_after).map_err(|_| IssueError::Encoding)?;
+            issuer.store.insert_recovered(&NewIssuance {
+                issuance_id: &issuance_id,
+                client_kid: RECOVERED_CLIENT_KID,
+                request_id: &request_id,
+                body_sha256: entry_digest.as_ref(),
+                profile: Profile::MtcTlsServer.as_str(),
+                serial: &serial,
+                log_number: i64::from(log_number),
+                log_index: log_index_i64,
+                csr_der: &[],
+                identifiers_json: &identifiers_json,
+                not_before: not_before_i64,
+                not_after: not_after_i64,
+                created_at: not_before_i64,
+                entry_sha256: entry_digest.as_ref(),
+            })?;
+        }
+        issuer
+            .store
+            .record_mirror_cosigned_size(mirror_checkpoint.size)?;
+        Ok(issuer)
+    }
+
+    /// Loads active `(kid, jti, retain_until)` replay-guard entries from SQLite
+    /// and prunes expired rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot be read or updated.
+    pub fn load_active_replays(&self, now: u64) -> Result<Vec<(String, String, u64)>, IssueError> {
+        self.store.load_active_replays(now)
+    }
+
+    /// Persists an active `(kid, jti, retain_until)` replay-guard entry in SQLite.
+    /// Returns `Ok(false)` if `(kid, jti)` was already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot be updated.
+    pub fn record_replay(
+        &self,
+        kid: &str,
+        jti: &str,
+        retain_until: u64,
+        now: u64,
+    ) -> Result<bool, IssueError> {
+        self.store.record_replay(kid, jti, retain_until, now)
     }
 
     /// Validated CA/mirror identity and log number bound to this issuer.
@@ -825,19 +1015,32 @@ fn verify_stored_row(
     let MtcLogEntryBody::Tbs(tbs) = decoded.body else {
         return Err(LogError::Diverged.into());
     };
-    let csr = CertReq::from_der(&row.csr_der).map_err(|_| LogError::Diverged)?;
-    let spki = &csr.info.public_key;
-    let spki_hash = spki_sha256(spki).map_err(|_| LogError::Diverged)?;
     let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
     let not_before = x509_time(row.not_before).map_err(|_| LogError::Diverged)?;
     let not_after = x509_time(row.not_after).map_err(|_| LogError::Diverged)?;
-    if tbs.issuer != issuer_dn
-        || tbs.subject_public_key_algorithm != spki.algorithm
-        || tbs.subject_public_key_info_hash.as_bytes() != spki_hash
-        || tbs.validity.not_before != not_before
-        || tbs.validity.not_after != not_after
+    if row.client_kid == RECOVERED_CLIENT_KID
+        && row.state == IssuanceState::Issued
+        && row.csr_der.is_empty()
+        && row.entry_sha256.is_some()
     {
-        return Err(LogError::Diverged.into());
+        if tbs.issuer != issuer_dn
+            || tbs.validity.not_before != not_before
+            || tbs.validity.not_after != not_after
+        {
+            return Err(LogError::Diverged.into());
+        }
+    } else {
+        let csr = CertReq::from_der(&row.csr_der).map_err(|_| LogError::Diverged)?;
+        let spki = &csr.info.public_key;
+        let spki_hash = spki_sha256(spki).map_err(|_| LogError::Diverged)?;
+        if tbs.issuer != issuer_dn
+            || tbs.subject_public_key_algorithm != spki.algorithm
+            || tbs.subject_public_key_info_hash.as_bytes() != spki_hash
+            || tbs.validity.not_before != not_before
+            || tbs.validity.not_after != not_after
+        {
+            return Err(LogError::Diverged.into());
+        }
     }
     let san_ext = tbs
         .extensions

@@ -506,6 +506,7 @@ async fn landmarks_and_dcv_methods_end_to_end_with_tls_verification() {
         database: dir.path().join("ca.db"),
         identity: arkavo_ca::CaIdentity::documentation_default(),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: false,
         signer: cosigner,
         mirror: mirror_pub,
         clients: vec![arkavo_ca::RaClientRegistration::default_for_key(
@@ -519,6 +520,8 @@ async fn landmarks_and_dcv_methods_end_to_end_with_tls_verification() {
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: None,
     })
     .expect("open ca");
 

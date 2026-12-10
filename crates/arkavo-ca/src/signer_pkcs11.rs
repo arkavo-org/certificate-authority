@@ -240,6 +240,10 @@ impl Signer for Pkcs11Signer {
         self.role
     }
 
+    fn backend(&self) -> crate::signer::SignerBackend {
+        crate::signer::SignerBackend::Pkcs11
+    }
+
     fn public_key(&self) -> &MlDsaPublicKey {
         self.session.public_key()
     }

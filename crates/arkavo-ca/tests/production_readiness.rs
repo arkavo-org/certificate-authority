@@ -470,6 +470,7 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         database: dir.path().join("ca.db"),
         identity: identity.clone(),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: false,
         signer: Arc::clone(&cosigner),
         mirror: mirror_pub.clone(),
         clients: vec![RaClientRegistration::default_for_key(
@@ -483,6 +484,8 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: Some(5),
+        hwm_store: None,
+        mirror_checkpoint: None,
     })
     .expect("open ca");
 
@@ -752,6 +755,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         database: dir.path().join("dup.db"),
         identity: identity.clone(),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: false,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror: mirror.clone(),
         clients: vec![
@@ -780,6 +784,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: None,
     });
     assert!(dup_err.is_err(), "duplicate RA SPKI must fail closed");
 
@@ -789,6 +795,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         database: dir.path().join("doc.db"),
         identity: CaIdentity::documentation_default(),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: true,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration {
@@ -807,6 +814,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: None,
     });
     assert!(matches!(
         doc_pen_err,
@@ -840,6 +849,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         database: dir.path().join("ca.db"),
         identity: identity.clone(),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: true,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror,
         clients: vec![
@@ -882,6 +892,8 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
             resolver,
         }),
         max_mirror_lag: Some(0),
+        hwm_store: None,
+        mirror_checkpoint: None,
     })
     .expect("open multi-ra ca");
 
@@ -1200,7 +1212,7 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
         let script = dir.path().join("mock-kms.sh");
         let dek_b64 = STANDARD.encode(dek);
         std::fs::write(&script, format!("#!/bin/sh\necho '{dek_b64}'\n")).expect("write sh");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o500)).expect("chmod");
         let cmd_unwrapper = CommandKmsUnwrapper::new(script, Vec::new(), true);
         let cmd_signer = EnvelopeSealedSigner::open_with_unwrapper(
             SignerRole::CaCosigner,
@@ -1294,6 +1306,7 @@ ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
+allow_software_signer_in_production = true
 ca_cosigner = "{cosigner}"
 mirror_spki = "{mirror_spki}"
 restricted_listen = "127.0.0.1:{restricted_port}"
@@ -1433,6 +1446,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         database: dir.path().join("non-doc.db"),
         identity: CaIdentity::new("54321.1001", "54321.1002", 1).expect("id"),
         allow_documentation_pen: false,
+        allow_software_signer_in_production: false,
         signer: Arc::clone(&signer),
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration::default_for_key(ra.clone())],
@@ -1444,6 +1458,8 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: None,
     });
     assert!(matches!(err, Err(CaHttpError::Config(_))));
 
@@ -1453,6 +1469,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         database: dir.path().join("priv.db"),
         identity: CaIdentity::documentation_default(),
         allow_documentation_pen: true,
+        allow_software_signer_in_production: true,
         signer,
         mirror,
         clients: vec![RaClientRegistration {
@@ -1471,6 +1488,8 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         max_active_landmarks: None,
         caa: None,
         max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: None,
     });
     assert!(matches!(err, Err(CaHttpError::Config(_))));
 }
@@ -1596,6 +1615,7 @@ ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
+allow_software_signer_in_production = true
 ca_cosigner = "{cosigner}"
 mirror_spki = "{mirror_spki}"
 mirror_url = "https://{mirror_addr}"
