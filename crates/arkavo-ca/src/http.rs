@@ -40,7 +40,7 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::caa::{self, CaaResolver, CaaVerdict, CaaVerdicts};
-use crate::identity::{CaIdentity, IdentityError};
+use crate::identity::{CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, IdentityError};
 use crate::log::AllocatedLandmark;
 use crate::metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
 use crate::mirror::{MirrorClient, parse_https_base_url, sign_landmarks_document};
@@ -258,13 +258,6 @@ impl CaHttp {
             .map_err(|_| CaHttpError::Config("public origin must be https"))?
             .as_str()
             .to_owned();
-        let default_prefix = config.identity.default_log_prefix();
-        let log_prefix = validate_log_prefix(
-            config
-                .log_prefix_url
-                .as_deref()
-                .unwrap_or(&default_prefix),
-        )?;
         let caa = match config.caa {
             Some(caa) => Some(CaaState {
                 issuer_domain: validate_issuer_domain(&caa.issuer_domain)
@@ -366,6 +359,19 @@ impl CaHttp {
         config
             .identity
             .validate_pen_policy(issues_outside_test, config.allow_documentation_pen)?;
+
+        let log_prefix = match config.log_prefix_url.as_deref() {
+            Some(url) => validate_log_prefix(url)?,
+            None => {
+                if issues_outside_test || !config.identity.uses_documentation_pen() {
+                    return Err(CaHttpError::Config(
+                        "log_prefix_url is required for non-documentation PEN or non-.test namespaces",
+                    ));
+                }
+                let default_prefix = config.identity.default_log_prefix();
+                validate_log_prefix(&default_prefix)?
+            }
+        };
 
         let signer_spki = config.signer.public_key().spki_der();
         let mirror_spki = config.mirror.spki_der();
@@ -956,14 +962,19 @@ pub fn restricted_router(state: CaHttp) -> Router {
 /// Public MTC trust and landmark routes.
 pub fn public_router(state: CaHttp) -> Router {
     let canonical_landmarks = state.inner.identity.canonical_landmarks_path();
-    Router::new()
+    let is_default_ca_id = state.inner.identity.ca_id_dotted() == DEFAULT_CA_TRUST_ANCHOR_ID;
+    let mut router = Router::new()
         .route("/trust", get(trust_index))
         .route("/trust/bundle.json", get(trust_bundle))
         .route("/trust/bundle.cose", get(trust_bundle_cose))
-        .route("/trust/mtc-ca-1001.pem", get(ca_pem))
+        .route("/trust/ca.pem", get(ca_pem))
         .route("/trust/landmarks", get(landmarks_text))
         .route("/trust/landmarks.cose", get(landmarks_cose))
-        .route(&canonical_landmarks, get(landmarks_text))
+        .route(&canonical_landmarks, get(landmarks_text));
+    if is_default_ca_id {
+        router = router.route("/trust/mtc-ca-1001.pem", get(ca_pem));
+    }
+    router
         .layer(DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
         .layer(
             ServiceBuilder::new()
@@ -1142,12 +1153,17 @@ async fn trust_index(State(state): State<CaHttp>) -> axum::response::Response {
         .log_operator
         .as_ref()
         .map(|_| format!("{origin}/trust/landmarks.cose"));
+    let ca_cert_path = if state.inner.identity.ca_id_dotted() == DEFAULT_CA_TRUST_ANCHOR_ID {
+        "/trust/mtc-ca-1001.pem"
+    } else {
+        "/trust/ca.pem"
+    };
     public_json_response(
         StatusCode::OK,
         &TrustIndex {
             bundle_url: format!("{origin}/trust/bundle.json"),
             signed_bundle_url,
-            ca_certificate_url: format!("{origin}/trust/mtc-ca-1001.pem"),
+            ca_certificate_url: format!("{origin}{ca_cert_path}"),
             landmarks_url: format!("{origin}/trust/landmarks"),
             signed_landmarks_url,
         },
@@ -2105,7 +2121,7 @@ mod tests {
             }],
             public_origin: "https://127.0.0.1:8443".to_owned(),
             bundle_signer: Some(Arc::new(bundle_signer)),
-            log_prefix_url: None,
+            log_prefix_url: namespace_suffix.map(|_| DEFAULT_LOG_PREFIX.to_owned()),
             ca_validity: None,
             blocked_spkis: Vec::new(),
             max_active_landmarks: None,

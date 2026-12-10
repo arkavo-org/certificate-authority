@@ -2,8 +2,11 @@
 //!
 //! Enforces pure ML-DSA (`CKM_ML_DSA`) with an empty context, verifies exact
 //! [`MlDsaLevel::signature_len`] and signature validity against the token's
-//! public key on every sign call, checks non-extractability when opening via
-//! `cryptoki`, and never exports private key material.
+//! public key on startup and on every sign call, requires non-extractable &
+//! sensitive private key attributes (`CKA_EXTRACTABLE=false`, `CKA_SENSITIVE=true`,
+//! `CKA_SIGN=true`, matching `CKA_PARAMETER_SET`), shares one initialized
+//! `Pkcs11` module context per path so CA cosigner and Log Operator can coexist
+//! on the same HSM token, and never exports private key material.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -13,6 +16,10 @@ use arkavo_ca_api::{MlDsaKey, MlDsaLevel, MlDsaPublicKey};
 use serde::{Deserialize, Serialize};
 
 use crate::signer::{Signer, SignerError, SignerRole};
+
+/// Domain-separated startup self-test prefix proving the private key handle
+/// pairs cryptographically with the advertised public key before serving.
+const STARTUP_SELF_TEST_PREFIX: &[u8] = b"arkavo-ca-pkcs11-startup-self-test-v1\0";
 
 /// Configuration for opening a PKCS#11 ML-DSA signing key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,10 +38,11 @@ pub struct Pkcs11Config {
     /// Optional hex-encoded `CKA_ID` disambiguating keys with the same label.
     #[serde(default)]
     pub key_id_hex: Option<String>,
-    /// Optional `0600` non-symlink file containing the PKCS#11 user PIN.
+    /// Optional `0600` non-symlink file containing the PKCS#11 user PIN (preferred).
     #[serde(default)]
     pub pin_file: Option<PathBuf>,
     /// Optional environment variable name supplying the PKCS#11 user PIN.
+    /// Prefer `pin_file` in production so the PIN does not reside in process env.
     #[serde(default)]
     pub pin_env: Option<String>,
     /// Optional expected ML-DSA SPKI PEM path for startup cross-verification
@@ -58,6 +66,70 @@ impl fmt::Debug for Pkcs11Config {
     }
 }
 
+/// Extracted PKCS#11 private-key policy attributes validated fail-closed at startup.
+#[cfg(any(feature = "pkcs11", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrivateKeyAttributes {
+    pub extractable: Option<bool>,
+    pub sensitive: Option<bool>,
+    pub sign: Option<bool>,
+    pub never_extractable: Option<bool>,
+    pub always_sensitive: Option<bool>,
+    pub parameter_set: Option<MlDsaLevel>,
+}
+
+/// Validates that a PKCS#11 private key object explicitly reports non-extractable,
+/// sensitive, signing-capable, and role-matching ML-DSA attributes.
+///
+/// Fails closed if `C_GetAttributeValue` omitted any required attribute
+/// (`CKA_EXTRACTABLE`, `CKA_SENSITIVE`, `CKA_SIGN`, `CKA_PARAMETER_SET`), or if
+/// `CKA_NEVER_EXTRACTABLE=false` or `CKA_ALWAYS_SENSITIVE=false`.
+#[cfg(any(feature = "pkcs11", test))]
+pub(crate) fn validate_private_key_attributes(
+    role: SignerRole,
+    attrs: &PrivateKeyAttributes,
+) -> Result<(), SignerError> {
+    if attrs.extractable != Some(false) {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key must explicitly report CKA_EXTRACTABLE=false",
+        ));
+    }
+    if attrs.sensitive != Some(true) {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key must explicitly report CKA_SENSITIVE=true",
+        ));
+    }
+    if attrs.sign != Some(true) {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key must explicitly report CKA_SIGN=true",
+        ));
+    }
+    if attrs.never_extractable == Some(false) {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key reports CKA_NEVER_EXTRACTABLE=false",
+        ));
+    }
+    if attrs.always_sensitive == Some(false) {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key reports CKA_ALWAYS_SENSITIVE=false",
+        ));
+    }
+    let Some(actual) = attrs.parameter_set else {
+        return Err(SignerError::Backend(
+            "PKCS#11 private key missing required CKA_PARAMETER_SET attribute",
+        ));
+    };
+    let expected = role.level();
+    if actual != expected {
+        return Err(SignerError::Level {
+            role,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Safe abstraction over an authenticated PKCS#11 token session bound to one
 /// non-exportable ML-DSA private key handle.
 pub trait Pkcs11Session: Send + Sync {
@@ -74,9 +146,10 @@ pub trait Pkcs11Session: Send + Sync {
 
 /// Feature-gated PKCS#11 HSM signer implementing [`Signer`].
 ///
-/// The hardware session cannot export a seed or PKCS#8 key. Every signature
-/// returned by the token is length-checked and verified against the token's
-/// public key before being handed to the caller.
+/// The hardware session cannot export a seed or PKCS#8 key. Startup performs a
+/// sign+verify self-test proving the private handle pairs with the advertised
+/// public key, and every runtime signature is length-checked and verified
+/// against the public key before being returned.
 pub struct Pkcs11Signer {
     role: SignerRole,
     session: Box<dyn Pkcs11Session>,
@@ -93,12 +166,13 @@ impl fmt::Debug for Pkcs11Signer {
 
 impl Pkcs11Signer {
     /// Wraps an already-opened [`Pkcs11Session`] after enforcing that its
-    /// ML-DSA parameter set matches `role.level()`.
+    /// ML-DSA parameter set matches `role.level()` and performing a startup
+    /// sign+verify self-test proving private/public key pairing.
     ///
     /// # Errors
     ///
     /// Returns [`SignerError::Level`] if the token key's parameter set does not
-    /// match `role.level()`.
+    /// match `role.level()`, or fails closed if the startup self-test fails.
     pub fn from_session(
         role: SignerRole,
         session: Box<dyn Pkcs11Session>,
@@ -112,19 +186,35 @@ impl Pkcs11Signer {
                 actual,
             });
         }
+        // Prove at startup that the private key handle actually matches the
+        // advertised public key before exposing trust bundles or /readyz.
+        let mut challenge = Vec::with_capacity(STARTUP_SELF_TEST_PREFIX.len() + 32);
+        challenge.extend_from_slice(STARTUP_SELF_TEST_PREFIX);
+        challenge.extend_from_slice(role.to_string().as_bytes());
+        let sig = session.sign_pure_ml_dsa(&challenge)?;
+        if sig.len() != expected.signature_len() {
+            return Err(SignerError::SignatureLength);
+        }
+        session
+            .public_key()
+            .verify(&challenge, &sig)
+            .map_err(|_| SignerError::Backend("PKCS#11 startup key-pairing self-test failed"))?;
         Ok(Self { role, session })
     }
 
-    /// Opens a PKCS#11 module, logs into the configured slot/token, locates the
-    /// non-exportable ML-DSA key matching `role.level()`, and returns a signer handle.
+    /// Opens a PKCS#11 module (sharing one initialized context per module path),
+    /// logs into the configured slot/token, enforces non-extractable & sensitive
+    /// key attributes, verifies public/private pairing via startup self-test,
+    /// and returns a signer handle.
     ///
     /// Requires the `pkcs11` Cargo feature to be enabled.
     ///
     /// # Errors
     ///
     /// Fails closed if the `pkcs11` feature is disabled, the module or slot cannot
-    /// be opened, login fails, the key is extractable or has the wrong ML-DSA
-    /// parameter set, or multiple ambiguous keys match.
+    /// be opened, login fails, required security attributes are missing or violated,
+    /// the parameter set mismatches `role`, multiple ambiguous keys match, or
+    /// the startup self-test fails.
     #[cfg(feature = "pkcs11")]
     pub fn open(role: SignerRole, config: &Pkcs11Config) -> Result<Self, SignerError> {
         let session = cryptoki_driver::CryptokiSession::open(role, config)?;
@@ -171,10 +261,11 @@ impl Signer for Pkcs11Signer {
 /// Deterministic in-process PKCS#11 token simulator for CI and unit/integration
 /// testing without physical HSM hardware.
 ///
-/// Supports injecting session errors, truncated signatures, and bit-flipped
-/// signatures to verify fail-closed behavior.
+/// Supports injecting session errors, truncated signatures, bit-flipped
+/// signatures, and mismatched public keys to verify fail-closed behavior.
 pub struct MockPkcs11Session {
     key: MlDsaKey,
+    advertised_public: MlDsaPublicKey,
     fail_sign: AtomicBool,
     truncate_sig: AtomicBool,
     corrupt_sig: AtomicBool,
@@ -183,8 +274,8 @@ pub struct MockPkcs11Session {
 impl fmt::Debug for MockPkcs11Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MockPkcs11Session")
-            .field("key_id", &self.key.public_key().key_id())
-            .field("level", &self.key.level())
+            .field("key_id", &self.advertised_public.key_id())
+            .field("level", &self.advertised_public.level())
             .finish()
     }
 }
@@ -196,8 +287,29 @@ impl MockPkcs11Session {
     ///
     /// Fails if key generation fails.
     pub fn generate(level: MlDsaLevel) -> Result<Self, SignerError> {
+        let key = MlDsaKey::generate(level)?;
+        let advertised_public = key.public_key().clone();
         Ok(Self {
-            key: MlDsaKey::generate(level)?,
+            key,
+            advertised_public,
+            fail_sign: AtomicBool::new(false),
+            truncate_sig: AtomicBool::new(false),
+            corrupt_sig: AtomicBool::new(false),
+        })
+    }
+
+    /// Creates a mock HSM session advertising a DIFFERENT public key than its
+    /// private signing key (for testing startup key-pairing self-test rejection).
+    ///
+    /// # Errors
+    ///
+    /// Fails if key generation fails.
+    pub fn generate_with_mismatched_public(level: MlDsaLevel) -> Result<Self, SignerError> {
+        let key = MlDsaKey::generate(level)?;
+        let other = MlDsaKey::generate(level)?;
+        Ok(Self {
+            key,
+            advertised_public: other.public_key().clone(),
             fail_sign: AtomicBool::new(false),
             truncate_sig: AtomicBool::new(false),
             corrupt_sig: AtomicBool::new(false),
@@ -222,7 +334,7 @@ impl MockPkcs11Session {
 
 impl Pkcs11Session for MockPkcs11Session {
     fn public_key(&self) -> &MlDsaPublicKey {
-        self.key.public_key()
+        &self.advertised_public
     }
 
     fn sign_pure_ml_dsa(&self, msg: &[u8]) -> Result<Vec<u8>, SignerError> {
@@ -244,12 +356,14 @@ impl Pkcs11Session for MockPkcs11Session {
 
 #[cfg(feature = "pkcs11")]
 mod cryptoki_driver {
-    use std::path::Path;
-    use std::sync::Mutex;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    use arkavo_ca_api::keys::{check_private_permissions, pem_decode};
+    use arkavo_ca_api::keys::{pem_decode, read_private_file_string};
     use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
     use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
+    use cryptoki::error::{Error as CryptokiError, RvError};
     use cryptoki::mechanism::Mechanism;
     use cryptoki::mechanism::dsa::{HedgeType, SignAdditionalContext};
     use cryptoki::object::{
@@ -259,11 +373,45 @@ mod cryptoki_driver {
     use cryptoki::types::AuthPin;
     use zeroize::Zeroizing;
 
-    use super::{Pkcs11Config, Pkcs11Session};
+    use super::{
+        Pkcs11Config, Pkcs11Session, PrivateKeyAttributes, validate_private_key_attributes,
+    };
     use crate::signer::{SignerError, SignerRole};
 
+    /// Shared initialized `Pkcs11` module contexts keyed by canonical module path
+    /// so multiple signer roles (e.g., `CaCosigner` + `LogOperator`) can open
+    /// sessions against the same HSM module without double `C_Initialize`.
+    static SHARED_MODULES: OnceLock<Mutex<HashMap<PathBuf, Arc<Pkcs11>>>> = OnceLock::new();
+
+    fn shared_pkcs11_context(module_path: &Path) -> Result<Arc<Pkcs11>, SignerError> {
+        if !module_path.is_absolute() {
+            return Err(SignerError::Backend(
+                "PKCS#11 module_path must be an absolute path",
+            ));
+        }
+        let canonical = std::fs::canonicalize(module_path)
+            .map_err(|_| SignerError::Backend("PKCS#11 module_path not found"))?;
+        let registry = SHARED_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = registry
+            .lock()
+            .map_err(|_| SignerError::Backend("PKCS#11 registry lock poisoned"))?;
+        if let Some(existing) = guard.get(&canonical) {
+            return Ok(Arc::clone(existing));
+        }
+        let ctx = Pkcs11::new(&canonical)
+            .map_err(|_| SignerError::Backend("failed to load PKCS#11 module"))?;
+        match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+            Ok(()) => {}
+            Err(CryptokiError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+            Err(_) => return Err(SignerError::Backend("PKCS#11 C_Initialize failed")),
+        }
+        let shared = Arc::new(ctx);
+        guard.insert(canonical, Arc::clone(&shared));
+        Ok(shared)
+    }
+
     pub(super) struct CryptokiSession {
-        _ctx: Pkcs11,
+        _ctx: Arc<Pkcs11>,
         session: Mutex<Session>,
         key_handle: ObjectHandle,
         public_key: MlDsaPublicKey,
@@ -289,11 +437,7 @@ mod cryptoki_driver {
                 None => None,
             };
 
-            let ctx = Pkcs11::new(&config.module_path)
-                .map_err(|_| SignerError::Backend("failed to load PKCS#11 module"))?;
-            ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
-                .map_err(|_| SignerError::Backend("PKCS#11 C_Initialize failed"))?;
-
+            let ctx = shared_pkcs11_context(&config.module_path)?;
             let slots = ctx
                 .get_slots_with_token()
                 .map_err(|_| SignerError::Backend("PKCS#11 get_slots_with_token failed"))?;
@@ -304,9 +448,12 @@ mod cryptoki_driver {
                 .map_err(|_| SignerError::Backend("PKCS#11 open_ro_session failed"))?;
 
             if let Some(pin) = load_pin(config)? {
-                session
-                    .login(UserType::User, Some(&pin))
-                    .map_err(|_| SignerError::Backend("PKCS#11 user login failed"))?;
+                match session.login(UserType::User, Some(&pin)) {
+                    Ok(()) => {}
+                    // Login state is shared per application per token across sessions.
+                    Err(CryptokiError::Pkcs11(RvError::UserAlreadyLoggedIn, _)) => {}
+                    Err(_) => return Err(SignerError::Backend("PKCS#11 user login failed")),
+                }
             }
 
             let mut priv_template = vec![
@@ -327,37 +474,37 @@ mod cryptoki_driver {
             }
             let key_handle = priv_handles[0];
 
-            // Enforce non-extractable private key and exact role parameter set.
-            let attrs = session
+            // Enforce ALL required non-exportable, sensitive, signing, and parameter-set
+            // attributes fail-closed (explicit presence required).
+            let raw_attrs = session
                 .get_attributes(
                     key_handle,
                     &[
                         AttributeType::Extractable,
+                        AttributeType::Sensitive,
+                        AttributeType::Sign,
+                        AttributeType::NeverExtractable,
+                        AttributeType::AlwaysSensitive,
                         AttributeType::ParameterSet,
                     ],
                 )
                 .map_err(|_| SignerError::Backend("PKCS#11 get_attributes failed"))?;
-            for attr in attrs {
+            let mut parsed = PrivateKeyAttributes::default();
+            for attr in raw_attrs {
                 match attr {
-                    Attribute::Extractable(true) => {
-                        return Err(SignerError::Backend(
-                            "PKCS#11 private key must be non-extractable (CKA_EXTRACTABLE=false)",
-                        ));
-                    }
+                    Attribute::Extractable(v) => parsed.extractable = Some(v),
+                    Attribute::Sensitive(v) => parsed.sensitive = Some(v),
+                    Attribute::Sign(v) => parsed.sign = Some(v),
+                    Attribute::NeverExtractable(v) => parsed.never_extractable = Some(v),
+                    Attribute::AlwaysSensitive(v) => parsed.always_sensitive = Some(v),
                     Attribute::ParameterSet(param) => {
-                        let actual = param_set_to_level(MlDsaParameterSetType::from(param))?;
-                        let expected = role.level();
-                        if actual != expected {
-                            return Err(SignerError::Level {
-                                role,
-                                expected,
-                                actual,
-                            });
-                        }
+                        parsed.parameter_set =
+                            Some(param_set_to_level(MlDsaParameterSetType::from(param))?);
                     }
                     _ => {}
                 }
             }
+            validate_private_key_attributes(role, &parsed)?;
 
             let expected_spki = match &config.spki_pem {
                 Some(path) => Some(load_expected_spki(path, role)?),
@@ -459,11 +606,8 @@ mod cryptoki_driver {
 
     fn load_pin(config: &Pkcs11Config) -> Result<Option<AuthPin>, SignerError> {
         if let Some(path) = &config.pin_file {
-            check_private_permissions(path)?;
-            let raw = Zeroizing::new(
-                std::fs::read_to_string(path)
-                    .map_err(|_| SignerError::Backend("failed to read PKCS#11 pin_file"))?,
-            );
+            // Single-open O_NOFOLLOW + 0600 check + read (TOCTOU-free).
+            let raw = read_private_file_string(path)?;
             let trimmed = raw.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 return Err(SignerError::Backend("PKCS#11 pin_file is empty"));
@@ -515,27 +659,30 @@ mod cryptoki_driver {
             )
             .map_err(|_| SignerError::Backend("PKCS#11 public key get_attributes failed"))?;
         let mut raw_value: Option<Vec<u8>> = None;
-        let mut level = role.level();
+        let mut level: Option<MlDsaLevel> = None;
         for attr in attrs {
             match attr {
                 Attribute::Value(v) => raw_value = Some(v),
                 Attribute::ParameterSet(p) => {
-                    level = param_set_to_level(MlDsaParameterSetType::from(p))?;
+                    level = Some(param_set_to_level(MlDsaParameterSetType::from(p))?);
                 }
                 _ => {}
             }
         }
-        if level != role.level() {
+        let actual = level.ok_or(SignerError::Backend(
+            "PKCS#11 public key object missing CKA_PARAMETER_SET",
+        ))?;
+        if actual != role.level() {
             return Err(SignerError::Level {
                 role,
                 expected: role.level(),
-                actual: level,
+                actual,
             });
         }
         let raw = raw_value.ok_or(SignerError::Backend(
             "PKCS#11 public key object missing CKA_VALUE",
         ))?;
-        Ok(Some(MlDsaPublicKey::from_raw(level, &raw)?))
+        Ok(Some(MlDsaPublicKey::from_raw(actual, &raw)?))
     }
 
     fn load_expected_spki(path: &Path, role: SignerRole) -> Result<MlDsaPublicKey, SignerError> {
@@ -578,5 +725,159 @@ mod cryptoki_driver {
             out.push(byte);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn valid_attrs(level: MlDsaLevel) -> PrivateKeyAttributes {
+        PrivateKeyAttributes {
+            extractable: Some(false),
+            sensitive: Some(true),
+            sign: Some(true),
+            never_extractable: Some(true),
+            always_sensitive: Some(true),
+            parameter_set: Some(level),
+        }
+    }
+
+    #[test]
+    fn pkcs11_attribute_validator_fails_closed_on_missing_or_unsafe_attributes() {
+        assert!(validate_private_key_attributes(
+            SignerRole::CaCosigner,
+            &valid_attrs(MlDsaLevel::L44)
+        )
+        .is_ok());
+
+        // Missing CKA_EXTRACTABLE fails closed.
+        let mut missing_ext = valid_attrs(MlDsaLevel::L44);
+        missing_ext.extractable = None;
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &missing_ext).is_err());
+
+        // CKA_EXTRACTABLE=true fails closed.
+        let mut ext_true = valid_attrs(MlDsaLevel::L44);
+        ext_true.extractable = Some(true);
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &ext_true).is_err());
+
+        // Missing or false CKA_SENSITIVE fails closed.
+        let mut no_sens = valid_attrs(MlDsaLevel::L44);
+        no_sens.sensitive = None;
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &no_sens).is_err());
+        no_sens.sensitive = Some(false);
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &no_sens).is_err());
+
+        // Missing or false CKA_SIGN fails closed.
+        let mut no_sign = valid_attrs(MlDsaLevel::L44);
+        no_sign.sign = Some(false);
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &no_sign).is_err());
+
+        // CKA_NEVER_EXTRACTABLE=false or CKA_ALWAYS_SENSITIVE=false fails closed.
+        let mut bad_never = valid_attrs(MlDsaLevel::L44);
+        bad_never.never_extractable = Some(false);
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &bad_never).is_err());
+        let mut bad_always = valid_attrs(MlDsaLevel::L44);
+        bad_always.always_sensitive = Some(false);
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &bad_always).is_err());
+
+        // Missing or mismatched CKA_PARAMETER_SET fails closed.
+        let mut no_param = valid_attrs(MlDsaLevel::L44);
+        no_param.parameter_set = None;
+        assert!(validate_private_key_attributes(SignerRole::CaCosigner, &no_param).is_err());
+        let wrong_param = valid_attrs(MlDsaLevel::L87);
+        assert!(matches!(
+            validate_private_key_attributes(SignerRole::CaCosigner, &wrong_param),
+            Err(SignerError::Level {
+                role: SignerRole::CaCosigner,
+                expected: MlDsaLevel::L44,
+                actual: MlDsaLevel::L87
+            })
+        ));
+    }
+
+    #[test]
+    fn pkcs11_startup_self_test_rejects_mismatched_public_key() {
+        let mismatched =
+            MockPkcs11Session::generate_with_mismatched_public(MlDsaLevel::L44).expect("mock");
+        let err = Pkcs11Signer::from_session(SignerRole::CaCosigner, Box::new(mismatched))
+            .expect_err("mismatched pubkey must fail startup self-test");
+        assert!(matches!(err, SignerError::Backend(_)));
+    }
+
+    #[cfg(feature = "pkcs11")]
+    #[test]
+    fn pkcs11_rejects_relative_module_path() {
+        let cfg = Pkcs11Config {
+            module_path: PathBuf::from("relative/libpkcs11.so"),
+            slot_id: None,
+            token_label: Some("tok".to_owned()),
+            key_label: "ca-cosigner".to_owned(),
+            key_id_hex: None,
+            pin_file: None,
+            pin_env: None,
+            spki_pem: None,
+        };
+        let err = Pkcs11Signer::open(SignerRole::CaCosigner, &cfg).expect_err("relative path");
+        assert!(matches!(err, SignerError::Backend(_)));
+    }
+
+    #[cfg(feature = "pkcs11")]
+    #[test]
+    fn pkcs11_cryptoki_session_shares_module_and_login_against_softhsm2() {
+        let Ok(lib_path) = std::env::var("ARKAVO_TEST_SOFTHSM2_LIB") else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_pin = dir.path().join("bad.pin");
+        let good_pin = dir.path().join("good.pin");
+        arkavo_ca_api::keys::write_private_file(&bad_pin, b"000000\n").expect("write bad pin");
+        arkavo_ca_api::keys::write_private_file(&good_pin, b"123456\n").expect("write good pin");
+
+        // 1. Bad PIN fails login before any session logs in.
+        let bad_cfg = Pkcs11Config {
+            module_path: PathBuf::from(&lib_path),
+            slot_id: None,
+            token_label: Some("arkavo-ci-token".to_owned()),
+            key_label: "missing-ca-key".to_owned(),
+            key_id_hex: None,
+            pin_file: Some(bad_pin),
+            pin_env: None,
+            spki_pem: None,
+        };
+        let err = Pkcs11Signer::open(SignerRole::CaCosigner, &bad_cfg).expect_err("bad pin");
+        assert!(
+            matches!(err, SignerError::Backend("PKCS#11 user login failed")),
+            "unexpected error for bad pin: {err}"
+        );
+
+        // 2. Two back-to-back opens (CaCosigner + LogOperator) on the same module/token
+        // reuse the shared PKCS#11 context and tolerate UserAlreadyLoggedIn.
+        for (role, label) in [
+            (SignerRole::CaCosigner, "missing-ca-key"),
+            (SignerRole::LogOperator, "missing-op-key"),
+        ] {
+            let cfg = Pkcs11Config {
+                module_path: PathBuf::from(&lib_path),
+                slot_id: None,
+                token_label: Some("arkavo-ci-token".to_owned()),
+                key_label: label.to_owned(),
+                key_id_hex: None,
+                pin_file: Some(good_pin.clone()),
+                pin_env: None,
+                spki_pem: None,
+            };
+            let err = Pkcs11Signer::open(role, &cfg).expect_err("missing key");
+            assert!(
+                matches!(
+                    err,
+                    SignerError::Backend(
+                        "PKCS#11 private key lookup must match exactly one ML-DSA key"
+                    )
+                ),
+                "expected key lookup error after shared init + login for {role}, got: {err}"
+            );
+        }
     }
 }

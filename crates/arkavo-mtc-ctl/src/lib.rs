@@ -10,16 +10,21 @@
 //!   parameter sets, and `0600` non-symlink file permissions across all roles.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use arkavo_ca::config::CaFileConfig;
 use arkavo_ca::signer::{
     DEFAULT_PBKDF2_ITERATIONS, SignerBackend, SignerRole, require_distinct_spkis,
     seal_key_with_kms_dek, seal_key_with_passphrase, wrap_dek_with_kek,
 };
-use arkavo_ca_api::keys::{check_private_permissions, pem_decode, pem_encode};
+use arkavo_ca_api::keys::{
+    check_private_permissions, pem_decode, pem_encode, read_private_file_bytes,
+    read_private_file_string,
+};
 use arkavo_ca_api::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use der::asn1::OctetString;
@@ -29,8 +34,15 @@ use rcgen::{
     KeyUsagePurpose, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SanType,
 };
 use serde::Serialize;
-use x509_cert::ext::pkix::BasicConstraints as X509BasicConstraints;
+use x509_cert::ext::pkix::{
+    BasicConstraints as X509BasicConstraints, ExtendedKeyUsage as X509ExtendedKeyUsage,
+};
 use zeroize::Zeroizing;
+
+/// Maximum permitted service leaf certificate validity (90 days).
+pub const MAX_SERVICE_CERT_VALIDITY_HOURS: u32 = 90 * 24;
+const MAX_KMS_WRAP_STDOUT_BYTES: usize = 8 * 1024;
+const KMS_WRAP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned by `arkavo-mtc-ctl` operations. Never contains private key material.
 #[derive(Debug, thiserror::Error)]
@@ -316,10 +328,18 @@ pub fn init_internal_pki(
         .checked_add(time::Duration::days(i64::from(validity_days)))
         .ok_or_else(|| CtlError::Validation("validity overflow".to_owned()))?;
 
-    let (server_cert_pem, server_key_pem, server_pub) =
-        generate_root_ca(server_cn, not_before, not_after)?;
-    let (client_cert_pem, client_key_pem, client_pub) =
-        generate_root_ca(client_cn, not_before, not_after)?;
+    let (server_cert_pem, server_key_pem, server_pub) = generate_root_ca(
+        server_cn,
+        ExtendedKeyUsagePurpose::ServerAuth,
+        not_before,
+        not_after,
+    )?;
+    let (client_cert_pem, client_key_pem, client_pub) = generate_root_ca(
+        client_cn,
+        ExtendedKeyUsagePurpose::ClientAuth,
+        not_before,
+        not_after,
+    )?;
 
     let server_spki = server_pub.spki_der();
     let client_spki = client_pub.spki_der();
@@ -366,10 +386,10 @@ pub fn issue_service_cert(
     if cn.is_empty() {
         return Err(CtlError::Validation("CN must not be empty".to_owned()));
     }
-    if validity_hours == 0 {
-        return Err(CtlError::Validation(
-            "validity-hours must be at least 1".to_owned(),
-        ));
+    if validity_hours == 0 || validity_hours > MAX_SERVICE_CERT_VALIDITY_HOURS {
+        return Err(CtlError::Validation(format!(
+            "validity-hours must be within 1..={MAX_SERVICE_CERT_VALIDITY_HOURS}"
+        )));
     }
     if role == ServiceCertRole::Server && san_dns.is_empty() && san_ips.is_empty() {
         return Err(CtlError::Validation(
@@ -379,14 +399,14 @@ pub fn issue_service_cert(
     check_not_exists(cert_out, force)?;
     check_not_exists(key_out, force)?;
 
-    // Enforce 0600 non-symlink on CA signing key before reading.
-    check_private_permissions(ca_key_path)?;
+    // Single O_NOFOLLOW open + 0600 regular-file verification on CA signing key (TOCTOU-free).
+    let ca_key_pem = read_private_file_string(ca_key_path)?;
     let ca_cert_pem = fs::read_to_string(ca_cert_path)?;
     let ca_der = pem_decode(&ca_cert_pem, "CERTIFICATE")?;
     let ca_x509 = x509_cert::Certificate::from_der(&ca_der)?;
     let ca_pub = load_cert_public_key_from_pem(&ca_cert_pem, Some(MlDsaLevel::L87), Some(true))?;
-    let ca_key_pem = Zeroizing::new(fs::read_to_string(ca_key_path)?);
-    let ca_key_loaded = MlDsaKey::load_pem_file(ca_key_path)?;
+    validate_ca_eku_for_role(&ca_x509, role)?;
+    let ca_key_loaded = MlDsaKey::from_pkcs8_pem(&ca_key_pem)?;
     if ca_key_loaded.public_key() != &ca_pub {
         return Err(CtlError::Validation(
             "ca-key does not match ca-cert public key".to_owned(),
@@ -406,6 +426,38 @@ pub fn issue_service_cert(
     let not_after = not_before
         .checked_add(time::Duration::hours(i64::from(validity_hours)))
         .ok_or_else(|| CtlError::Validation("validity overflow".to_owned()))?;
+
+    let ca_not_before = ca_x509
+        .tbs_certificate()
+        .validity()
+        .not_before
+        .to_unix_duration()
+        .as_secs();
+    let ca_not_after = ca_x509
+        .tbs_certificate()
+        .validity()
+        .not_after
+        .to_unix_duration()
+        .as_secs();
+    let now_secs = u64::try_from(now.unix_timestamp())
+        .map_err(|_| CtlError::Validation("system clock before Unix epoch".to_owned()))?;
+    let leaf_not_after_secs = u64::try_from(not_after.unix_timestamp())
+        .map_err(|_| CtlError::Validation("leaf validity overflow".to_owned()))?;
+    if now_secs < ca_not_before {
+        return Err(CtlError::Validation(
+            "signing CA certificate is not yet valid".to_owned(),
+        ));
+    }
+    if now_secs >= ca_not_after {
+        return Err(CtlError::Validation(
+            "signing CA certificate has expired".to_owned(),
+        ));
+    }
+    if leaf_not_after_secs > ca_not_after {
+        return Err(CtlError::Validation(
+            "requested leaf validity exceeds signing CA notAfter".to_owned(),
+        ));
+    }
 
     let mut params = CertificateParams::default();
     params.not_before = not_before;
@@ -459,8 +511,22 @@ pub fn issue_service_cert(
     })
 }
 
+/// External KMS helper command options for [`seal_key_with_kms`].
+#[derive(Clone, Debug)]
+pub struct KmsWrapCommandConfig<'a> {
+    /// Absolute path to the KMS encrypt helper binary (receives raw 32-byte DEK on stdin).
+    pub program: &'a Path,
+    /// Arguments passed to the helper binary.
+    pub args: &'a [String],
+    /// Whether the helper writes standard base64 wrapped DEK to stdout (default: raw bytes).
+    pub base64_output: bool,
+}
+
 /// Seals a `0600` PKCS#8 ML-DSA private key into a `0600` JSON envelope for
 /// `arkavo-ca`'s `kms-envelope` signer backend.
+///
+/// Supports passphrase-PBKDF2 (`passphrase_file`) or local 32-byte raw/base64
+/// KEK (`kek_file`). For external KMS helpers, see [`seal_key_with_kms`].
 ///
 /// # Errors
 ///
@@ -475,6 +541,38 @@ pub fn seal_key(
     kms_key_id: Option<&str>,
     force: bool,
 ) -> Result<String, CtlError> {
+    seal_key_with_kms(
+        role,
+        key_in,
+        envelope_out,
+        passphrase_file,
+        kek_file,
+        None,
+        kms_key_id,
+        force,
+    )
+}
+
+/// Seals a `0600` PKCS#8 ML-DSA private key into a `0600` JSON envelope using
+/// passphrase-PBKDF2, a local 32-byte raw/base64 KEK file, or an external KMS
+/// wrap helper command.
+///
+/// # Errors
+///
+/// Fails closed if permissions are invalid, multiple wrap modes are given,
+/// key parameter set does not match `role`, output exists without `force`, or
+/// encryption fails.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_key_with_kms(
+    role: SignerRole,
+    key_in: &Path,
+    envelope_out: &Path,
+    passphrase_file: Option<&Path>,
+    kek_file: Option<&Path>,
+    kms_wrap: Option<&KmsWrapCommandConfig<'_>>,
+    kms_key_id: Option<&str>,
+    force: bool,
+) -> Result<String, CtlError> {
     check_not_exists(envelope_out, force)?;
     let key = MlDsaKey::load_pem_file(key_in)?;
     if key.level() != role.level() {
@@ -484,41 +582,46 @@ pub fn seal_key(
             actual: key.level(),
         }));
     }
-    let envelope = match (passphrase_file, kek_file) {
-        (Some(pass_path), None) => {
-            check_private_permissions(pass_path)?;
-            let raw = Zeroizing::new(fs::read(pass_path)?);
-            let mut end = raw.len();
-            while end > 0 && matches!(raw[end - 1], b'\n' | b'\r') {
-                end -= 1;
-            }
-            seal_key_with_passphrase(role, &key, &raw[..end], DEFAULT_PBKDF2_ITERATIONS)?
+    let modes = usize::from(passphrase_file.is_some())
+        + usize::from(kek_file.is_some())
+        + usize::from(kms_wrap.is_some());
+    if modes != 1 {
+        return Err(CtlError::Validation(
+            "seal-key requires exactly one of --passphrase-file, --kek-file, or --kms-wrap-command"
+                .to_owned(),
+        ));
+    }
+    let envelope = if let Some(pass_path) = passphrase_file {
+        let raw = read_private_file_bytes(pass_path)?;
+        let mut end = raw.len();
+        while end > 0 && matches!(raw[end - 1], b'\n' | b'\r') {
+            end -= 1;
         }
-        (None, Some(kek_path)) => {
-            let key_id = kms_key_id.ok_or_else(|| {
-                CtlError::Validation("--kms-key-id is required with --kek-file".to_owned())
-            })?;
-            check_private_permissions(kek_path)?;
-            let raw = Zeroizing::new(fs::read(kek_path)?);
-            if raw.len() != 32 {
-                return Err(CtlError::Validation(
-                    "KEK file must be exactly 32 raw bytes".to_owned(),
-                ));
-            }
-            let mut kek = Zeroizing::new([0u8; 32]);
-            kek.copy_from_slice(&raw);
-            let mut dek = Zeroizing::new([0u8; 32]);
-            SystemRandom::new()
-                .fill(&mut *dek)
-                .map_err(|_| CtlError::Validation("RNG failed".to_owned()))?;
-            let wrapped = wrap_dek_with_kek(&kek, key_id, &dek)?;
-            seal_key_with_kms_dek(role, &key, "local-kek", key_id, &dek, &wrapped)?
-        }
-        _ => {
-            return Err(CtlError::Validation(
-                "seal-key requires exactly one of --passphrase-file or --kek-file".to_owned(),
-            ));
-        }
+        seal_key_with_passphrase(role, &key, &raw[..end], DEFAULT_PBKDF2_ITERATIONS)?
+    } else if let Some(kek_path) = kek_file {
+        let key_id = kms_key_id.ok_or_else(|| {
+            CtlError::Validation("--kms-key-id is required with --kek-file".to_owned())
+        })?;
+        let raw = read_private_file_bytes(kek_path)?;
+        let kek = parse_kek_32(&raw)?;
+        let mut dek = Zeroizing::new([0u8; 32]);
+        SystemRandom::new()
+            .fill(&mut *dek)
+            .map_err(|_| CtlError::Validation("RNG failed".to_owned()))?;
+        let wrapped = wrap_dek_with_kek(&kek, key_id, &dek)?;
+        seal_key_with_kms_dek(role, &key, "local-kek", key_id, &dek, &wrapped)?
+    } else if let Some(kms_cfg) = kms_wrap {
+        let key_id = kms_key_id.ok_or_else(|| {
+            CtlError::Validation("--kms-key-id is required with --kms-wrap-command".to_owned())
+        })?;
+        let mut dek = Zeroizing::new([0u8; 32]);
+        SystemRandom::new()
+            .fill(&mut *dek)
+            .map_err(|_| CtlError::Validation("RNG failed".to_owned()))?;
+        let wrapped = run_kms_wrap_command(kms_cfg, key_id, &dek)?;
+        seal_key_with_kms_dek(role, &key, "kms-command", key_id, &dek, &wrapped)?
+    } else {
+        unreachable!("modes == 1 checked above")
     };
     let json = serde_json::to_vec_pretty(&envelope)
         .map_err(|_| CtlError::Validation("envelope JSON encoding failed".to_owned()))?;
@@ -573,27 +676,39 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
 
     if let Some(p) = &args.ca_cosigner {
         let pub_key = load_private_key_pub(p, MlDsaLevel::L44, "ca-cosigner")?;
-        entries.push(("ca-cosigner".to_owned(), pub_key, p.clone()));
+        record_role_identity(&mut entries, "ca-cosigner", pub_key, p, "--ca-cosigner")?;
     }
     if let Some(p) = &args.ca_cosigner_spki {
         let pub_key = load_spki_pem(p, MlDsaLevel::L44, "ca-cosigner-spki")?;
-        entries.push(("ca-cosigner-spki".to_owned(), pub_key, p.clone()));
+        record_role_identity(
+            &mut entries,
+            "ca-cosigner",
+            pub_key,
+            p,
+            "--ca-cosigner-spki",
+        )?;
     }
     if let Some(p) = &args.log_operator {
         let pub_key = load_private_key_pub(p, MlDsaLevel::L87, "log-operator")?;
-        entries.push(("log-operator".to_owned(), pub_key, p.clone()));
+        record_role_identity(&mut entries, "log-operator", pub_key, p, "--log-operator")?;
     }
     if let Some(p) = &args.log_operator_spki {
         let pub_key = load_spki_pem(p, MlDsaLevel::L87, "log-operator-spki")?;
-        entries.push(("log-operator-spki".to_owned(), pub_key, p.clone()));
+        record_role_identity(
+            &mut entries,
+            "log-operator",
+            pub_key,
+            p,
+            "--log-operator-spki",
+        )?;
     }
     if let Some(p) = &args.mirror_spki {
         let pub_key = load_spki_pem(p, MlDsaLevel::L44, "mirror-spki")?;
-        entries.push(("mirror-spki".to_owned(), pub_key, p.clone()));
+        record_role_identity(&mut entries, "mirror", pub_key, p, "--mirror-spki")?;
     }
     if let Some(p) = &args.mirror_cosigner {
         let pub_key = load_private_key_pub(p, MlDsaLevel::L44, "mirror-cosigner")?;
-        entries.push(("mirror-cosigner".to_owned(), pub_key, p.clone()));
+        record_role_identity(&mut entries, "mirror", pub_key, p, "--mirror-cosigner")?;
     }
     for (idx, p) in args.ra_client_spkis.iter().enumerate() {
         let label = format!("ra-client-{idx}");
@@ -603,21 +718,51 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
     if let Some(p) = &args.server_root {
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
-        entries.push(("server-root".to_owned(), pub_key, p.clone()));
+        record_role_identity(&mut entries, "server-root", pub_key, p, "--server-root")?;
     }
     if let Some(p) = &args.client_auth_root {
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
-        entries.push(("client-auth-root".to_owned(), pub_key, p.clone()));
+        record_role_identity(
+            &mut entries,
+            "client-auth-root",
+            pub_key,
+            p,
+            "--client-auth-root",
+        )?;
     }
+    let mut service_cert_spkis: Vec<Vec<u8>> = entries
+        .iter()
+        .filter(|(role, _, _)| role == "ca-restricted-leaf" || role == "ca-public-leaf")
+        .map(|(_, key, _)| key.spki_der())
+        .collect();
     for (idx, p) in args.service_certs.iter().enumerate() {
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, None, Some(false))?;
+        service_cert_spkis.push(pub_key.spki_der());
         entries.push((format!("service-cert-{idx}"), pub_key, p.clone()));
     }
-    for p in &args.service_keys {
+    let mut seen_service_keys: Vec<Vec<u8>> = Vec::with_capacity(args.service_keys.len());
+    for (idx, p) in args.service_keys.iter().enumerate() {
         // Verify strict 0600 non-symlink permissions and valid ML-DSA PKCS#8.
-        let _ = MlDsaKey::load_pem_file(p)?;
+        let key = MlDsaKey::load_pem_file(p)?;
+        let spki = key.public_key().spki_der();
+        if seen_service_keys.contains(&spki) {
+            return Err(CtlError::Validation(format!(
+                "duplicate service private key at {}",
+                p.display()
+            )));
+        }
+        seen_service_keys.push(spki.clone());
+        // If paired with a verified service leaf cert, it is allowed to match that
+        // leaf cert; otherwise record it so reuse of CA/mirror/RA/root keys fails closed.
+        if !service_cert_spkis.contains(&spki) {
+            entries.push((
+                format!("service-key-{idx}"),
+                key.public_key().clone(),
+                p.clone(),
+            ));
+        }
     }
 
     if entries.is_empty() {
@@ -679,7 +824,6 @@ fn collect_from_ca_config(
         }
         SignerBackend::KmsEnvelope => {
             if let Some(env_cfg) = &cfg.ca_cosigner_envelope {
-                check_private_permissions(&env_cfg.envelope_path)?;
                 if let Some(pass) = &env_cfg.passphrase_file {
                     check_private_permissions(pass)?;
                 }
@@ -713,17 +857,25 @@ fn collect_from_ca_config(
         }
         Some(SignerBackend::KmsEnvelope) => {
             if let Some(env_cfg) = &cfg.bundle_signer_envelope {
-                check_private_permissions(&env_cfg.envelope_path)?;
+                if let Some(pass) = &env_cfg.passphrase_file {
+                    check_private_permissions(pass)?;
+                }
+                if let Some(kek) = &env_cfg.kek_file {
+                    check_private_permissions(kek)?;
+                }
                 let pub_key = load_envelope_pub(&env_cfg.envelope_path, MlDsaLevel::L87)?;
                 entries.push(("log-operator".to_owned(), pub_key, env_cfg.envelope_path.clone()));
             }
         }
         Some(SignerBackend::Pkcs11) => {
-            if let Some(p11) = &cfg.bundle_signer_pkcs11
-                && let Some(spki_pem) = &p11.spki_pem
-            {
-                let pub_key = load_spki_pem(spki_pem, MlDsaLevel::L87, "log-operator")?;
-                entries.push(("log-operator".to_owned(), pub_key, spki_pem.clone()));
+            if let Some(p11) = &cfg.bundle_signer_pkcs11 {
+                if let Some(pin_file) = &p11.pin_file {
+                    check_private_permissions(pin_file)?;
+                }
+                if let Some(spki_pem) = &p11.spki_pem {
+                    let pub_key = load_spki_pem(spki_pem, MlDsaLevel::L87, "log-operator")?;
+                    entries.push(("log-operator".to_owned(), pub_key, spki_pem.clone()));
+                }
             }
         }
     }
@@ -798,7 +950,7 @@ fn collect_from_ca_config(
 
 fn ca_params_from_x509(cert: &x509_cert::Certificate) -> Result<CertificateParams, CtlError> {
     let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.distinguished_name = rcgen::DistinguishedName::new();
 
@@ -837,6 +989,7 @@ fn ca_params_from_x509(cert: &x509_cert::Certificate) -> Result<CertificateParam
 
 fn generate_root_ca(
     cn: &str,
+    eku: ExtendedKeyUsagePurpose,
     not_before: time::OffsetDateTime,
     not_after: time::OffsetDateTime,
 ) -> Result<(String, Zeroizing<String>, MlDsaPublicKey), CtlError> {
@@ -845,13 +998,161 @@ fn generate_root_ca(
     let mut params = CertificateParams::default();
     params.not_before = not_before;
     params.not_after = not_after;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.extended_key_usages = vec![eku];
     params.distinguished_name.push(DnType::CommonName, cn);
     let cert = params.self_signed(&key)?;
     let cert_pem = cert.pem();
     let pub_key = load_cert_public_key_from_pem(&cert_pem, Some(MlDsaLevel::L87), Some(true))?;
     Ok((cert_pem, key_pem, pub_key))
+}
+
+fn validate_ca_eku_for_role(
+    ca_cert: &x509_cert::Certificate,
+    role: ServiceCertRole,
+) -> Result<(), CtlError> {
+    let eku_oid = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.37");
+    let Some(ext) = ca_cert
+        .tbs_certificate()
+        .extensions()
+        .into_iter()
+        .flatten()
+        .find(|e| e.extn_id == eku_oid)
+    else {
+        return Ok(());
+    };
+    let eku = X509ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())
+        .map_err(|_| CtlError::Validation("signing CA has malformed ExtendedKeyUsage".to_owned()))?;
+    let required = match role {
+        ServiceCertRole::Server => der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1"),
+        ServiceCertRole::Client => der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2"),
+    };
+    if !eku.0.contains(&required) {
+        return Err(CtlError::Validation(format!(
+            "signing CA certificate EKU does not permit issuing {} certificates",
+            role.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn record_role_identity(
+    entries: &mut Vec<(String, MlDsaPublicKey, PathBuf)>,
+    canonical_role: &str,
+    pub_key: MlDsaPublicKey,
+    path: &Path,
+    source_label: &str,
+) -> Result<(), CtlError> {
+    if let Some((_, existing_pub, _)) = entries.iter().find(|(r, _, _)| r == canonical_role) {
+        if *existing_pub != pub_key {
+            return Err(CtlError::Validation(format!(
+                "{source_label} public key does not match {canonical_role}"
+            )));
+        }
+        return Ok(());
+    }
+    entries.push((canonical_role.to_owned(), pub_key, path.to_path_buf()));
+    Ok(())
+}
+
+fn parse_kek_32(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, CtlError> {
+    if raw.len() == 32 {
+        let mut kek = Zeroizing::new([0u8; 32]);
+        kek.copy_from_slice(raw);
+        return Ok(kek);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        CtlError::Validation("KEK file must be 32 raw bytes or base64-encoded 32 bytes".to_owned())
+    })?;
+    let decoded = Zeroizing::new(aws_base64_decode(text.trim())?);
+    if decoded.len() != 32 {
+        return Err(CtlError::Validation(
+            "decoded KEK must be exactly 32 bytes".to_owned(),
+        ));
+    }
+    let mut kek = Zeroizing::new([0u8; 32]);
+    kek.copy_from_slice(&decoded);
+    Ok(kek)
+}
+
+fn run_kms_wrap_command(
+    cfg: &KmsWrapCommandConfig<'_>,
+    kms_key_id: &str,
+    dek: &[u8; 32],
+) -> Result<Vec<u8>, CtlError> {
+    if !cfg.program.is_absolute() {
+        return Err(CtlError::Validation(
+            "--kms-wrap-command must be an absolute path".to_owned(),
+        ));
+    }
+    let mut child = Command::new(cfg.program)
+        .args(cfg.args)
+        .env_clear()
+        .env("ARKAVO_KMS_KEY_ID", kms_key_id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(dek)?;
+    }
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CtlError::Validation("KMS wrap command stdout unavailable".to_owned()))?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout_pipe
+            .by_ref()
+            .take((MAX_KMS_WRAP_STDOUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        res.map(|_| buf)
+    });
+    let deadline = Instant::now() + KMS_WRAP_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(CtlError::Validation(
+                        "KMS wrap command timed out".to_owned(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = reader_handle
+        .join()
+        .map_err(|_| CtlError::Validation("KMS wrap command reader panicked".to_owned()))??;
+    if !status.success() {
+        return Err(CtlError::Validation(
+            "KMS wrap command exited with non-zero status".to_owned(),
+        ));
+    }
+    if stdout.len() > MAX_KMS_WRAP_STDOUT_BYTES {
+        return Err(CtlError::Validation(
+            "KMS wrap command stdout exceeded maximum size".to_owned(),
+        ));
+    }
+    let wrapped = if cfg.base64_output {
+        let text = std::str::from_utf8(&stdout).map_err(|_| {
+            CtlError::Validation("KMS wrap command output is not valid UTF-8 base64".to_owned())
+        })?;
+        aws_base64_decode(text.trim())?
+    } else {
+        stdout
+    };
+    if wrapped.is_empty() {
+        return Err(CtlError::Validation(
+            "KMS wrap command returned empty wrapped DEK".to_owned(),
+        ));
+    }
+    Ok(wrapped)
 }
 
 fn load_private_key_pub(
@@ -889,7 +1190,7 @@ fn load_spki_pem(
 }
 
 fn load_envelope_pub(path: &Path, expected: MlDsaLevel) -> Result<MlDsaPublicKey, CtlError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_private_file_bytes(path)?;
     let env: arkavo_ca::SealedKeyEnvelope = serde_json::from_slice(&bytes)
         .map_err(|_| CtlError::Validation(format!("invalid envelope JSON at {}", path.display())))?;
     let spki_der = aws_base64_decode(&env.public_key_spki_b64)?;
@@ -992,44 +1293,19 @@ fn ensure_parent(path: &Path) -> Result<(), CtlError> {
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), CtlError> {
-    ensure_parent(path)?;
-    if !force {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                CtlError::Exists(path.display().to_string())
-            } else {
-                CtlError::Io(err)
-            }
-        })?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        return Ok(());
-    }
-    // Atomic replacement for key/cert rotation with --force: temp file (0600, O_NOFOLLOW) + fsync + rename.
-    let tmp = temp_sibling(path)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomic_with_mode(path, bytes, force, 0o600)
 }
 
 fn write_public_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), CtlError> {
+    write_atomic_with_mode(path, bytes, force, 0o644)
+}
+
+fn write_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    force: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+) -> Result<(), CtlError> {
     ensure_parent(path)?;
     if !force {
         let mut opts = OpenOptions::new();
@@ -1037,7 +1313,7 @@ fn write_public_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), Ctl
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts.open(path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1046,24 +1322,61 @@ fn write_public_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), Ctl
                 CtlError::Io(err)
             }
         })?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let res = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = res {
+            let _ = fs::remove_file(path);
+            return Err(CtlError::Io(err));
+        }
+        sync_parent_dir(path);
         return Ok(());
     }
+    // Atomic replacement for key/cert rotation with --force: temp file (O_NOFOLLOW) + fsync + rename + dir fsync.
     let tmp = temp_sibling(path)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    fs::rename(&tmp, path)?;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CtlError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CtlError::Io(err));
+    }
+    sync_parent_dir(path);
     Ok(())
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(handle) = fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn temp_sibling(path: &Path) -> Result<PathBuf, CtlError> {

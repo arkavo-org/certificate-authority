@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use arkavo_ca::SignerRole;
 use arkavo_mtc_ctl::{
-    CtlError, KeygenRole, ServiceCertRole, VerifyWiringArgs, init_internal_pki, issue_service_cert,
-    keygen, seal_key, verify_wiring,
+    CtlError, KeygenRole, KmsWrapCommandConfig, ServiceCertRole, VerifyWiringArgs,
+    init_internal_pki, issue_service_cert, keygen, seal_key_with_kms, verify_wiring,
 };
 use clap::{Parser, Subcommand};
 
@@ -109,10 +109,19 @@ enum Command {
         /// Optional 0600 passphrase file (PBKDF2-HMAC-SHA256 + AES-256-GCM).
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
-        /// Optional 0600 32-byte local KEK file (AES-256-GCM DEK wrap).
+        /// Optional 0600 32-byte raw or base64 local KEK file (AES-256-GCM DEK wrap).
         #[arg(long)]
         kek_file: Option<PathBuf>,
-        /// KMS key identifier (required with --kek-file).
+        /// Optional absolute path to external KMS wrap helper binary (receives 32-byte DEK on stdin).
+        #[arg(long)]
+        kms_wrap_command: Option<PathBuf>,
+        /// Arguments passed to `--kms-wrap-command` (repeatable).
+        #[arg(long = "kms-wrap-arg")]
+        kms_wrap_arg: Vec<String>,
+        /// Whether `--kms-wrap-command` writes standard base64 wrapped DEK to stdout.
+        #[arg(long, default_value_t = false)]
+        kms_base64_output: bool,
+        /// KMS key identifier (required with --kek-file or --kms-wrap-command).
         #[arg(long)]
         kms_key_id: Option<String>,
         /// Permit overwriting an existing envelope file.
@@ -244,6 +253,9 @@ fn run(cli: Cli) -> Result<String, CtlError> {
             envelope_out,
             passphrase_file,
             kek_file,
+            kms_wrap_command,
+            kms_wrap_arg,
+            kms_base64_output,
             kms_key_id,
             force,
         } => {
@@ -256,12 +268,18 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                     ));
                 }
             };
-            let key_id = seal_key(
+            let kms_wrap = kms_wrap_command.as_deref().map(|program| KmsWrapCommandConfig {
+                program,
+                args: &kms_wrap_arg,
+                base64_output: kms_base64_output,
+            });
+            let key_id = seal_key_with_kms(
                 signer_role,
                 &key_in,
                 &envelope_out,
                 passphrase_file.as_deref(),
                 kek_file.as_deref(),
+                kms_wrap.as_ref(),
                 kms_key_id.as_deref(),
                 force,
             )?;

@@ -9,12 +9,13 @@
 //! startup and are zeroized immediately after loading into [`MlDsaKey`].
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use arkavo_ca_api::keys::{check_private_permissions, write_private_file};
+use arkavo_ca_api::keys::{read_private_file_bytes, write_private_file};
 use arkavo_ca_api::{MlDsaKey, MlDsaLevel, MlDsaPublicKey};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2;
@@ -36,11 +37,16 @@ const DEK_WRAP_AAD_PREFIX: &[u8] = b"arkavo-mtc-dek-wrap-v1\0";
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 /// Minimum accepted PBKDF2-HMAC-SHA256 iteration count when unsealing.
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Maximum accepted PBKDF2-HMAC-SHA256 iteration count when unsealing (prevents startup DoS).
+pub const MAX_PBKDF2_ITERATIONS: u32 = 5_000_000;
+/// Default timeout for external KMS unwrap helper commands.
+pub const DEFAULT_KMS_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 32;
 const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 const MAX_SECRET_FILE_BYTES: usize = 4096;
+const MAX_KMS_STDOUT_BYTES: u64 = 1024;
 
 /// On-disk JSON format of an envelope-sealed ML-DSA signing key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,13 +144,17 @@ impl KeyUnwrapper for FileKekUnwrapper {
 /// External command KMS unwrapper (e.g., an operator wrapper around `aws kms decrypt`,
 /// `gcloud kms decrypt`, Azure Key Vault, or Vault Transit).
 ///
-/// Writes `wrapped_dek` (standard base64) to child stdin and reads a 32-byte
-/// raw (or base64-encoded when `base64_output` is set) DEK from stdout into
-/// zeroized memory. Never logs stdin, stdout, or stderr.
+/// Security invariants:
+/// - Requires an absolute executable path (never resolves relative names via `PATH`).
+/// - Clears inherited environment (`env_clear`) so parent secrets (such as PKCS#11
+///   `pin_env`) are never leaked to the helper; passes only `ARKAVO_KMS_KEY_ID`.
+/// - Enforces a bounded execution timeout and strict stdout byte cap, zeroizing all
+///   secret buffers on drop and never logging stdin, stdout, or stderr.
 pub struct CommandKmsUnwrapper {
     program: PathBuf,
     args: Vec<String>,
     base64_output: bool,
+    timeout: Duration,
 }
 
 impl fmt::Debug for CommandKmsUnwrapper {
@@ -153,19 +163,28 @@ impl fmt::Debug for CommandKmsUnwrapper {
             .field("program", &self.program)
             .field("args_len", &self.args.len())
             .field("base64_output", &self.base64_output)
+            .field("timeout_secs", &self.timeout.as_secs())
             .finish()
     }
 }
 
 impl CommandKmsUnwrapper {
-    /// Creates an unwrapper that invokes `program` with `args`.
+    /// Creates an unwrapper that invokes absolute `program` with `args` and a 30s timeout.
     #[must_use]
     pub fn new(program: PathBuf, args: Vec<String>, base64_output: bool) -> Self {
         Self {
             program,
             args,
             base64_output,
+            timeout: DEFAULT_KMS_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Overrides the execution timeout for the external KMS helper command.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -175,8 +194,14 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
         kms_key_id: &str,
         wrapped_dek: &[u8],
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, SignerError> {
+        if !self.program.is_absolute() {
+            return Err(SignerError::Backend(
+                "KMS unwrap helper program must be an absolute path",
+            ));
+        }
         let mut child = Command::new(&self.program)
             .args(&self.args)
+            .env_clear()
             .env("ARKAVO_KMS_KEY_ID", kms_key_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -192,11 +217,46 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 return Err(SignerError::Backend("KMS unwrap helper stdin write failed"));
             }
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|_| SignerError::Backend("KMS unwrap helper wait failed"))?;
-        let raw_stdout = Zeroizing::new(output.stdout);
-        if !output.status.success() {
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or(SignerError::Backend("KMS unwrap helper stdout unavailable"))?;
+        let reader_handle = std::thread::spawn(move || -> Result<Zeroizing<Vec<u8>>, ()> {
+            let mut buf = Zeroizing::new(Vec::new());
+            stdout_pipe
+                .take(MAX_KMS_STDOUT_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|_| ())?;
+            Ok(buf)
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SignerError::Backend("KMS unwrap helper timed out"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SignerError::Backend("KMS unwrap helper wait failed"));
+                }
+            }
+        };
+        let raw_stdout = reader_handle
+            .join()
+            .map_err(|_| SignerError::Backend("KMS unwrap helper reader panicked"))?
+            .map_err(|()| SignerError::Backend("KMS unwrap helper stdout read failed"))?;
+        if raw_stdout.len() as u64 > MAX_KMS_STDOUT_BYTES {
+            return Err(SignerError::Backend("KMS unwrap helper stdout exceeded cap"));
+        }
+        if !exit_status.success() {
             return Err(SignerError::Backend("KMS unwrap helper exited non-zero"));
         }
         let decoded = if self.base64_output {
@@ -290,9 +350,9 @@ impl EnvelopeSealedSigner {
                 "envelope is not passphrase-wrapped",
             ));
         };
-        if *iterations < MIN_PBKDF2_ITERATIONS {
+        if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(iterations) {
             return Err(SignerError::Backend(
-                "PBKDF2 iteration count below minimum policy",
+                "PBKDF2 iteration count outside allowed policy bounds",
             ));
         }
         let salt = STANDARD
@@ -439,9 +499,9 @@ pub fn seal_key_with_passphrase(
     if passphrase.is_empty() {
         return Err(SignerError::Backend("passphrase must not be empty"));
     }
-    if iterations < MIN_PBKDF2_ITERATIONS {
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
         return Err(SignerError::Backend(
-            "PBKDF2 iteration count below minimum policy",
+            "PBKDF2 iteration count outside allowed policy bounds",
         ));
     }
     let mut salt = [0u8; SALT_LEN];
@@ -633,8 +693,7 @@ fn dek_wrap_aad(kms_key_id: &str) -> Vec<u8> {
 }
 
 fn read_envelope_file(path: &Path) -> Result<SealedKeyEnvelope, SignerError> {
-    check_private_permissions(path)?;
-    let bytes = std::fs::read(path).map_err(|_| SignerError::Backend("failed to read envelope"))?;
+    let bytes = read_private_file_bytes(path)?;
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(SignerError::Backend("envelope file too large"));
     }
@@ -642,10 +701,7 @@ fn read_envelope_file(path: &Path) -> Result<SealedKeyEnvelope, SignerError> {
 }
 
 fn read_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, SignerError> {
-    check_private_permissions(path)?;
-    let bytes = Zeroizing::new(
-        std::fs::read(path).map_err(|_| SignerError::Backend("failed to read secret file"))?,
-    );
+    let bytes = read_private_file_bytes(path)?;
     if bytes.is_empty() || bytes.len() > MAX_SECRET_FILE_BYTES {
         return Err(SignerError::Backend("secret file empty or too large"));
     }
@@ -681,4 +737,107 @@ fn trim_trailing_newlines(bytes: &[u8]) -> &[u8] {
         end -= 1;
     }
     &bytes[..end]
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pbkdf2_iteration_bounds_are_enforced_on_seal_and_unseal() {
+        let key = MlDsaKey::generate(MlDsaLevel::L44).expect("key");
+        assert!(seal_key_with_passphrase(
+            SignerRole::CaCosigner,
+            &key,
+            b"secret",
+            MIN_PBKDF2_ITERATIONS - 1,
+        )
+        .is_err());
+        assert!(seal_key_with_passphrase(
+            SignerRole::CaCosigner,
+            &key,
+            b"secret",
+            MAX_PBKDF2_ITERATIONS + 1,
+        )
+        .is_err());
+
+        // Tampering an envelope to exceed MAX_PBKDF2_ITERATIONS fails closed before deriving.
+        let mut env = seal_key_with_passphrase(
+            SignerRole::CaCosigner,
+            &key,
+            b"secret",
+            MIN_PBKDF2_ITERATIONS,
+        )
+        .expect("seal");
+        if let WrapMetadata::PassphrasePbkdf2 {
+            ref mut iterations, ..
+        } = env.wrap
+        {
+            *iterations = MAX_PBKDF2_ITERATIONS + 1;
+        }
+        assert!(EnvelopeSealedSigner::from_envelope_with_passphrase(
+            SignerRole::CaCosigner,
+            &env,
+            b"secret",
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_kms_unwrapper_enforces_abs_path_timeout_size_and_env_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Relative command path fails closed.
+        let rel = CommandKmsUnwrapper::new(PathBuf::from("bin/kms"), Vec::new(), false);
+        assert!(rel.unwrap_dek("k1", b"wrapped").is_err());
+
+        // 2. Oversized stdout fails closed.
+        let big_script = dir.path().join("big.sh");
+        std::fs::write(
+            &big_script,
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nhead -c 4096 /dev/zero | tr '\\0' 'A'\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let big = CommandKmsUnwrapper::new(big_script, Vec::new(), false);
+        assert!(big.unwrap_dek("k1", b"wrapped").is_err());
+
+        // 3. Hung helper is killed on timeout rather than hanging forever.
+        let hang_script = dir.path().join("hang.sh");
+        std::fs::write(&hang_script, "#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 30\n").expect("write");
+        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let hang = CommandKmsUnwrapper::new(hang_script, Vec::new(), false)
+            .with_timeout(Duration::from_millis(200));
+        let start = Instant::now();
+        assert!(hang.unwrap_dek("k1", b"wrapped").is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout should kill hung KMS helper promptly"
+        );
+
+        // 4. Child environment is cleared: only ARKAVO_KMS_KEY_ID is passed, not PATH/HOME/etc.
+        let env_script = dir.path().join("env-check.sh");
+        let dek = [0x5Au8; 32];
+        let dek_b64 = STANDARD.encode(dek);
+        std::fs::write(
+            &env_script,
+            format!(
+                "#!/bin/sh\nif [ -n \"$HOME\" ]; then exit 42; fi\nif [ \"$ARKAVO_KMS_KEY_ID\" != \"kms-test-key\" ]; then exit 43; fi\nprintf '%s' '{dek_b64}'\n"
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let env_unwrapper = CommandKmsUnwrapper::new(env_script, Vec::new(), true);
+        let unwrapped = env_unwrapper
+            .unwrap_dek("kms-test-key", b"wrapped")
+            .expect("env-cleared helper succeeds");
+        assert_eq!(*unwrapped, dek);
+    }
 }

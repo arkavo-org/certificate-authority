@@ -38,6 +38,9 @@ pub enum IdentityError {
     /// CA and mirror Trust Anchor IDs must be distinct.
     #[error("CA and mirror trust anchor IDs must be distinct")]
     DuplicateTrustAnchorId,
+    /// CA and mirror Trust Anchor IDs must not be OID prefixes of each other.
+    #[error("CA and mirror trust anchor IDs must not overlap as OID prefixes")]
+    OverlappingTrustAnchorId,
     /// Issuance log number is outside `[1, 5]` / CA certificate serial range.
     #[error("log number {0} must be within 1..=5")]
     InvalidLogNumber(u16),
@@ -101,6 +104,11 @@ impl CaIdentity {
         }
         let ca_id_dotted = ca_id.dotted();
         let mirror_id_dotted = mirror_id.dotted();
+        if is_oid_prefix(&ca_id_dotted, &mirror_id_dotted)
+            || is_oid_prefix(&mirror_id_dotted, &ca_id_dotted)
+        {
+            return Err(IdentityError::OverlappingTrustAnchorId);
+        }
         let ca_cosigner_name = format!("oid/1.3.6.1.4.1.{ca_id_dotted}");
         let mirror_cosigner_name = format!("oid/1.3.6.1.4.1.{mirror_id_dotted}");
         let log_origin = format!("oid/1.3.6.1.4.1.{ca_id_dotted}.0.{log_number}");
@@ -236,6 +244,12 @@ fn is_documentation_pen(dotted: &str) -> bool {
     dotted == DOCUMENTATION_PEN || dotted.starts_with("32473.")
 }
 
+fn is_oid_prefix(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -268,6 +282,16 @@ mod tests {
             CaIdentity::new("54321.1001", "54321.1001", 1).expect_err("duplicate"),
             IdentityError::DuplicateTrustAnchorId
         );
+        assert_eq!(
+            CaIdentity::new("54321.1001", "54321.1001.0.1", 1).expect_err("ca prefix of mirror"),
+            IdentityError::OverlappingTrustAnchorId
+        );
+        assert_eq!(
+            CaIdentity::new("54321.1001.0.1", "54321.1001", 1).expect_err("mirror prefix of ca"),
+            IdentityError::OverlappingTrustAnchorId
+        );
+        // Sibling numeric prefix ("54321.100" vs "54321.1001") is NOT an OID prefix.
+        assert!(CaIdentity::new("54321.100", "54321.1001", 1).is_ok());
         assert!(matches!(
             CaIdentity::new("not-an-oid", "54321.1002", 1),
             Err(IdentityError::InvalidTrustAnchorId { role: "ca" })

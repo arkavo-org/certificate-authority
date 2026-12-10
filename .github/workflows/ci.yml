@@ -28,6 +28,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv-1.100
+      - name: Install SoftHSM2 for PKCS#11 provider integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y softhsm2
+          SOFTHSM_DIR="$(mktemp -d)"
+          mkdir -p "${SOFTHSM_DIR}/tokens"
+          printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\n' "${SOFTHSM_DIR}" > "${SOFTHSM_DIR}/softhsm2.conf"
+          export SOFTHSM2_CONF="${SOFTHSM_DIR}/softhsm2.conf"
+          softhsm2-util --init-token --free --label arkavo-ci-token --so-pin 12345678 --pin 123456
+          LIB_PATH="$(find /usr/lib -name libsofthsm2.so | head -n 1)"
+          test -n "${LIB_PATH}"
+          echo "SOFTHSM2_CONF=${SOFTHSM2_CONF}" >> "${GITHUB_ENV}"
+          echo "ARKAVO_TEST_SOFTHSM2_LIB=${LIB_PATH}" >> "${GITHUB_ENV}"
       - run: cargo +1.100 test --workspace --exclude mtc-testbed --locked
       - run: cargo +1.100 test -p arkavo-ca --features pkcs11 --locked
       - run: cargo +1.100 clippy --workspace --all-targets --locked -- -D warnings

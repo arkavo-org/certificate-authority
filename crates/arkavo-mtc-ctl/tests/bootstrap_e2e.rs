@@ -12,6 +12,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arkavo_ca::Signer as _;
 use arkavo_ca_api::envelope::sign_request_with_kid;
 use arkavo_ca_api::keys::{MlDsaKey, pem_decode};
 use arkavo_ca_api::pqtls;
@@ -298,6 +299,7 @@ sqlite = "{db}"
 ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
+log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"
@@ -366,7 +368,169 @@ private_namespace = true
     ]);
     assert!(!wrong_level.status.success());
 
-    // 7. verify-wiring fails closed on 0644 private key permissions.
+    // 7. verify-wiring paired private+SPKI for the SAME role succeeds, while mismatched pair fails!
+    let paired = assert_ok(&[
+        "verify-wiring",
+        "--ca-config",
+        ca_toml.to_str().expect("str"),
+        "--ca-cosigner",
+        ca_cosigner_priv.to_str().expect("str"),
+        "--ca-cosigner-spki",
+        ca_cosigner_pub.to_str().expect("str"),
+        "--mirror-cosigner",
+        mirror_priv.to_str().expect("str"),
+        "--mirror-spki",
+        mirror_pub.to_str().expect("str"),
+        "--log-operator",
+        log_op_priv.to_str().expect("str"),
+        "--log-operator-spki",
+        log_op_pub.to_str().expect("str"),
+        "--service-cert",
+        ra_client_cert.to_str().expect("str"),
+        "--service-key",
+        ra_client_key.to_str().expect("str"),
+    ]);
+    assert_eq!(paired["ok"], true);
+
+    // Mismatched paired role key+SPKI fails closed.
+    let mismatched_pair = run_ctl(&[
+        "verify-wiring",
+        "--ca-cosigner",
+        ca_cosigner_priv.to_str().expect("str"),
+        "--ca-cosigner-spki",
+        mirror_pub.to_str().expect("str"),
+    ]);
+    assert!(!mismatched_pair.status.success());
+
+    // Service key reusing ca-cosigner private key fails closed!
+    let service_key_reuse = run_ctl(&[
+        "verify-wiring",
+        "--ca-cosigner",
+        ca_cosigner_priv.to_str().expect("str"),
+        "--service-key",
+        ca_cosigner_priv.to_str().expect("str"),
+    ]);
+    assert!(!service_key_reuse.status.success());
+
+    // 8. Root EKU separation: server-root cannot issue client cert; client-auth-root cannot issue server cert.
+    let wrong_root_client = run_ctl(&[
+        "issue-service-cert",
+        "--ca-cert",
+        server_root_cert.to_str().expect("str"),
+        "--ca-key",
+        server_root_key.to_str().expect("str"),
+        "--role",
+        "client",
+        "--cn",
+        "bad-client",
+        "--cert-out",
+        certs_dir.join("bad-client.pem").to_str().expect("str"),
+        "--key-out",
+        certs_dir.join("bad-client.key").to_str().expect("str"),
+    ]);
+    assert!(!wrong_root_client.status.success());
+
+    let wrong_root_server = run_ctl(&[
+        "issue-service-cert",
+        "--ca-cert",
+        client_root_cert.to_str().expect("str"),
+        "--ca-key",
+        client_root_key.to_str().expect("str"),
+        "--role",
+        "server",
+        "--cn",
+        "bad-server",
+        "--san-ip",
+        "127.0.0.1",
+        "--cert-out",
+        certs_dir.join("bad-server.pem").to_str().expect("str"),
+        "--key-out",
+        certs_dir.join("bad-server.key").to_str().expect("str"),
+    ]);
+    assert!(!wrong_root_server.status.success());
+
+    // 9. Validity cap: exceeding signing CA notAfter (30d = 720h) OR exceeding 90d cap fails closed.
+    let exceeds_ca = run_ctl(&[
+        "issue-service-cert",
+        "--ca-cert",
+        server_root_cert.to_str().expect("str"),
+        "--ca-key",
+        server_root_key.to_str().expect("str"),
+        "--role",
+        "server",
+        "--cn",
+        "too-long",
+        "--san-ip",
+        "127.0.0.1",
+        "--validity-hours",
+        "800",
+        "--cert-out",
+        certs_dir.join("too-long.pem").to_str().expect("str"),
+        "--key-out",
+        certs_dir.join("too-long.key").to_str().expect("str"),
+    ]);
+    assert!(!exceeds_ca.status.success());
+
+    // 10. seal-key with base64-encoded 32-byte KEK AND with --kms-wrap-command works end-to-end.
+    let kek_b64_path = keys_dir.join("kek.b64");
+    arkavo_ca_api::keys::write_private_file(
+        &kek_b64_path,
+        b"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=\n",
+    )
+    .expect("write base64 kek");
+    let sealed_kek = keys_dir.join("ca-cosigner.kek.json");
+    assert_ok(&[
+        "seal-key",
+        "--role",
+        "ca-cosigner",
+        "--key-in",
+        ca_cosigner_priv.to_str().expect("str"),
+        "--envelope-out",
+        sealed_kek.to_str().expect("str"),
+        "--kek-file",
+        kek_b64_path.to_str().expect("str"),
+        "--kms-key-id",
+        "arn:aws:kms:us-east-1:0000:key/b64",
+    ]);
+    assert_mode_0600(&sealed_kek);
+    let unwrapper = arkavo_ca::FileKekUnwrapper::new(kek_b64_path);
+    let opened = arkavo_ca::EnvelopeSealedSigner::open_with_unwrapper(
+        arkavo_ca::SignerRole::CaCosigner,
+        &sealed_kek,
+        &unwrapper,
+    )
+    .expect("open base64-kek sealed envelope");
+    assert_eq!(opened.public_key().key_id(), kg_ca["key_id"]);
+
+    // External --kms-wrap-command (identity wrapper for test) + CommandKmsUnwrapper round-trip.
+    let wrap_cmd = dir.path().join("mock-kms-wrap.sh");
+    std::fs::write(&wrap_cmd, "#!/bin/sh\n/bin/cat\n").expect("write wrap script");
+    std::fs::set_permissions(&wrap_cmd, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let sealed_cmd = keys_dir.join("ca-cosigner.cmd.json");
+    assert_ok(&[
+        "seal-key",
+        "--role",
+        "ca-cosigner",
+        "--key-in",
+        ca_cosigner_priv.to_str().expect("str"),
+        "--envelope-out",
+        sealed_cmd.to_str().expect("str"),
+        "--kms-wrap-command",
+        wrap_cmd.to_str().expect("str"),
+        "--kms-key-id",
+        "kms/cmd-test",
+    ]);
+    // CommandKmsUnwrapper feeds base64(wrapped_dek) on stdin; /bin/cat echoes it back as base64.
+    let cmd_unwrapper = arkavo_ca::CommandKmsUnwrapper::new(wrap_cmd, Vec::new(), true);
+    let opened_cmd = arkavo_ca::EnvelopeSealedSigner::open_with_unwrapper(
+        arkavo_ca::SignerRole::CaCosigner,
+        &sealed_cmd,
+        &cmd_unwrapper,
+    )
+    .expect("open kms-command sealed envelope");
+    assert_eq!(opened_cmd.public_key().key_id(), kg_ca["key_id"]);
+
+    // 11. verify-wiring fails closed on 0644 private key permissions.
     std::fs::set_permissions(&ca_cosigner_priv, std::fs::Permissions::from_mode(0o644))
         .expect("chmod 644");
     let bad_perm = run_ctl(&[
@@ -392,7 +556,7 @@ async fn live_arkavo_ca_bootstrapped_solely_via_arkavo_mtc_ctl() {
         "--out-dir",
         pki_dir.to_str().expect("str"),
         "--validity-days",
-        "7",
+        "30",
     ]);
     for name in ["ca-restricted", "ca-public"] {
         assert_ok(&[
@@ -461,6 +625,7 @@ sqlite = "{db}"
 ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
+log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"

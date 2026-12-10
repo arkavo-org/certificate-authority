@@ -613,7 +613,7 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, ca_pem_bytes) = oneshot_req(
+    let (st, old_ca_pem_status_bytes) = oneshot_req(
         public_router(ca.clone()),
         "GET",
         "/trust/mtc-ca-1001.pem",
@@ -621,7 +621,28 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         Vec::new(),
     )
     .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "non-default CA ID must not expose legacy /trust/mtc-ca-1001.pem");
+    let _ = old_ca_pem_status_bytes;
+    let (st, ca_pem_bytes) = oneshot_req(
+        public_router(ca.clone()),
+        "GET",
+        "/trust/ca.pem",
+        None,
+        Vec::new(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
+    let (st, trust_idx_bytes) = oneshot_req(
+        public_router(ca.clone()),
+        "GET",
+        "/trust",
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let trust_idx: serde_json::Value = serde_json::from_slice(&trust_idx_bytes).expect("trust idx");
+    assert_eq!(trust_idx["ca_certificate_url"], "https://127.0.0.1:8443/trust/ca.pem");
     let ca_cert = CaCertificate::from_der(
         &pem_decode(std::str::from_utf8(&ca_pem_bytes).expect("utf8"), "CERTIFICATE").expect("pem"),
     )
@@ -725,7 +746,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         ],
         public_origin: "https://127.0.0.1:8443".to_owned(),
         bundle_signer: None,
-        log_prefix_url: None,
+        log_prefix_url: Some("https://ca.example.internal/mtc/ca/54321.1001".to_owned()),
         ca_validity: None,
         blocked_spkis: Vec::new(),
         max_active_landmarks: None,
@@ -752,7 +773,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         }],
         public_origin: "https://127.0.0.1:8443".to_owned(),
         bundle_signer: None,
-        log_prefix_url: None,
+        log_prefix_url: Some("https://ca.example.internal/mtc/ca/54321.1001".to_owned()),
         ca_validity: None,
         blocked_spkis: Vec::new(),
         max_active_landmarks: None,
@@ -822,7 +843,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         ],
         public_origin: "https://127.0.0.1:8443".to_owned(),
         bundle_signer: None,
-        log_prefix_url: None,
+        log_prefix_url: Some("https://ca.example.internal/mtc/ca/54321.1001".to_owned()),
         ca_validity: None,
         blocked_spkis: Vec::new(),
         max_active_landmarks: None,
@@ -1217,6 +1238,7 @@ sqlite = "{sqlite}"
 ca_trust_anchor_id = "54321.1001"
 mirror_trust_anchor_id = "54321.1002"
 log_number = 1
+log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 ca_cosigner = "{cosigner}"
 mirror_spki = "{mirror_spki}"
 restricted_listen = "127.0.0.1:{restricted_port}"
@@ -1329,4 +1351,260 @@ private_namespace = true
     )
     .expect("reopen after graceful SIGTERM");
     assert_eq!(reopened.log().size(), 0);
+}
+
+#[test]
+fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cosigner_path = dir.path().join("cosigner.pem");
+    MlDsaKey::generate(MlDsaLevel::L44)
+        .expect("cosigner")
+        .write_pem_file(&cosigner_path)
+        .expect("write");
+    let signer: Arc<dyn Signer> =
+        Arc::new(SoftwareSigner::open(SignerRole::CaCosigner, &cosigner_path).expect("open"));
+    let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+        .expect("mirror")
+        .public_key()
+        .clone();
+    let ra = MlDsaKey::generate(MlDsaLevel::L87)
+        .expect("ra")
+        .public_key()
+        .clone();
+
+    // Non-32473 PEN without explicit log_prefix_url must fail closed even on .test.
+    let err = CaHttp::open(CaHttpConfig {
+        log_dir: dir.path().join("log-non-doc"),
+        database: dir.path().join("non-doc.db"),
+        identity: CaIdentity::new("54321.1001", "54321.1002", 1).expect("id"),
+        allow_documentation_pen: false,
+        signer: Arc::clone(&signer),
+        mirror: mirror.clone(),
+        clients: vec![RaClientRegistration::default_for_key(ra.clone())],
+        public_origin: "https://127.0.0.1:8443".to_owned(),
+        bundle_signer: None,
+        log_prefix_url: None,
+        ca_validity: None,
+        blocked_spkis: Vec::new(),
+        max_active_landmarks: None,
+        caa: None,
+        max_mirror_lag: None,
+    });
+    assert!(matches!(err, Err(CaHttpError::Config(_))));
+
+    // Non-.test private namespace with doc PEN opt-in still refuses omitted log_prefix_url.
+    let err = CaHttp::open(CaHttpConfig {
+        log_dir: dir.path().join("log-priv"),
+        database: dir.path().join("priv.db"),
+        identity: CaIdentity::documentation_default(),
+        allow_documentation_pen: true,
+        signer,
+        mirror,
+        clients: vec![RaClientRegistration {
+            kid: Some("ra-priv".to_owned()),
+            public_key: ra,
+            profiles: None,
+            namespace_suffixes: Some(vec![".corp.internal".to_owned()]),
+            allowed_validation_methods: None,
+            private_namespace: true,
+        }],
+        public_origin: "https://127.0.0.1:8443".to_owned(),
+        bundle_signer: None,
+        log_prefix_url: None,
+        ca_validity: None,
+        blocked_spkis: Vec::new(),
+        max_active_landmarks: None,
+        caa: None,
+        max_mirror_lag: None,
+    });
+    assert!(matches!(err, Err(CaHttpError::Config(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_ca_sigterm_cancels_stalled_mirror_request_within_bounded_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mirror_root_pem, mirror_leaf_pem, mirror_leaf_key_pem) = self_signed_tls_server();
+    let (_r1, restricted_cert_pem, restricted_key_pem) = self_signed_tls_server();
+    let (_r2, public_cert_pem, public_key_pem) = self_signed_tls_server();
+    let (client_root_pem, _, _) = self_signed_tls_server();
+
+    // Start a deliberately stalling HTTPS mirror: accepts requests and hangs for 60 seconds.
+    let stall_hit = Arc::new(tokio::sync::Notify::new());
+    let stall_hit_clone = Arc::clone(&stall_hit);
+    let stalled_router = Router::new().fallback(move || {
+        let notify = Arc::clone(&stall_hit_clone);
+        async move {
+            notify.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            StatusCode::OK
+        }
+    });
+    let mirror_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mirror_addr = mirror_listener.local_addr().expect("addr");
+    let mirror_tls = Arc::new(
+        pqtls::server_config(
+            pqtls::certs_from_pem(&mirror_leaf_pem).expect("certs"),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(
+                    pem_decode(&mirror_leaf_key_pem, "PRIVATE KEY").expect("key"),
+                ),
+            ),
+            None,
+        )
+        .expect("mirror tls"),
+    );
+    let mirror_task = tokio::spawn(async move {
+        let _ = arkavo_ca::http::serve_tls(mirror_listener, mirror_tls, stalled_router, 16).await;
+    });
+
+    let cosigner_key = MlDsaKey::generate(MlDsaLevel::L44).expect("cosigner");
+    let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror");
+    let ra_key = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+
+    let cosigner_path = dir.path().join("cosigner.pem");
+    cosigner_key.write_pem_file(&cosigner_path).expect("write");
+    let mirror_spki_path = dir.path().join("mirror.spki.pem");
+    std::fs::write(
+        &mirror_spki_path,
+        arkavo_ca_api::keys::pem_encode("PUBLIC KEY", &mirror_key.public_key().spki_der()),
+    )
+    .expect("write");
+    let ra_spki_path = dir.path().join("ra.spki.pem");
+    std::fs::write(
+        &ra_spki_path,
+        arkavo_ca_api::keys::pem_encode("PUBLIC KEY", &ra_key.public_key().spki_der()),
+    )
+    .expect("write");
+
+    let restricted_cert = dir.path().join("restricted.pem");
+    let restricted_key = dir.path().join("restricted.key");
+    let public_cert = dir.path().join("public.pem");
+    let public_key = dir.path().join("public.key");
+    let client_root = dir.path().join("client-root.pem");
+    let mirror_root = dir.path().join("mirror-root.pem");
+    std::fs::write(&restricted_cert, restricted_cert_pem).expect("write");
+    write_private_file(&restricted_key, restricted_key_pem.as_bytes()).expect("write");
+    std::fs::write(&public_cert, public_cert_pem).expect("write");
+    write_private_file(&public_key, public_key_pem.as_bytes()).expect("write");
+    std::fs::write(&client_root, client_root_pem).expect("write");
+    std::fs::write(&mirror_root, mirror_root_pem).expect("write");
+
+    let pick_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    };
+    let restricted_port = pick_port();
+    let public_port = pick_port();
+    let admin_port = pick_port();
+
+    let log_dir = dir.path().join("log");
+    let sqlite_path = dir.path().join("index.sqlite");
+    let config_path = dir.path().join("ca.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+log_dir = "{log_dir}"
+sqlite = "{sqlite}"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+log_number = 1
+log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
+ca_cosigner = "{cosigner}"
+mirror_spki = "{mirror_spki}"
+mirror_url = "https://{mirror_addr}"
+mirror_root = "{mirror_root}"
+restricted_listen = "127.0.0.1:{restricted_port}"
+public_listen = "127.0.0.1:{public_port}"
+admin_listen = "127.0.0.1:{admin_port}"
+restricted_cert = "{restricted_cert}"
+restricted_key = "{restricted_key}"
+public_cert = "{public_cert}"
+public_key = "{public_key}"
+client_auth_root = "{client_root}"
+shutdown_timeout_secs = 3
+
+[[ra_clients]]
+kid = "ra-stall"
+spki = "{ra_spki}"
+namespace_suffixes = [".corp.internal"]
+private_namespace = true
+"#,
+            log_dir = log_dir.display(),
+            sqlite = sqlite_path.display(),
+            cosigner = cosigner_path.display(),
+            mirror_spki = mirror_spki_path.display(),
+            mirror_root = mirror_root.display(),
+            restricted_cert = restricted_cert.display(),
+            restricted_key = restricted_key.display(),
+            public_cert = public_cert.display(),
+            public_key = public_key.display(),
+            client_root = client_root.display(),
+            ra_spki = ra_spki_path.display(),
+        ),
+    )
+    .expect("write toml");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"))
+        .arg("--config")
+        .arg(&config_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn arkavo-ca");
+
+    // Wait for admin listener to be ready AND mirror loop to enter the stalled request.
+    let admin_addr = format!("127.0.0.1:{admin_port}");
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect(&admin_addr).await {
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.expect("read");
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "admin listener did not come up");
+
+    // Wait briefly so the mirror loop has an active in-flight HTTP call (if any entries)
+    // or is mid-publish/sleep. Even on empty log, publish_with_client talks to mirror for checkpoint.
+    let _ = tokio::time::timeout(Duration::from_secs(2), stall_hit.notified()).await;
+
+    let started_shutdown = std::time::Instant::now();
+    let pid = child.id().to_string();
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("SIGTERM");
+    assert!(kill_status.success());
+
+    let exit_status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .expect("join")
+        .expect("wait");
+    let elapsed = started_shutdown.elapsed();
+    assert!(
+        exit_status.success(),
+        "arkavo-ca must exit 0 even with a stalled mirror, got {exit_status:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "graceful SIGTERM drain took {elapsed:?}, exceeding bounded shutdown"
+    );
+
+    let wal_path = dir.path().join("index.sqlite-wal");
+    if wal_path.exists() {
+        assert_eq!(std::fs::metadata(&wal_path).expect("meta").len(), 0);
+    }
+    mirror_task.abort();
 }

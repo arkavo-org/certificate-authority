@@ -3,6 +3,7 @@
 //! All tables enforce `#[serde(deny_unknown_fields)]` so typos or obsolete keys
 //! fail closed at startup. CLI flags override individual fields from the file.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,9 @@ pub enum ConfigError {
     /// File exceeded [`MAX_CONFIG_FILE_BYTES`].
     #[error("config file exceeds maximum size")]
     TooLarge,
+    /// Config file permissions or file type are unsafe (e.g., symlink or world-writable).
+    #[error("unsafe config file permissions: {0}")]
+    Permissions(&'static str),
     /// TOML syntax, type, or unknown-field error.
     #[error("invalid TOML configuration: {0}")]
     Toml(#[from] toml::de::Error),
@@ -213,15 +217,57 @@ impl CaFileConfig {
 
     /// Reads and parses a TOML configuration file from disk.
     ///
+    /// Opens with `O_NOFOLLOW` on Unix to avoid symlink TOCTOU, refuses
+    /// non-regular files and world-writable files, and refuses group-writable
+    /// files when the config specifies external executable/module paths
+    /// (`kms_command` or PKCS#11 `module_path`).
+    ///
     /// # Errors
     ///
-    /// Fails if the file cannot be read, exceeds [`MAX_CONFIG_FILE_BYTES`], or
-    /// fails strict TOML deserialization.
+    /// Fails if the file cannot be read, has unsafe permissions, exceeds
+    /// [`MAX_CONFIG_FILE_BYTES`], or fails strict TOML deserialization.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let bytes = std::fs::read(path).map_err(|source| ConfigError::Io {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         })?;
+        let meta = file.metadata().map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(ConfigError::Permissions("config path must be a regular file"));
+        }
+        #[cfg(unix)]
+        let file_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o002 != 0 {
+                return Err(ConfigError::Permissions(
+                    "config file must not be world-writable",
+                ));
+            }
+            mode
+        };
+        if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+            return Err(ConfigError::TooLarge);
+        }
+        let mut bytes = Vec::with_capacity(
+            usize::try_from(meta.len()).unwrap_or(MAX_CONFIG_FILE_BYTES).min(MAX_CONFIG_FILE_BYTES),
+        );
+        file.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ConfigError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
         if bytes.len() > MAX_CONFIG_FILE_BYTES {
             return Err(ConfigError::TooLarge);
         }
@@ -229,7 +275,26 @@ impl CaFileConfig {
             path: path.display().to_string(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
-        Self::from_toml_str(&text)
+        let cfg = Self::from_toml_str(&text)?;
+        #[cfg(unix)]
+        {
+            let has_exec_path = cfg.ca_cosigner_pkcs11.is_some()
+                || cfg.bundle_signer_pkcs11.is_some()
+                || cfg
+                    .ca_cosigner_envelope
+                    .as_ref()
+                    .is_some_and(|e| e.kms_command.is_some())
+                || cfg
+                    .bundle_signer_envelope
+                    .as_ref()
+                    .is_some_and(|e| e.kms_command.is_some());
+            if has_exec_path && (file_mode & 0o020 != 0) {
+                return Err(ConfigError::Permissions(
+                    "config file with kms_command or pkcs11 module_path must not be group-writable",
+                ));
+            }
+        }
+        Ok(cfg)
     }
 }
 
@@ -307,5 +372,50 @@ spki = "/tmp/ra.spki.pem"
 extra_unknown = 123
 "#;
         assert!(CaFileConfig::from_toml_str(bad_ra).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_world_writable_and_group_writable_exec_configs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. World-writable config refused.
+        let world_cfg = dir.path().join("world.toml");
+        std::fs::write(&world_cfg, "log_number = 1\n").expect("write");
+        std::fs::set_permissions(&world_cfg, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        assert!(matches!(
+            CaFileConfig::load(&world_cfg),
+            Err(ConfigError::Permissions(_))
+        ));
+
+        // 2. Symlink config refused (O_NOFOLLOW).
+        let ok_cfg = dir.path().join("ok.toml");
+        std::fs::write(&ok_cfg, "log_number = 1\n").expect("write");
+        std::fs::set_permissions(&ok_cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert!(CaFileConfig::load(&ok_cfg).is_ok());
+        let link_cfg = dir.path().join("link.toml");
+        symlink(&ok_cfg, &link_cfg).expect("symlink");
+        assert!(CaFileConfig::load(&link_cfg).is_err());
+
+        // 3. Group-writable config with kms_command refused; 0640 accepted.
+        let exec_cfg = dir.path().join("exec.toml");
+        std::fs::write(
+            &exec_cfg,
+            r#"
+[ca_cosigner_envelope]
+envelope_path = "/etc/ca/cosigner.sealed.json"
+kms_command = "/usr/local/bin/kms-decrypt"
+"#,
+        )
+        .expect("write");
+        std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o660)).expect("chmod");
+        assert!(matches!(
+            CaFileConfig::load(&exec_cfg),
+            Err(ConfigError::Permissions(_))
+        ));
+        std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert!(CaFileConfig::load(&exec_cfg).is_ok());
     }
 }

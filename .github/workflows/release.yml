@@ -37,9 +37,10 @@ jobs:
       - name: Install Rust 1.100
         run: rustup toolchain install 1.100 --profile minimal
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-${{ matrix.target }}-1.100
+      - name: Run test suite before release build
+        run: |
+          cargo +1.100 test --workspace --exclude mtc-testbed --locked
+          cargo +1.100 test -p arkavo-ca --features pkcs11 --locked
 
       - name: Build reproducible release binaries
         env:
@@ -47,6 +48,7 @@ jobs:
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
+          SAFE_REF="${GITHUB_REF_NAME//\//-}"
           cargo +1.100 build --release --locked --target "${{ matrix.target }}" \
             -p arkavo-ca --features pkcs11 --bin arkavo-ca
           cargo +1.100 build --release --locked --target "${{ matrix.target }}" \
@@ -57,7 +59,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/arkavo-mtc-ctl" dist/stage/arkavo-mtc-ctl
           chmod 0755 dist/stage/arkavo-ca dist/stage/arkavo-mtc-ctl
 
-          ARCHIVE="arkavo-ca-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="arkavo-ca-${SAFE_REF}-${{ matrix.target }}.tar.gz"
           tar --sort=name \
               --mtime="@${SOURCE_DATE_EPOCH}" \
               --owner=0 --group=0 --numeric-owner \
@@ -78,6 +80,7 @@ jobs:
   sbom-and-sign:
     name: SBOM, Checksums, Cosign & Publish
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
