@@ -21,7 +21,7 @@ use arkavo_ca::identity::{
     CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
     IdentityError,
 };
-use arkavo_ca::mirror::{MirrorClient, MirrorError};
+use arkavo_ca::mirror::{MirrorClient, MirrorError, MirrorStartupCheck};
 use arkavo_ca::policy::{
     namespace_bypasses_caa, namespace_is_test, validate_issuer_domain,
     validate_namespace_suffix_with_private,
@@ -1005,16 +1005,19 @@ async fn main() -> Result<(), StartupError> {
 
     let mirror_checkpoint = match &mirror_monitor_config {
         Some((monitor_client, _)) => {
-            let cp = monitor_client
+            match monitor_client
                 .fetch_checkpoint(&cfg.identity, signer.public_key(), &mirror)
-                .await?;
-            if let Some(ref verified) = cp {
-                tracing::info!(
-                    mirror_checkpoint_size = verified.size,
-                    "ca.startup.mirror_checkpoint_verified"
-                );
+                .await?
+            {
+                Some(verified) => {
+                    tracing::info!(
+                        mirror_checkpoint_size = verified.size,
+                        "ca.startup.mirror_checkpoint_verified"
+                    );
+                    Some(MirrorStartupCheck::Verified(verified))
+                }
+                None => Some(MirrorStartupCheck::NoCheckpointPublished),
             }
-            cp
         }
         None => None,
     };

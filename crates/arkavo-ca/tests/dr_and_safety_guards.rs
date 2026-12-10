@@ -29,7 +29,7 @@ use arkavo_ca::hwm::{
 };
 use arkavo_ca::identity::CaIdentity;
 use arkavo_ca::log::{IssuanceLog, LogError};
-use arkavo_ca::mirror::{MirrorClient, recover_tail_from_mirror};
+use arkavo_ca::mirror::{MirrorClient, MirrorStartupCheck, recover_tail_from_mirror};
 use arkavo_ca::policy::{Client, IssueError, Issuer};
 use arkavo_ca::signer::{
     DEFAULT_PBKDF2_ITERATIONS, EnvelopeSealedSigner, MockPkcs11Session, Pkcs11Signer, Signer,
@@ -1027,7 +1027,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
-        mirror_checkpoint: Some(mirror_cp.clone()),
+        mirror_checkpoint: Some(MirrorStartupCheck::Verified(mirror_cp.clone())),
     });
     assert!(
         matches!(
@@ -1037,6 +1037,92 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             )))
         ),
         "startup mirror reconciliation must fail closed on rollback"
+    );
+
+    // Mirror 404 (NoCheckpointPublished) on a log that ALREADY has a local signed checkpoint
+    // MUST also fail closed with RollbackDetected (prevents 404 from silently bypassing reconciliation).
+    let missing_cp_err = CaHttp::open(CaHttpConfig {
+        log_dir: log_dir.clone(),
+        database: db_path.clone(),
+        identity: identity.clone(),
+        allow_documentation_pen: false,
+        allow_software_signer_in_production: false,
+        signer: Arc::clone(&signer),
+        mirror: mirror_pub.clone(),
+        clients: vec![RaClientRegistration::default_for_key(
+            ra_key.public_key().clone(),
+        )],
+        public_origin: "https://127.0.0.1:8443".to_owned(),
+        bundle_signer: None,
+        log_prefix_url: None,
+        ca_validity: None,
+        blocked_spkis: Vec::new(),
+        max_active_landmarks: None,
+        caa: None,
+        max_mirror_lag: None,
+        hwm_store: None,
+        mirror_checkpoint: Some(MirrorStartupCheck::NoCheckpointPublished),
+    });
+    assert!(
+        matches!(
+            missing_cp_err,
+            Err(CaHttpError::Issue(IssueError::Log(
+                LogError::RollbackDetected(_)
+            )))
+        ),
+        "mirror 404 must fail closed when local log already has a signed checkpoint"
+    );
+
+    // By contrast, a brand-new empty log (checkpoint_size == 0) accepts mirror 404.
+    assert!(
+        CaHttp::open(CaHttpConfig {
+            log_dir: dir.path().join("fresh-log-404-ok"),
+            database: dir.path().join("fresh-404-ok.db"),
+            identity: identity.clone(),
+            allow_documentation_pen: false,
+            allow_software_signer_in_production: false,
+            signer: Arc::clone(&signer),
+            mirror: mirror_pub.clone(),
+            clients: vec![RaClientRegistration::default_for_key(
+                ra_key.public_key().clone(),
+            )],
+            public_origin: "https://127.0.0.1:8443".to_owned(),
+            bundle_signer: None,
+            log_prefix_url: None,
+            ca_validity: None,
+            blocked_spkis: Vec::new(),
+            max_active_landmarks: None,
+            caa: None,
+            max_mirror_lag: None,
+            hwm_store: None,
+            mirror_checkpoint: Some(MirrorStartupCheck::NoCheckpointPublished),
+        })
+        .is_ok(),
+        "brand-new empty log should accept mirror 404"
+    );
+
+    // And recover_tail_from_mirror against a 404 monitor endpoint also fails closed when
+    // the local log already has a signed checkpoint.
+    let bad_monitor_client = MirrorClient::new(
+        &format!("https://{addr}/mtc/ca/32473.1001/999"),
+        Some(&root_pem),
+    )
+    .expect("bad monitor client");
+    let rec_404_err = recover_tail_from_mirror(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        None,
+        &bad_monitor_client,
+        &mirror_pub,
+    )
+    .await
+    .err()
+    .expect("recover_tail_from_mirror must fail closed on 404 when local checkpoint > 0");
+    assert!(
+        rec_404_err.to_string().contains("404") || rec_404_err.to_string().contains("rollback"),
+        "unexpected error: {rec_404_err}"
     );
 
     // 4. Clean recovery path 1: HWM == mirror (both size 4), so verified tail rebuild is SAFE!
@@ -1080,7 +1166,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             caa: None,
             max_mirror_lag: None,
             hwm_store: Some(Arc::clone(&hwm_store)),
-            mirror_checkpoint: Some(mirror_cp),
+            mirror_checkpoint: Some(MirrorStartupCheck::Verified(mirror_cp)),
         })
         .expect("startup after tail rebuild succeeds");
         let req4 = sign_request(

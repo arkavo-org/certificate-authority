@@ -463,6 +463,25 @@ impl Issuer {
         Ok(())
     }
 
+    /// Verifies that a `404 Not Found` response from a configured mirror
+    /// monitor is only accepted for a brand-new log with no CA-signed
+    /// checkpoint, no non-zero external HWM, and no recorded mirror-cosigned size.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`LogError::RollbackDetected`] if any checkpoint has
+    /// already been signed or cosigned.
+    pub fn verify_mirror_monitor_empty(&self) -> Result<(), IssueError> {
+        self.log.verify_mirror_monitor_empty()?;
+        if self.store.mirror_cosigned_size()? > 0 {
+            return Err(LogError::RollbackDetected(
+                "mirror monitor returned 404 Not Found but SQLite records a prior mirror checkpoint",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Explicitly recovers a stale local log and SQLite index up to a verified
     /// `mirror_checkpoint` using verified entry bytes fetched from mirror tiles.
     ///

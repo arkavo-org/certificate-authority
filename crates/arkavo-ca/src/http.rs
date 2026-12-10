@@ -45,7 +45,7 @@ use crate::identity::{CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, IdentityError};
 use crate::log::AllocatedLandmark;
 use crate::metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
 use crate::mirror::{
-    MirrorCheckpoint, MirrorClient, parse_https_base_url, sign_landmarks_document,
+    MirrorClient, MirrorStartupCheck, parse_https_base_url, sign_landmarks_document,
 };
 use crate::policy::{
     RECOVERED_CLIENT_KID, caa_lookup_names, validate_issuer_domain,
@@ -186,8 +186,10 @@ pub struct CaHttpConfig {
     pub max_mirror_lag: Option<u64>,
     /// Optional external fenced high-water mark store preventing CA equivocation on DR restore.
     pub hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
-    /// Optional verified mirror checkpoint fetched during startup to fail closed on disk rollback.
-    pub mirror_checkpoint: Option<MirrorCheckpoint>,
+    /// Optional startup mirror reconciliation outcome (`NoCheckpointPublished` on
+    /// `404` or `Verified(MirrorCheckpoint)` on `200`). `None` means no mirror
+    /// monitoring URL was configured.
+    pub mirror_checkpoint: Option<MirrorStartupCheck>,
 }
 
 /// Signed and unsigned public trust and landmark artifacts exported from CA Core
@@ -446,8 +448,14 @@ impl CaHttp {
             config.identity.clone(),
             config.hwm_store,
         )?;
-        if let Some(mirror_cp) = &config.mirror_checkpoint {
-            issuer.verify_against_mirror_checkpoint(mirror_cp)?;
+        match &config.mirror_checkpoint {
+            Some(MirrorStartupCheck::Verified(mirror_cp)) => {
+                issuer.verify_against_mirror_checkpoint(mirror_cp)?;
+            }
+            Some(MirrorStartupCheck::NoCheckpointPublished) => {
+                issuer.verify_mirror_monitor_empty()?;
+            }
+            None => {}
         }
         if let Some(max_active) = config.max_active_landmarks {
             issuer

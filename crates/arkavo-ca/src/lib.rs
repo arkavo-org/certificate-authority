@@ -32,8 +32,8 @@ pub use identity::{
 };
 pub use metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
 pub use mirror::{
-    MIRROR_COSIGNER_NAME, MirrorCheckpoint, MirrorError, parse_verified_mirror_checkpoint, publish,
-    publish_landmarks, recover_tail_from_mirror,
+    MIRROR_COSIGNER_NAME, MirrorCheckpoint, MirrorError, MirrorStartupCheck,
+    parse_verified_mirror_checkpoint, publish, publish_landmarks, recover_tail_from_mirror,
 };
 
 pub use caa::{CaaResolver, CaaVerdict, CaaVerdicts, DnsCaaResolver, MapCaaResolver};

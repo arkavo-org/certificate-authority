@@ -582,6 +582,33 @@ impl IssuanceLog {
         Ok(())
     }
 
+    /// Verifies that a `404 Not Found` response from a configured mirror
+    /// monitoring prefix is consistent with a brand-new log.
+    ///
+    /// Fails closed with [`LogError::RollbackDetected`] if the local log
+    /// already has a CA-signed checkpoint (`checkpoint_size > 0`) or the
+    /// external high-water mark has already advanced past size 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LogError::RollbackDetected`] whenever any checkpoint has
+    /// already been signed for this log.
+    pub fn verify_mirror_monitor_empty(&self) -> Result<(), LogError> {
+        if self.checkpoint_size() > 0 {
+            return Err(LogError::RollbackDetected(
+                "mirror monitor returned 404 Not Found but local log already has a signed checkpoint",
+            ));
+        }
+        if let Some((_, hwm)) = &self.hwm
+            && hwm.size > 0
+        {
+            return Err(LogError::RollbackDetected(
+                "mirror monitor returned 404 Not Found but external high-water mark is non-zero",
+            ));
+        }
+        Ok(())
+    }
+
     /// Rebuilds missing local tail entries `[self.size..mirror_size)` from
     /// verified mirror entry tiles and adopts the original CA-signed checkpoint
     /// note covering `mirror_size`.

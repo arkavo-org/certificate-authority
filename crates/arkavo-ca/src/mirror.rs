@@ -307,6 +307,17 @@ impl Drop for PooledConnection {
     }
 }
 
+/// Startup mirror reconciliation outcome from a configured monitoring prefix.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MirrorStartupCheck {
+    /// Mirror monitoring endpoint returned `404 Not Found` (no checkpoint yet).
+    /// Accepted ONLY when the local log has `checkpoint_size == 0`, no prior
+    /// mirror-cosigned size, and no non-zero external high-water mark.
+    NoCheckpointPublished,
+    /// Mirror monitoring endpoint returned a dual-verified (CA + mirror) checkpoint.
+    Verified(MirrorCheckpoint),
+}
+
 /// Verified cosigned checkpoint fetched from a mirror monitoring prefix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirrorCheckpoint {
@@ -575,9 +586,10 @@ pub async fn recover_tail_from_mirror(
         .fetch_checkpoint(&identity, signer.public_key(), mirror_public)
         .await?
     else {
-        return Ok(Issuer::open_with_identity_and_hwm(
-            log_dir, signer, db_path, identity, hwm_store,
-        )?);
+        let issuer =
+            Issuer::open_with_identity_and_hwm(log_dir, signer, db_path, identity, hwm_store)?;
+        issuer.verify_mirror_monitor_empty()?;
+        return Ok(issuer);
     };
     let local_size = {
         let log = IssuanceLog::open_for_tail_recovery(
