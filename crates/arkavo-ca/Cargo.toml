@@ -1,0 +1,48 @@
+[package]
+name = "arkavo-ca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mtc.workspace = true
+arkavo-ca-api.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
+tlog_checkpoint.workspace = true
+signed_note.workspace = true
+tlog_cosignature.workspace = true
+tlog_witness.workspace = true
+tlog_mirror.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+base64.workspace = true
+clap.workspace = true
+const-oid.workspace = true
+der.workspace = true
+http.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tower.workspace = true

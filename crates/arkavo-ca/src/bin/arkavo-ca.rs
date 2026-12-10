@@ -1,0 +1,229 @@
+//! CA process. Restricted mTLS on `:8445`, public MTC trust on `:8443`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arkavo_ca::http::{CaHttp, CaHttpConfig, CaHttpError};
+use arkavo_ca::public_router;
+use arkavo_ca::{
+    Signer, SignerError, SignerRole, SoftwareSigner, require_distinct_spkis, restricted_router,
+};
+use arkavo_ca_api::keys::pem_decode;
+use arkavo_ca_api::pqtls::{self, TlsError};
+use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey};
+use axum_server::tls_rustls::RustlsConfig;
+use clap::Parser;
+use der::{Decode, Encode};
+use rustls_pki_types::CertificateDer;
+
+#[derive(Debug, thiserror::Error)]
+enum StartupError {
+    #[error(transparent)]
+    Signer(#[from] SignerError),
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+    #[error(transparent)]
+    Http(#[from] CaHttpError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Der(#[from] der::Error),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+    #[error("{0}")]
+    Message(&'static str),
+}
+
+#[derive(Parser)]
+#[command(name = "arkavo-ca")]
+struct Args {
+    /// Issuance log directory.
+    #[arg(long)]
+    log_dir: PathBuf,
+    /// SQLite issuance index.
+    #[arg(long)]
+    sqlite: PathBuf,
+    /// CA cosigner PEM (`PRIVATE KEY`, mode 0600, ML-DSA-44).
+    #[arg(long)]
+    ca_cosigner: PathBuf,
+    /// Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44).
+    #[arg(long)]
+    mirror_spki: PathBuf,
+    /// RA client COSE public key PEM (`PUBLIC KEY`, ML-DSA-87).
+    #[arg(long)]
+    ra_client_spki: PathBuf,
+    /// Restricted mTLS listen address.
+    #[arg(long, default_value = "127.0.0.1:8445")]
+    restricted_listen: SocketAddr,
+    /// Public listen address. Also the origin in trust URLs.
+    #[arg(long, default_value = "127.0.0.1:8443")]
+    public_listen: SocketAddr,
+    /// Restricted listener certificate chain PEM.
+    #[arg(long)]
+    restricted_cert: PathBuf,
+    /// Restricted listener private key PEM (mode 0600).
+    #[arg(long)]
+    restricted_key: PathBuf,
+    /// Public listener certificate chain PEM.
+    #[arg(long)]
+    public_cert: PathBuf,
+    /// Public listener private key PEM (mode 0600).
+    #[arg(long)]
+    public_key: PathBuf,
+    /// Client-auth root PEM. The only trust anchor for restricted mTLS.
+    #[arg(long)]
+    client_auth_root: PathBuf,
+    /// Activity submission base URL. With `--mirror-root`, publish about once a second.
+    #[arg(long)]
+    mirror_url: Option<String>,
+    /// PEM trust anchor for an https `--mirror-url`.
+    #[arg(long)]
+    mirror_root: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), StartupError> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+    let args = Args::parse();
+    if args.mirror_url.is_some() != args.mirror_root.is_some() {
+        return Err(StartupError::Message("mirror url and mirror root"));
+    }
+    let mirror_config = match (args.mirror_url, args.mirror_root) {
+        (Some(url), Some(root)) => {
+            if url != url.trim() || !url.starts_with("https://") {
+                return Err(StartupError::Message("mirror url must be https"));
+            }
+            let parsed =
+                reqwest::Url::parse(&url).map_err(|_| StartupError::Message("mirror url"))?;
+            if parsed.scheme() != "https"
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed.host_str().is_none()
+            {
+                return Err(StartupError::Message("mirror url"));
+            }
+            let pem = std::fs::read_to_string(&root)?;
+            let _ = pqtls::root_store(&pqtls::certs_from_pem(&pem)?)?;
+            Some((url, pem))
+        }
+        _ => None,
+    };
+    let signer = Arc::new(SoftwareSigner::open(
+        SignerRole::CaCosigner,
+        &args.ca_cosigner,
+    )?);
+    let mirror = load_public_key(&args.mirror_spki, MlDsaLevel::L44)?;
+    let client_key = load_public_key(&args.ra_client_spki, MlDsaLevel::L87)?;
+    let restricted_chain = pqtls::load_certs(&args.restricted_cert)?;
+    let public_chain = pqtls::load_certs(&args.public_cert)?;
+    let restricted_leaf = certificate_spki(first_cert(&restricted_chain)?)?;
+    let public_leaf = certificate_spki(first_cert(&public_chain)?)?;
+    let _ = MlDsaPublicKey::from_spki_der(&restricted_leaf)?;
+    let _ = MlDsaPublicKey::from_spki_der(&public_leaf)?;
+    let cosigner_spki = signer.public_key().spki_der();
+    let mirror_spki = mirror.spki_der();
+    let client_spki = client_key.spki_der();
+    require_distinct_spkis([
+        ("ca-cosigner", cosigner_spki.as_slice()),
+        ("mirror", mirror_spki.as_slice()),
+        ("restricted-leaf", restricted_leaf.as_slice()),
+        ("public-leaf", public_leaf.as_slice()),
+        ("ra-client", client_spki.as_slice()),
+    ])?;
+    let client_roots = pqtls::root_store(&pqtls::load_certs(&args.client_auth_root)?)?;
+    let restricted_key = pqtls::load_private_key(&args.restricted_key)?;
+    let public_key = pqtls::load_private_key(&args.public_key)?;
+    let restricted_tls =
+        pqtls::server_config(restricted_chain, restricted_key, Some(client_roots))?;
+    let public_tls = pqtls::server_config(public_chain, public_key, None)?;
+    let state = CaHttp::open(CaHttpConfig {
+        log_dir: args.log_dir,
+        database: args.sqlite,
+        signer,
+        mirror,
+        client_key,
+        public_origin: format!("https://{}", args.public_listen),
+    })?;
+    let restricted_cfg = RustlsConfig::from_config(Arc::new(restricted_tls));
+    let public_cfg = RustlsConfig::from_config(Arc::new(public_tls));
+    let mirror_thread = mirror_config.map(|(url, pem)| {
+        let publisher = state.clone();
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    tracing::warn!("mirror runtime: {err}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                loop {
+                    if let Err(err) = publisher.publish_once(&url, Some(pem.as_str())).await {
+                        tracing::warn!("mirror publish failed: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            });
+        })
+    });
+    let restricted_state = state.clone();
+    let restricted = tokio::spawn(async move {
+        axum_server::bind_rustls(args.restricted_listen, restricted_cfg)
+            .serve(restricted_router(restricted_state).into_make_service())
+            .await
+    });
+    let public = tokio::spawn(async move {
+        axum_server::bind_rustls(args.public_listen, public_cfg)
+            .serve(public_router(state).into_make_service())
+            .await
+    });
+    tokio::select! {
+        result = restricted => result??,
+        result = public => result??,
+    }
+    drop(mirror_thread);
+    Ok(())
+}
+
+fn load_public_key(
+    path: &std::path::Path,
+    level: MlDsaLevel,
+) -> Result<MlDsaPublicKey, StartupError> {
+    let text = std::fs::read_to_string(path)?;
+    let der = pem_decode(&text, "PUBLIC KEY")?;
+    let key = MlDsaPublicKey::from_spki_der(&der)?;
+    if key.level() != level {
+        return Err(StartupError::Message("public key parameter set"));
+    }
+    Ok(key)
+}
+
+fn first_cert<'a>(
+    chain: &'a [CertificateDer<'static>],
+) -> Result<&'a CertificateDer<'static>, StartupError> {
+    chain
+        .first()
+        .ok_or(StartupError::Message("certificate chain"))
+}
+
+fn certificate_spki(cert: &CertificateDer<'_>) -> Result<Vec<u8>, StartupError> {
+    let parsed = x509_cert::Certificate::from_der(cert.as_ref())?;
+    Ok(parsed
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()?)
+}
