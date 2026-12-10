@@ -8,7 +8,7 @@
 )]
 
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,14 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use arkavo_ca_api::MlDsaLevel;
-use arkavo_ca_api::keys::{MlDsaKey, MlDsaPublicKey, pem_decode, pem_encode};
+use arkavo_ca_api::keys::{MlDsaKey, MlDsaPublicKey, pem_decode};
 use arkavo_ca_api::pqtls;
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use der::{Decode, Encode};
 use http::{Method, Request, Response, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -32,14 +30,10 @@ use instant_acme::{
     Account, AccountCredentials, BodyWrapper, BytesResponse, ChallengeType, Error, HttpClient,
     Identifier, NewAccount, NewOrder, RetryPolicy,
 };
-use ml_dsa::pkcs8::EncodePrivateKey;
-use ml_dsa::{B32, Keypair, MlDsa44, SigningKey, VerifyingKey};
+use ml_dsa::{MlDsa44, VerifyingKey};
 use mtc::{SubscriberCertificate, evaluate_inclusion};
 use mtc_rustls::{MtcServerVerifier, client_config};
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65, PKCS_ML_DSA_87,
-};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ML_DSA_65};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::aws_lc_rs as rustls_aws;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -55,7 +49,6 @@ use tlog_tiles::{PathElem, Tile, TileHashReader, TileReader, TlogTile};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
-use x509_cert::Certificate;
 
 const ORIGIN: &str = "oid/1.3.6.1.4.1.32473.1001.0.1";
 const CA_NAME: &str = "oid/1.3.6.1.4.1.32473.1001";
@@ -109,9 +102,15 @@ async fn mtc_example_test_enrollment() {
         "arkavo-ca",
         "arkavo-ca",
     );
+    let ctl_bin = build_bin(
+        &root.join("certificate-authority"),
+        &root.join("certificate-authority/target-e2e"),
+        "arkavo-mtc-ctl",
+        "arkavo-mtc-ctl",
+    );
 
     let dir = tempfile::tempdir().expect("temp");
-    let pki = bootstrap(dir.path());
+    let pki = bootstrap(&ctl_bin, dir.path());
     let logs = Logs {
         activity: Arc::new(Mutex::new(String::new())),
         ca: Arc::new(Mutex::new(String::new())),
@@ -653,7 +652,23 @@ struct Material {
     mirror_raw: Vec<u8>,
 }
 
-fn bootstrap(dir: &Path) -> Material {
+fn run_ctl(ctl_bin: &Path, args: &[&str]) {
+    let out = Command::new(ctl_bin)
+        .args(args)
+        .output()
+        .expect("exec arkavo-mtc-ctl");
+    assert!(
+        out.status.success(),
+        "arkavo-mtc-ctl {args:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("PRIVATE KEY"),
+        "arkavo-mtc-ctl leaked private key to stdout"
+    );
+}
+
+fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
     let pki = dir.join("pki");
     let ca_dir = dir.join("ca");
     let activity = dir.join("activity");
@@ -661,49 +676,28 @@ fn bootstrap(dir: &Path) -> Material {
     for path in [&pki, &ca_dir, &activity, &ra] {
         std::fs::create_dir_all(path).expect("mkdir");
     }
-    let not_before = time::OffsetDateTime::now_utc()
-        .checked_sub(time::Duration::seconds(60))
-        .expect("not before");
-    let root_after = not_before
-        .checked_add(time::Duration::days(1))
-        .expect("root lifetime");
-    let leaf_after = not_before
-        .checked_add(time::Duration::hours(1))
-        .expect("leaf lifetime");
 
-    let (server_params, server_key, server_cert) =
-        root("arkavo-testbed-server-root", not_before, root_after);
-    let (client_params, client_key, client_cert) =
-        root("arkavo-testbed-client-root", not_before, root_after);
-    let server_root_pem = server_cert.pem();
-    let client_root_pem = client_cert.pem();
+    run_ctl(
+        ctl_bin,
+        &[
+            "init-internal-pki",
+            "--out-dir",
+            path_str(&pki),
+            "--validity-days",
+            "1",
+            "--server-cn",
+            "arkavo-testbed-server-root",
+            "--client-cn",
+            "arkavo-testbed-client-root",
+        ],
+    );
+
     let server_root = pki.join("server-root.pem");
-    let client_root = pki.join("client-root.pem");
-    write_public(&server_root, server_root_pem.as_bytes());
-    write_private(
-        &pki.join("server-root.key"),
-        server_key.serialize_pem().as_bytes(),
-    );
-    write_public(&client_root, client_root_pem.as_bytes());
-    write_private(
-        &pki.join("client-root.key"),
-        client_key.serialize_pem().as_bytes(),
-    );
-
-    let issuer = Issuer::new(server_params, server_key);
-    let (ra_cert, ra_key) = server_leaf(&issuer, "arkavo-testbed-ra-tls", not_before, leaf_after);
-    let (ca_public_cert, ca_public_key) =
-        server_leaf(&issuer, "arkavo-testbed-ca-public", not_before, leaf_after);
-    let (ca_restricted_cert, ca_restricted_key) = server_leaf(
-        &issuer,
-        "arkavo-testbed-ca-restricted",
-        not_before,
-        leaf_after,
-    );
-    let (activity_cert, activity_key) =
-        server_leaf(&issuer, "arkavo-testbed-activity", not_before, leaf_after);
-    let client_issuer = Issuer::new(client_params, client_key);
-    let (ra_client_cert, ra_client_key) = client_leaf(&client_issuer, not_before, leaf_after);
+    let server_root_key = pki.join("server-root.key");
+    let client_root = pki.join("client-auth-root.pem");
+    let client_root_key = pki.join("client-auth-root.key");
+    let server_root_pem = std::fs::read_to_string(&server_root).expect("server root pem");
+    let client_root_pem = std::fs::read_to_string(&client_root).expect("client root pem");
 
     let ra_cert_path = pki.join("ra-server.pem");
     let ra_key_path = pki.join("ra-server.key");
@@ -715,106 +709,191 @@ fn bootstrap(dir: &Path) -> Material {
     let activity_key_path = pki.join("activity.key");
     let ra_client_cert_path = pki.join("ra-client.pem");
     let ra_client_key_path = pki.join("ra-client.key");
-    write_public(&ra_cert_path, ra_cert.pem().as_bytes());
-    write_private(&ra_key_path, ra_key.serialize_pem().as_bytes());
-    write_public(&ca_public_cert_path, ca_public_cert.pem().as_bytes());
-    write_private(
-        &ca_public_key_path,
-        ca_public_key.serialize_pem().as_bytes(),
-    );
-    write_public(
-        &ca_restricted_cert_path,
-        ca_restricted_cert.pem().as_bytes(),
-    );
-    write_private(
-        &ca_restricted_key_path,
-        ca_restricted_key.serialize_pem().as_bytes(),
-    );
-    write_public(&activity_cert_path, activity_cert.pem().as_bytes());
-    write_private(&activity_key_path, activity_key.serialize_pem().as_bytes());
-    write_public(&ra_client_cert_path, ra_client_cert.pem().as_bytes());
-    write_private(
-        &ra_client_key_path,
-        ra_client_key.serialize_pem().as_bytes(),
+
+    for (cn, cert_out, key_out) in [
+        ("arkavo-testbed-ra-tls", &ra_cert_path, &ra_key_path),
+        (
+            "arkavo-testbed-ca-public",
+            &ca_public_cert_path,
+            &ca_public_key_path,
+        ),
+        (
+            "arkavo-testbed-ca-restricted",
+            &ca_restricted_cert_path,
+            &ca_restricted_key_path,
+        ),
+        (
+            "arkavo-testbed-activity",
+            &activity_cert_path,
+            &activity_key_path,
+        ),
+    ] {
+        run_ctl(
+            ctl_bin,
+            &[
+                "issue-service-cert",
+                "--ca-cert",
+                path_str(&server_root),
+                "--ca-key",
+                path_str(&server_root_key),
+                "--role",
+                "server",
+                "--cn",
+                cn,
+                "--san-ip",
+                "127.0.0.1",
+                "--cert-out",
+                path_str(cert_out),
+                "--key-out",
+                path_str(key_out),
+                "--validity-hours",
+                "2",
+            ],
+        );
+    }
+
+    run_ctl(
+        ctl_bin,
+        &[
+            "issue-service-cert",
+            "--ca-cert",
+            path_str(&client_root),
+            "--ca-key",
+            path_str(&client_root_key),
+            "--role",
+            "client",
+            "--cn",
+            "arkavo-testbed-ra",
+            "--cert-out",
+            path_str(&ra_client_cert_path),
+            "--key-out",
+            path_str(&ra_client_key_path),
+            "--validity-hours",
+            "2",
+        ],
     );
 
-    let cosigner = MlDsaKey::generate(MlDsaLevel::L44).expect("cosigner");
-    let operator = MlDsaKey::generate(MlDsaLevel::L87).expect("log operator");
-    let cose = MlDsaKey::generate(MlDsaLevel::L87).expect("cose");
     let cosigner_path = ca_dir.join("cosigner.pem");
-    cosigner
-        .write_pem_file(&cosigner_path)
-        .expect("cosigner pem");
-    let log_operator_path = ca_dir.join("log-operator.pem");
-    operator
-        .write_pem_file(&log_operator_path)
-        .expect("operator pem");
-    let cose_path = ra.join("cose.pem");
-    cose.write_pem_file(&cose_path).expect("cose pem");
-
-    let mut seed = [0u8; 32];
-    SystemRandom::new().fill(&mut seed).expect("seed");
-    let signing = SigningKey::<MlDsa44>::from_seed(&B32::from(seed));
-    let encoded = signing.verifying_key().encode();
-    let mirror_public =
-        MlDsaPublicKey::from_raw(MlDsaLevel::L44, encoded.as_ref()).expect("mirror");
-    let mirror_pem = pem_encode(
-        "PRIVATE KEY",
-        EncodePrivateKey::to_pkcs8_der(&signing)
-            .expect("mirror pkcs8")
-            .as_bytes(),
-    );
-    write_private(&activity.join("mirror.pem"), mirror_pem.as_bytes());
-    let mirror_seed = activity.join("mirror.seed");
-    write_private(&mirror_seed, &seed);
-    let mirror_spki = activity.join("mirror.spki.pem");
-    write_public(
-        &mirror_spki,
-        pem_encode("PUBLIC KEY", &mirror_public.spki_der()).as_bytes(),
-    );
-    let cose_spki = ra.join("cose.spki.pem");
-    write_public(
-        &cose_spki,
-        pem_encode("PUBLIC KEY", &cose.public_key().spki_der()).as_bytes(),
-    );
+    let cosigner_spki_path = ca_dir.join("cosigner.spki.pem");
     let ca_public_raw = ca_dir.join("cosigner.raw");
-    write_public(&ca_public_raw, cosigner.public_key().raw());
+    run_ctl(
+        ctl_bin,
+        &[
+            "keygen",
+            "--role",
+            "ca-cosigner",
+            "--private-out",
+            path_str(&cosigner_path),
+            "--public-out",
+            path_str(&cosigner_spki_path),
+            "--raw-public-out",
+            path_str(&ca_public_raw),
+        ],
+    );
 
-    let server_spki = cert_spki(&server_root_pem);
-    let client_spki = cert_spki(&client_root_pem);
-    let leaves = [
-        cert_spki(&ra_cert.pem()),
-        cert_spki(&ca_public_cert.pem()),
-        cert_spki(&ca_restricted_cert.pem()),
-        cert_spki(&activity_cert.pem()),
-        cert_spki(&ra_client_cert.pem()),
-    ];
-    let cosigner_spki = cosigner.public_key().spki_der();
-    let log_operator_spki = operator.public_key().spki_der();
-    let mirror_spki_der = mirror_public.spki_der();
-    let cose_spki_der = cose.public_key().spki_der();
-    for root_spki in [&server_spki, &client_spki] {
-        assert_ne!(root_spki, &cosigner_spki);
-        assert_ne!(root_spki, &log_operator_spki);
-        assert_ne!(root_spki, &mirror_spki_der);
-        assert_ne!(root_spki, &cose_spki_der);
-    }
-    let mut all = vec![
-        server_spki,
-        client_spki,
-        cosigner_spki,
-        log_operator_spki.clone(),
-        mirror_spki_der,
-        cose_spki_der.clone(),
-    ];
-    all.extend(leaves);
-    for (left, right) in all
-        .iter()
-        .enumerate()
-        .flat_map(|(index, left)| all.iter().skip(index + 1).map(move |right| (left, right)))
-    {
-        assert_ne!(left, right);
-    }
+    let log_operator_path = ca_dir.join("log-operator.pem");
+    let log_operator_spki_path = ca_dir.join("log-operator.spki.pem");
+    run_ctl(
+        ctl_bin,
+        &[
+            "keygen",
+            "--role",
+            "log-operator",
+            "--private-out",
+            path_str(&log_operator_path),
+            "--public-out",
+            path_str(&log_operator_spki_path),
+        ],
+    );
+
+    let mirror_pem_path = activity.join("mirror.pem");
+    let mirror_spki = activity.join("mirror.spki.pem");
+    let mirror_seed = activity.join("mirror.seed");
+    let mirror_raw_path = activity.join("mirror.raw");
+    run_ctl(
+        ctl_bin,
+        &[
+            "keygen",
+            "--role",
+            "mirror-cosigner",
+            "--private-out",
+            path_str(&mirror_pem_path),
+            "--public-out",
+            path_str(&mirror_spki),
+            "--raw-public-out",
+            path_str(&mirror_raw_path),
+            "--seed-out",
+            path_str(&mirror_seed),
+        ],
+    );
+
+    let cose_path = ra.join("cose.pem");
+    let cose_spki = ra.join("cose.spki.pem");
+    run_ctl(
+        ctl_bin,
+        &[
+            "keygen",
+            "--role",
+            "ra-cose",
+            "--private-out",
+            path_str(&cose_path),
+            "--public-out",
+            path_str(&cose_spki),
+        ],
+    );
+
+    // Offline preflight verification via arkavo-mtc-ctl verify-wiring.
+    run_ctl(
+        ctl_bin,
+        &[
+            "verify-wiring",
+            "--ca-cosigner",
+            path_str(&cosigner_path),
+            "--log-operator",
+            path_str(&log_operator_path),
+            "--mirror-spki",
+            path_str(&mirror_spki),
+            "--ra-client-spki",
+            path_str(&cose_spki),
+            "--server-root",
+            path_str(&server_root),
+            "--client-auth-root",
+            path_str(&client_root),
+            "--service-cert",
+            path_str(&ra_cert_path),
+            "--service-cert",
+            path_str(&ca_public_cert_path),
+            "--service-cert",
+            path_str(&ca_restricted_cert_path),
+            "--service-cert",
+            path_str(&activity_cert_path),
+            "--service-cert",
+            path_str(&ra_client_cert_path),
+            "--service-key",
+            path_str(&ra_key_path),
+            "--service-key",
+            path_str(&ca_public_key_path),
+            "--service-key",
+            path_str(&ca_restricted_key_path),
+            "--service-key",
+            path_str(&activity_key_path),
+            "--service-key",
+            path_str(&ra_client_key_path),
+        ],
+    );
+
+    let log_operator_spki = pem_decode(
+        &std::fs::read_to_string(&log_operator_spki_path).expect("op spki"),
+        "PUBLIC KEY",
+    )
+    .expect("op spki der");
+    let cose_spki_der = pem_decode(
+        &std::fs::read_to_string(&cose_spki).expect("cose spki"),
+        "PUBLIC KEY",
+    )
+    .expect("cose spki der");
+    let ca_raw = std::fs::read(&ca_public_raw).expect("ca raw");
+    let mirror_raw = std::fs::read(&mirror_raw_path).expect("mirror raw");
 
     Material {
         server_root,
@@ -844,72 +923,9 @@ fn bootstrap(dir: &Path) -> Material {
         ra_key: ra_key_path,
         ra_client_cert: ra_client_cert_path,
         ra_client_key: ra_client_key_path,
-        ca_raw: cosigner.public_key().raw().to_vec(),
-        mirror_raw: encoded.as_slice().to_vec(),
+        ca_raw,
+        mirror_raw,
     }
-}
-
-fn root(
-    cn: &str,
-    not_before: time::OffsetDateTime,
-    not_after: time::OffsetDateTime,
-) -> (CertificateParams, KeyPair, rcgen::Certificate) {
-    let key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("root key");
-    let mut params = CertificateParams::default();
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.distinguished_name.push(DnType::CommonName, cn);
-    let cert = params.self_signed(&key).expect("root");
-    (params, key, cert)
-}
-
-fn server_leaf(
-    issuer: &Issuer<'_, KeyPair>,
-    cn: &str,
-    not_before: time::OffsetDateTime,
-    not_after: time::OffsetDateTime,
-) -> (rcgen::Certificate, KeyPair) {
-    let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("leaf key");
-    let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).expect("leaf params");
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.distinguished_name.push(DnType::CommonName, cn);
-    let cert = params.signed_by(&key, issuer).expect("leaf");
-    (cert, key)
-}
-
-fn client_leaf(
-    issuer: &Issuer<'_, KeyPair>,
-    not_before: time::OffsetDateTime,
-    not_after: time::OffsetDateTime,
-) -> (rcgen::Certificate, KeyPair) {
-    let key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("client key");
-    let mut params = CertificateParams::default();
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "arkavo-testbed-ra");
-    let cert = params.signed_by(&key, issuer).expect("client leaf");
-    (cert, key)
-}
-
-fn cert_spki(pem: &str) -> Vec<u8> {
-    let der = pem_decode(pem, "CERTIFICATE").expect("certificate");
-    let parsed = Certificate::from_der(&der).expect("x509");
-    parsed
-        .tbs_certificate()
-        .subject_public_key_info()
-        .to_der()
-        .expect("spki")
 }
 
 async fn fetch_bundle(http: &PqHttpsClient, dir: &Path, pki: &Material) -> Vec<u8> {
@@ -1627,27 +1643,6 @@ fn repo_root() -> PathBuf {
         .join("../../..")
         .canonicalize()
         .expect("repo root")
-}
-
-fn write_private(path: &Path, bytes: &[u8]) {
-    write_mode(path, bytes, 0o600);
-}
-
-fn write_public(path: &Path, bytes: &[u8]) {
-    write_mode(path, bytes, 0o644);
-}
-
-fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
-    file.write_all(bytes).expect("write");
-    file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .expect("mode");
 }
 
 fn path_str(path: &Path) -> &str {

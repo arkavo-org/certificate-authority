@@ -1,4 +1,5 @@
-//! CA process. Restricted mTLS on `:8445`, public MTC trust on `:8443`.
+//! CA process. Restricted mTLS on `:8445`, public MTC trust on `:8443`,
+//! optional loopback/admin HTTP (`/healthz`, `/readyz`, `/metrics`) via `--admin-listen`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -6,20 +7,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkavo_ca::caa::{CaaResolver, DnsCaaResolver};
+use arkavo_ca::config::{CaFileConfig, ConfigError, RaClientFileConfig};
 use arkavo_ca::http::{
-    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_PUBLIC_CONNECTIONS,
-    MAX_RESTRICTED_CONNECTIONS, serve_tls,
+    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
+    MAX_RESTRICTED_CONNECTIONS, RaClientRegistration, admin_router, public_router,
+    restricted_router, serve_http_until, serve_tls_until_with_drain,
+};
+use arkavo_ca::identity::{
+    CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
+    IdentityError,
 };
 use arkavo_ca::mirror::{MirrorClient, MirrorError};
-use arkavo_ca::policy::{namespace_is_test, validate_issuer_domain, validate_namespace_suffix};
-use arkavo_ca::public_router;
-use arkavo_ca::{
-    Signer, SignerError, SignerRole, SoftwareSigner, ValidationMethod, require_distinct_spkis,
-    restricted_router,
+use arkavo_ca::policy::{
+    namespace_bypasses_caa, namespace_is_test, validate_issuer_domain,
+    validate_namespace_suffix_with_private,
 };
+use arkavo_ca::signer::{
+    KmsEnvelopeConfig, SignerBackend, SignerConfig, open_signer, require_distinct_spkis,
+};
+use arkavo_ca::{IssueError, SignerError, SignerRole, ValidationMethod};
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
-use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey};
+use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey, Profile};
 use clap::Parser;
 use der::{Decode, Encode};
 use rustls_pki_types::CertificateDer;
@@ -28,9 +37,15 @@ use rustls_pki_types::CertificateDer;
 const LANDMARK_WINDOW_SECS: u64 = 604_800;
 /// How often the mirror loop checks whether a landmark is due.
 const LANDMARK_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// Default graceful shutdown drain timeout in seconds.
+const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
     #[error(transparent)]
     Signer(#[from] SignerError),
     #[error(transparent)]
@@ -39,6 +54,8 @@ enum StartupError {
     Tls(#[from] TlsError),
     #[error(transparent)]
     Http(#[from] CaHttpError),
+    #[error(transparent)]
+    Issue(#[from] IssueError),
     #[error(transparent)]
     Mirror(#[from] MirrorError),
     #[error(transparent)]
@@ -54,36 +71,76 @@ enum StartupError {
 #[derive(Parser)]
 #[command(name = "arkavo-ca")]
 struct Args {
+    /// Optional TOML configuration file (strict unknown-field rejection; CLI flags override).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Issuance log directory.
     #[arg(long)]
-    log_dir: PathBuf,
+    log_dir: Option<PathBuf>,
     /// SQLite issuance index.
     #[arg(long)]
-    sqlite: PathBuf,
-    /// CA cosigner PEM (`PRIVATE KEY`, mode 0600, ML-DSA-44).
+    sqlite: Option<PathBuf>,
+
+    /// CA Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1001`). Defaults to `32473.1001` for `.test`.
     #[arg(long)]
-    ca_cosigner: PathBuf,
+    ca_trust_anchor_id: Option<String>,
+    /// Mirror Trust Anchor ID (`RELATIVE-OID`, e.g. `54321.1002`). Defaults to `32473.1002` for `.test`.
+    #[arg(long)]
+    mirror_trust_anchor_id: Option<String>,
+    /// Issuance log number (`1..=5`, default `1`).
+    #[arg(long)]
+    log_number: Option<u16>,
+    /// Explicit opt-in required to run with documentation PEN `32473.*` outside `.test`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_documentation_pen: Option<bool>,
+
+    /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope`).
+    #[arg(long)]
+    ca_cosigner_backend: Option<String>,
+    /// CA cosigner PEM (`PRIVATE KEY`, mode 0600, ML-DSA-44) or sealed envelope JSON.
+    #[arg(long)]
+    ca_cosigner: Option<PathBuf>,
+    /// Passphrase file (`0600`) when `--ca-cosigner-backend kms-envelope`.
+    #[arg(long)]
+    ca_cosigner_passphrase_file: Option<PathBuf>,
+    /// Local 32-byte KEK file (`0600`) when `--ca-cosigner-backend kms-envelope`.
+    #[arg(long)]
+    ca_cosigner_kek_file: Option<PathBuf>,
+
     /// Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44).
     #[arg(long)]
-    mirror_spki: PathBuf,
-    /// RA client COSE public key PEM (`PUBLIC KEY`, ML-DSA-87).
-    #[arg(long)]
-    ra_client_spki: PathBuf,
-    /// Optional trust-bundle and `/landmarks` distribution signer PEM (`PRIVATE KEY`, mode 0600, ML-DSA-87).
+    mirror_spki: Option<PathBuf>,
+    /// Registered RA client COSE public key PEM (`PUBLIC KEY`, ML-DSA-87; repeatable).
+    #[arg(long = "ra-client-spki")]
+    ra_client_spki: Vec<PathBuf>,
+
+    /// Optional log-operator / bundle signer backend (`software` | `pkcs11` | `kms-envelope`).
+    #[arg(long, alias = "log-operator-backend")]
+    bundle_signer_backend: Option<String>,
+    /// Optional trust-bundle and `/landmarks` distribution signer PEM (`PRIVATE KEY`, mode 0600, ML-DSA-87)
+    /// or sealed envelope JSON.
     #[arg(long, alias = "log-operator")]
     bundle_signer: Option<PathBuf>,
+    /// Passphrase file (`0600`) when `--bundle-signer-backend kms-envelope`.
+    #[arg(long, alias = "log-operator-passphrase-file")]
+    bundle_signer_passphrase_file: Option<PathBuf>,
+    /// Local 32-byte KEK file (`0600`) when `--bundle-signer-backend kms-envelope`.
+    #[arg(long, alias = "log-operator-kek-file")]
+    bundle_signer_kek_file: Option<PathBuf>,
+
     /// Allowed DCV methods (`http-01`, `dns-01`, `tls-alpn-01`); defaults to all three.
     #[arg(long = "allow-dcv-method")]
     allow_dcv_method: Vec<String>,
     /// Landmark allocation cadence in seconds (`0` disables periodic allocation; default 3600 = 1h per CQRP §2.6.2).
-    #[arg(long, default_value_t = 3600)]
-    landmark_interval_secs: u64,
+    #[arg(long)]
+    landmark_interval_secs: Option<u64>,
     /// Maximum active / rolling 7-day landmarks (`1..=220`, CQRP §2.6.2).
-    #[arg(long, default_value_t = mtc::CQRP_MAX_ACTIVE_LANDMARKS)]
-    max_active_landmarks: usize,
-    /// Permit testbed cadences where `landmark_interval_secs * max_active_landmarks < 7 days`.
-    #[arg(long, default_value_t = false)]
-    allow_short_landmark_interval: bool,
+    #[arg(long)]
+    max_active_landmarks: Option<usize>,
+    /// Permit testbed cadences where `landmark-interval-secs * max-active-landmarks < 7 days`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_short_landmark_interval: Option<bool>,
     /// Optional HTTPS log prefix URL embedded in the CA certificate and trust bundle.
     #[arg(long)]
     log_prefix: Option<String>,
@@ -93,39 +150,52 @@ struct Args {
     /// Optional CA anchor notAfter Unix seconds (must be paired with `--ca-not-before`).
     #[arg(long)]
     ca_not_after: Option<u64>,
-    /// Restricted mTLS listen address.
-    #[arg(long, default_value = "127.0.0.1:8445")]
-    restricted_listen: SocketAddr,
-    /// Public listen address. Also the origin in trust URLs.
-    #[arg(long, default_value = "127.0.0.1:8443")]
-    public_listen: SocketAddr,
+    /// Restricted mTLS listen address (default `127.0.0.1:8445`).
+    #[arg(long)]
+    restricted_listen: Option<SocketAddr>,
+    /// Public listen address (default `127.0.0.1:8443`). Also the origin in trust URLs.
+    #[arg(long)]
+    public_listen: Option<SocketAddr>,
+    /// Optional loopback/admin plain HTTP listen address exposing `/healthz`, `/readyz`, `/metrics`.
+    #[arg(long)]
+    admin_listen: Option<SocketAddr>,
+    /// Bounded graceful shutdown drain timeout in seconds (default `15`).
+    #[arg(long)]
+    shutdown_timeout_secs: Option<u64>,
+    /// Optional maximum mirror lag (`log_size - mirror_cosigned_size`) tolerated by `/readyz`.
+    #[arg(long)]
+    max_mirror_lag: Option<u64>,
     /// Restricted listener certificate chain PEM.
     #[arg(long)]
-    restricted_cert: PathBuf,
+    restricted_cert: Option<PathBuf>,
     /// Restricted listener private key PEM (mode 0600).
     #[arg(long)]
-    restricted_key: PathBuf,
+    restricted_key: Option<PathBuf>,
     /// Public listener certificate chain PEM.
     #[arg(long)]
-    public_cert: PathBuf,
+    public_cert: Option<PathBuf>,
     /// Public listener private key PEM (mode 0600).
     #[arg(long)]
-    public_key: PathBuf,
+    public_key: Option<PathBuf>,
     /// Client-auth root PEM. The only trust anchor for restricted mTLS.
     #[arg(long)]
-    client_auth_root: PathBuf,
+    client_auth_root: Option<PathBuf>,
     /// Activity submission base URL. With `--mirror-root`, publish about once a second.
     #[arg(long)]
     mirror_url: Option<String>,
     /// PEM trust anchor for an https `--mirror-url`.
     #[arg(long)]
     mirror_root: Option<PathBuf>,
-    /// RA client namespace suffix; names must be strictly below it (default `.test`).
-    /// A suffix outside `.test` needs at least two labels and `--caa-issuer-domain`.
-    #[arg(long)]
-    ra_namespace_suffix: Option<String>,
+    /// RA client namespace suffix; names must be strictly below it (default `.test`; repeatable).
+    /// A public suffix outside `.test` needs at least two labels and `--caa-issuer-domain`.
+    #[arg(long = "ra-namespace-suffix")]
+    ra_namespace_suffix: Vec<String>,
+    /// Explicit opt-in enabling private enterprise suffixes (such as `.internal`, `.corp.internal`)
+    /// without public RFC 8659 CAA lookups. Public suffixes still require fail-closed CAA.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_private_namespace: Option<bool>,
     /// Issuer domain this CA looks for in CAA `issue` properties (RFC 8659), such as
-    /// `ca.arkavo.net`. Enables CAA checking for names outside `.test`.
+    /// `ca.arkavo.net`. Enables CAA checking for public names outside `.test`.
     #[arg(long)]
     caa_issuer_domain: Option<String>,
     /// Recursive DNS resolver for CAA lookups (`IP` or `IP:PORT`, repeatable). Defaults to
@@ -134,20 +204,143 @@ struct Args {
     caa_dns_server: Vec<String>,
 }
 
-/// Namespace and CAA settings checked before any file is read.
-#[derive(Debug, PartialEq, Eq)]
-struct PolicyFlags {
-    namespace_suffix: Option<String>,
+/// Validated runtime configuration merged from optional TOML config + CLI overrides.
+struct ResolvedConfig {
+    log_dir: PathBuf,
+    sqlite: PathBuf,
+    identity: CaIdentity,
+    allow_documentation_pen: bool,
+    ca_signer: SignerConfig,
+    bundle_signer: Option<SignerConfig>,
+    mirror_spki: PathBuf,
+    ra_clients: Vec<ResolvedRaClientSpec>,
+    landmark_interval_secs: u64,
+    max_active_landmarks: usize,
+    log_prefix: Option<String>,
+    ca_validity: Option<(u64, u64)>,
+    restricted_listen: SocketAddr,
+    public_listen: SocketAddr,
+    admin_listen: Option<SocketAddr>,
+    shutdown_timeout: Duration,
+    max_mirror_lag: Option<u64>,
+    restricted_cert: PathBuf,
+    restricted_key: PathBuf,
+    public_cert: PathBuf,
+    public_key: PathBuf,
+    client_auth_root: PathBuf,
+    mirror_url: Option<String>,
+    mirror_root: Option<PathBuf>,
     caa: Option<(String, Vec<SocketAddr>)>,
 }
 
-fn policy_flags(args: &Args) -> Result<PolicyFlags, StartupError> {
-    let namespace_suffix = match &args.ra_namespace_suffix {
-        Some(raw) => Some(validate_namespace_suffix(raw).map_err(StartupError::Message)?),
-        None => None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedRaClientSpec {
+    kid: Option<String>,
+    spki_path: PathBuf,
+    profiles: Vec<Profile>,
+    namespace_suffixes: Vec<String>,
+    allowed_validation_methods: Vec<ValidationMethod>,
+    private_namespace: bool,
+}
+
+fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, StartupError> {
+    let log_dir = args
+        .log_dir
+        .clone()
+        .or_else(|| file.log_dir.clone())
+        .ok_or(StartupError::Message("log-dir is required"))?;
+    let sqlite = args
+        .sqlite
+        .clone()
+        .or_else(|| file.sqlite.clone())
+        .ok_or(StartupError::Message("sqlite is required"))?;
+    let mirror_spki = args
+        .mirror_spki
+        .clone()
+        .or_else(|| file.mirror_spki.clone())
+        .ok_or(StartupError::Message("mirror-spki is required"))?;
+    let restricted_cert = args
+        .restricted_cert
+        .clone()
+        .or_else(|| file.restricted_cert.clone())
+        .ok_or(StartupError::Message("restricted-cert is required"))?;
+    let restricted_key = args
+        .restricted_key
+        .clone()
+        .or_else(|| file.restricted_key.clone())
+        .ok_or(StartupError::Message("restricted-key is required"))?;
+    let public_cert = args
+        .public_cert
+        .clone()
+        .or_else(|| file.public_cert.clone())
+        .ok_or(StartupError::Message("public-cert is required"))?;
+    let public_key = args
+        .public_key
+        .clone()
+        .or_else(|| file.public_key.clone())
+        .ok_or(StartupError::Message("public-key is required"))?;
+    let client_auth_root = args
+        .client_auth_root
+        .clone()
+        .or_else(|| file.client_auth_root.clone())
+        .ok_or(StartupError::Message("client-auth-root is required"))?;
+
+    let ca_id = args
+        .ca_trust_anchor_id
+        .as_deref()
+        .or(file.ca_trust_anchor_id.as_deref())
+        .unwrap_or(DEFAULT_CA_TRUST_ANCHOR_ID);
+    let mirror_id = args
+        .mirror_trust_anchor_id
+        .as_deref()
+        .or(file.mirror_trust_anchor_id.as_deref())
+        .unwrap_or(DEFAULT_MIRROR_TRUST_ANCHOR_ID);
+    let log_number = args
+        .log_number
+        .or(file.log_number)
+        .unwrap_or(DEFAULT_LOG_NUMBER);
+    let identity = CaIdentity::new(ca_id, mirror_id, log_number)?;
+    let allow_documentation_pen = args
+        .allow_documentation_pen
+        .or(file.allow_documentation_pen)
+        .unwrap_or(false);
+
+    let ca_signer = resolve_signer_config(
+        true,
+        args.ca_cosigner_backend.as_deref(),
+        file.ca_cosigner_backend,
+        args.ca_cosigner.as_ref(),
+        file.ca_cosigner.as_ref(),
+        file.ca_cosigner_pkcs11.as_ref(),
+        file.ca_cosigner_envelope.as_ref(),
+        args.ca_cosigner_passphrase_file.as_ref(),
+        args.ca_cosigner_kek_file.as_ref(),
+    )?
+    .ok_or(StartupError::Message(
+        "ca-cosigner configuration is required",
+    ))?;
+
+    let bundle_signer = resolve_signer_config(
+        false,
+        args.bundle_signer_backend.as_deref(),
+        file.bundle_signer_backend,
+        args.bundle_signer.as_ref(),
+        file.bundle_signer.as_ref(),
+        file.bundle_signer_pkcs11.as_ref(),
+        file.bundle_signer_envelope.as_ref(),
+        args.bundle_signer_passphrase_file.as_ref(),
+        args.bundle_signer_kek_file.as_ref(),
+    )?;
+
+    let raw_caa_servers = if !args.caa_dns_server.is_empty() {
+        &args.caa_dns_server
+    } else if let Some(servers) = &file.caa_dns_server {
+        servers
+    } else {
+        &Vec::new()
     };
-    let mut servers = Vec::with_capacity(args.caa_dns_server.len());
-    for raw in &args.caa_dns_server {
+    let mut servers = Vec::with_capacity(raw_caa_servers.len());
+    for raw in raw_caa_servers {
         let addr = raw
             .parse::<SocketAddr>()
             .or_else(|_| raw.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
@@ -159,7 +352,11 @@ fn policy_flags(args: &Args) -> Result<PolicyFlags, StartupError> {
         }
         servers.push(addr);
     }
-    let caa = match &args.caa_issuer_domain {
+    let caa_issuer_raw = args
+        .caa_issuer_domain
+        .as_deref()
+        .or(file.caa_issuer_domain.as_deref());
+    let caa = match caa_issuer_raw {
         Some(raw) => Some((
             validate_issuer_domain(raw).map_err(StartupError::Message)?,
             servers,
@@ -171,19 +368,409 @@ fn policy_flags(args: &Args) -> Result<PolicyFlags, StartupError> {
         }
         None => None,
     };
-    if caa.is_none()
-        && namespace_suffix
-            .as_deref()
-            .is_some_and(|suffix| !namespace_is_test(suffix))
-    {
+
+    let default_dcv_raw = if !args.allow_dcv_method.is_empty() {
+        Some(args.allow_dcv_method.as_slice())
+    } else {
+        file.allow_dcv_method.as_deref()
+    };
+    let default_dcv = parse_dcv_methods(default_dcv_raw)?;
+    let default_private_namespace = args
+        .allow_private_namespace
+        .or(file.allow_private_namespace)
+        .unwrap_or(false);
+    let default_suffixes_raw: Vec<String> = if !args.ra_namespace_suffix.is_empty() {
+        args.ra_namespace_suffix.clone()
+    } else if let Some(suffix) = &file.ra_namespace_suffix {
+        vec![suffix.clone()]
+    } else {
+        vec![".test".to_owned()]
+    };
+
+    let ra_clients = resolve_ra_clients(
+        &args.ra_client_spki,
+        file.ra_client_spki.as_ref(),
+        file.ra_clients.as_deref(),
+        &default_suffixes_raw,
+        default_private_namespace,
+        &default_dcv,
+        caa.is_some(),
+    )?;
+
+    let issues_outside_test = ra_clients.iter().any(|client| {
+        client
+            .namespace_suffixes
+            .iter()
+            .any(|suffix| !namespace_is_test(suffix))
+    });
+    identity.validate_pen_policy(issues_outside_test, allow_documentation_pen)?;
+
+    let mirror_url = args.mirror_url.clone().or_else(|| file.mirror_url.clone());
+    let mirror_root = args
+        .mirror_root
+        .clone()
+        .or_else(|| file.mirror_root.clone());
+    if mirror_url.is_some() != mirror_root.is_some() {
+        return Err(StartupError::Message("mirror url and mirror root"));
+    }
+
+    let ca_not_before = args.ca_not_before.or(file.ca_not_before);
+    let ca_not_after = args.ca_not_after.or(file.ca_not_after);
+    if ca_not_before.is_some() != ca_not_after.is_some() {
+        return Err(StartupError::Message("ca validity requires both bounds"));
+    }
+    let ca_validity = ca_not_before.zip(ca_not_after);
+
+    let landmark_interval_secs = args
+        .landmark_interval_secs
+        .or(file.landmark_interval_secs)
+        .unwrap_or(3600);
+    let max_active_landmarks = args
+        .max_active_landmarks
+        .or(file.max_active_landmarks)
+        .unwrap_or(mtc::CQRP_MAX_ACTIVE_LANDMARKS);
+    let allow_short_landmark_interval = args
+        .allow_short_landmark_interval
+        .or(file.allow_short_landmark_interval)
+        .unwrap_or(false);
+    if max_active_landmarks == 0 || max_active_landmarks > mtc::CQRP_MAX_ACTIVE_LANDMARKS {
         return Err(StartupError::Message(
-            "a ra-namespace-suffix outside .test requires caa-issuer-domain",
+            "max-active-landmarks must be within 1..=220",
         ));
     }
-    Ok(PolicyFlags {
-        namespace_suffix,
+    if landmark_interval_secs > 0
+        && !allow_short_landmark_interval
+        && landmark_interval_secs.saturating_mul(max_active_landmarks as u64) < LANDMARK_WINDOW_SECS
+    {
+        return Err(StartupError::Message(
+            "landmark-interval-secs x max-active-landmarks must cover 7 days (604800s)",
+        ));
+    }
+
+    let restricted_listen = args
+        .restricted_listen
+        .or(file.restricted_listen)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8445)));
+    let public_listen = args
+        .public_listen
+        .or(file.public_listen)
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8443)));
+    let admin_listen = args.admin_listen.or(file.admin_listen);
+    let shutdown_timeout_secs = args
+        .shutdown_timeout_secs
+        .or(file.shutdown_timeout_secs)
+        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_SECS);
+    if shutdown_timeout_secs == 0 {
+        return Err(StartupError::Message(
+            "shutdown-timeout-secs must be at least 1",
+        ));
+    }
+    let max_mirror_lag = args.max_mirror_lag.or(file.max_mirror_lag);
+    let log_prefix = args.log_prefix.clone().or_else(|| file.log_prefix.clone());
+    if log_prefix.is_none() && (issues_outside_test || !identity.uses_documentation_pen()) {
+        return Err(StartupError::Message(
+            "log-prefix is required for non-documentation PEN or non-.test namespaces",
+        ));
+    }
+
+    Ok(ResolvedConfig {
+        log_dir,
+        sqlite,
+        identity,
+        allow_documentation_pen,
+        ca_signer,
+        bundle_signer,
+        mirror_spki,
+        ra_clients,
+        landmark_interval_secs,
+        max_active_landmarks,
+        log_prefix,
+        ca_validity,
+        restricted_listen,
+        public_listen,
+        admin_listen,
+        shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
+        max_mirror_lag,
+        restricted_cert,
+        restricted_key,
+        public_cert,
+        public_key,
+        client_auth_root,
+        mirror_url,
+        mirror_root,
         caa,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_signer_config(
+    required: bool,
+    cli_backend: Option<&str>,
+    file_backend: Option<SignerBackend>,
+    cli_path: Option<&PathBuf>,
+    file_path: Option<&PathBuf>,
+    file_pkcs11: Option<&arkavo_ca::Pkcs11Config>,
+    file_envelope: Option<&KmsEnvelopeConfig>,
+    cli_passphrase_file: Option<&PathBuf>,
+    cli_kek_file: Option<&PathBuf>,
+) -> Result<Option<SignerConfig>, StartupError> {
+    if cli_passphrase_file.is_some() && cli_kek_file.is_some() {
+        return Err(StartupError::Message(
+            "cannot pass both passphrase-file and kek-file for the same signer",
+        ));
+    }
+    let path = cli_path.or(file_path);
+    let backend = match cli_backend {
+        Some(raw) => Some(SignerBackend::parse(raw).ok_or(StartupError::Message(
+            "signer backend must be software, pkcs11, or kms-envelope",
+        ))?),
+        None => file_backend,
+    };
+    let effective_backend = match backend {
+        Some(b) => b,
+        None => {
+            let has_pkcs11 = file_pkcs11.is_some();
+            let has_envelope =
+                file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some();
+            if has_pkcs11 && has_envelope {
+                return Err(StartupError::Message(
+                    "signer cannot configure both pkcs11 and kms-envelope backends",
+                ));
+            }
+            if has_pkcs11 {
+                SignerBackend::Pkcs11
+            } else if has_envelope {
+                SignerBackend::KmsEnvelope
+            } else if path.is_some() {
+                SignerBackend::Software
+            } else if required {
+                return Err(StartupError::Message("signer configuration is required"));
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+
+    match effective_backend {
+        SignerBackend::Software => {
+            if file_pkcs11.is_some()
+                || file_envelope.is_some()
+                || cli_passphrase_file.is_some()
+                || cli_kek_file.is_some()
+            {
+                return Err(StartupError::Message(
+                    "software signer backend conflicts with pkcs11/kms-envelope configuration",
+                ));
+            }
+            let Some(key_path) = path else {
+                return if required {
+                    Err(StartupError::Message(
+                        "software signer backend requires key path",
+                    ))
+                } else {
+                    Ok(None)
+                };
+            };
+            Ok(Some(SignerConfig::Software {
+                path: key_path.clone(),
+            }))
+        }
+        SignerBackend::Pkcs11 => {
+            if file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some() {
+                return Err(StartupError::Message(
+                    "pkcs11 signer backend conflicts with kms-envelope configuration",
+                ));
+            }
+            let cfg = file_pkcs11.cloned().ok_or(StartupError::Message(
+                "pkcs11 signer backend requires [ca_cosigner_pkcs11]/[bundle_signer_pkcs11] table in config",
+            ))?;
+            Ok(Some(SignerConfig::Pkcs11(cfg)))
+        }
+        SignerBackend::KmsEnvelope => {
+            if file_pkcs11.is_some() {
+                return Err(StartupError::Message(
+                    "kms-envelope signer backend conflicts with pkcs11 configuration",
+                ));
+            }
+            let mut cfg = match file_envelope {
+                Some(existing) => existing.clone(),
+                None => KmsEnvelopeConfig {
+                    envelope_path: path.cloned().ok_or(StartupError::Message(
+                        "kms-envelope backend requires envelope_path or key path",
+                    ))?,
+                    passphrase_file: None,
+                    kek_file: None,
+                    kms_command: None,
+                    kms_args: Vec::new(),
+                    kms_base64_output: false,
+                },
+            };
+            if let Some(p) = cli_path {
+                cfg.envelope_path = p.clone();
+            }
+            if let Some(pass) = cli_passphrase_file {
+                cfg.passphrase_file = Some(pass.clone());
+                cfg.kek_file = None;
+                cfg.kms_command = None;
+            }
+            if let Some(kek) = cli_kek_file {
+                cfg.kek_file = Some(kek.clone());
+                cfg.passphrase_file = None;
+                cfg.kms_command = None;
+            }
+            Ok(Some(SignerConfig::KmsEnvelope(cfg)))
+        }
+    }
+}
+
+fn parse_dcv_methods(raw: Option<&[String]>) -> Result<Vec<ValidationMethod>, StartupError> {
+    let Some(list) = raw else {
+        return Ok(ValidationMethod::ALL.to_vec());
+    };
+    if list.is_empty() {
+        return Err(StartupError::Message("allow-dcv-method must not be empty"));
+    }
+    let mut parsed = Vec::with_capacity(list.len());
+    for item in list {
+        let method = ValidationMethod::parse(item).ok_or(StartupError::Message(
+            "allow-dcv-method must be one of http-01, dns-01, tls-alpn-01",
+        ))?;
+        if !parsed.contains(&method) {
+            parsed.push(method);
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_profiles(raw: Option<&[String]>) -> Result<Vec<Profile>, StartupError> {
+    let Some(list) = raw else {
+        return Ok(vec![Profile::MtcTlsServer]);
+    };
+    if list.is_empty() {
+        return Err(StartupError::Message(
+            "RA client profiles must not be empty",
+        ));
+    }
+    let mut parsed = Vec::with_capacity(list.len());
+    for item in list {
+        let profile = match item.as_str() {
+            "mtc-tls-server" => Profile::MtcTlsServer,
+            _ => return Err(StartupError::Message("unsupported RA client profile")),
+        };
+        if !parsed.contains(&profile) {
+            parsed.push(profile);
+        }
+    }
+    Ok(parsed)
+}
+
+fn resolve_ra_clients(
+    cli_spkis: &[PathBuf],
+    file_single_spki: Option<&PathBuf>,
+    file_clients: Option<&[RaClientFileConfig]>,
+    default_suffixes_raw: &[String],
+    default_private_namespace: bool,
+    default_dcv: &[ValidationMethod],
+    caa_enabled: bool,
+) -> Result<Vec<ResolvedRaClientSpec>, StartupError> {
+    if file_single_spki.is_some() && file_clients.is_some() {
+        return Err(StartupError::Message(
+            "config cannot specify both ra_client_spki and [[ra_clients]]",
+        ));
+    }
+    if !cli_spkis.is_empty() && file_clients.is_some() {
+        return Err(StartupError::Message(
+            "cannot pass --ra-client-spki alongside [[ra_clients]] in config",
+        ));
+    }
+
+    let mut out = Vec::new();
+
+    if !cli_spkis.is_empty() {
+        let suffixes = validate_suffixes(default_suffixes_raw, default_private_namespace)?;
+        for spki_path in cli_spkis {
+            out.push(ResolvedRaClientSpec {
+                kid: None,
+                spki_path: spki_path.clone(),
+                profiles: vec![Profile::MtcTlsServer],
+                namespace_suffixes: suffixes.clone(),
+                allowed_validation_methods: default_dcv.to_vec(),
+                private_namespace: default_private_namespace,
+            });
+        }
+    } else if let Some(clients) = file_clients {
+        for client in clients {
+            let private_namespace = client.private_namespace;
+            let raw_suffixes = client
+                .namespace_suffixes
+                .as_deref()
+                .unwrap_or(default_suffixes_raw);
+            let suffixes = validate_suffixes(raw_suffixes, private_namespace)?;
+            let methods = match &client.allowed_validation_methods {
+                Some(raw) => parse_dcv_methods(Some(raw))?,
+                None => default_dcv.to_vec(),
+            };
+            let profiles = parse_profiles(client.profiles.as_deref())?;
+            out.push(ResolvedRaClientSpec {
+                kid: client.kid.clone(),
+                spki_path: client.spki.clone(),
+                profiles,
+                namespace_suffixes: suffixes,
+                allowed_validation_methods: methods,
+                private_namespace,
+            });
+        }
+    } else if let Some(spki_path) = file_single_spki {
+        let suffixes = validate_suffixes(default_suffixes_raw, default_private_namespace)?;
+        out.push(ResolvedRaClientSpec {
+            kid: None,
+            spki_path: spki_path.clone(),
+            profiles: vec![Profile::MtcTlsServer],
+            namespace_suffixes: suffixes,
+            allowed_validation_methods: default_dcv.to_vec(),
+            private_namespace: default_private_namespace,
+        });
+    }
+
+    if out.is_empty() {
+        return Err(StartupError::Message(
+            "at least one ra-client-spki or [[ra_clients]] entry is required",
+        ));
+    }
+
+    for client in &out {
+        let needs_caa = client
+            .namespace_suffixes
+            .iter()
+            .any(|suffix| !namespace_bypasses_caa(suffix, client.private_namespace));
+        if needs_caa && !caa_enabled {
+            return Err(StartupError::Message(
+                "a ra-namespace-suffix outside .test requires caa-issuer-domain",
+            ));
+        }
+    }
+
+    Ok(out)
+}
+
+fn validate_suffixes(
+    raw_list: &[String],
+    allow_private: bool,
+) -> Result<Vec<String>, StartupError> {
+    if raw_list.is_empty() {
+        return Err(StartupError::Message(
+            "namespace suffix list must not be empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let normalized = validate_namespace_suffix_with_private(raw, allow_private)
+            .map_err(StartupError::Message)?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 #[tokio::main]
@@ -196,8 +783,13 @@ async fn main() -> Result<(), StartupError> {
         .with_writer(std::io::stderr)
         .try_init();
     let args = Args::parse();
-    let policy = policy_flags(&args)?;
-    let caa = match policy.caa {
+    let file_cfg = match &args.config {
+        Some(path) => CaFileConfig::load(path)?,
+        None => CaFileConfig::default(),
+    };
+    let cfg = resolve_config(&args, &file_cfg)?;
+
+    let caa = match cfg.caa {
         Some((issuer_domain, servers)) => {
             let resolver = if servers.is_empty() {
                 DnsCaaResolver::from_system_resolv_conf()
@@ -213,73 +805,47 @@ async fn main() -> Result<(), StartupError> {
         }
         None => None,
     };
-    if args.mirror_url.is_some() != args.mirror_root.is_some() {
-        return Err(StartupError::Message("mirror url and mirror root"));
-    }
-    if args.ca_not_before.is_some() != args.ca_not_after.is_some() {
-        return Err(StartupError::Message("ca validity requires both bounds"));
-    }
-    if args.max_active_landmarks == 0 || args.max_active_landmarks > mtc::CQRP_MAX_ACTIVE_LANDMARKS
-    {
-        return Err(StartupError::Message(
-            "max-active-landmarks must be within 1..=220",
-        ));
-    }
-    // A cadence faster than 7 days / max-active fills the rolling 7-day cap within
-    // the week and then stalls allocation until older landmarks age out.
-    if args.landmark_interval_secs > 0
-        && !args.allow_short_landmark_interval
-        && args
-            .landmark_interval_secs
-            .saturating_mul(args.max_active_landmarks as u64)
-            < LANDMARK_WINDOW_SECS
-    {
-        return Err(StartupError::Message(
-            "landmark-interval-secs x max-active-landmarks must cover 7 days (604800s)",
-        ));
-    }
-    let allowed_validation_methods = if args.allow_dcv_method.is_empty() {
-        None
-    } else {
-        let mut parsed = Vec::with_capacity(args.allow_dcv_method.len());
-        for raw in &args.allow_dcv_method {
-            let method = ValidationMethod::parse(raw).ok_or(StartupError::Message(
-                "allow-dcv-method must be one of http-01, dns-01, tls-alpn-01",
-            ))?;
-            if !parsed.contains(&method) {
-                parsed.push(method);
-            }
-        }
-        Some(parsed)
-    };
-    let ca_validity = args.ca_not_before.zip(args.ca_not_after);
-    let mirror_config = match (args.mirror_url, args.mirror_root) {
+
+    let mirror_config = match (cfg.mirror_url, cfg.mirror_root) {
         (Some(url), Some(root)) => {
             let pem = std::fs::read_to_string(&root)?;
             let mirror_root_certs = pqtls::certs_from_pem(&pem)?;
             let _ = pqtls::root_store(&mirror_root_certs)?;
-            // Shared URL validator & reusable PQ-TLS client validated at startup.
             let mirror_client = MirrorClient::new(&url, Some(&pem))?;
             Some((mirror_client, mirror_root_certs))
         }
         _ => None,
     };
-    let signer = Arc::new(SoftwareSigner::open(
-        SignerRole::CaCosigner,
-        &args.ca_cosigner,
-    )?);
-    let bundle_signer = match &args.bundle_signer {
-        Some(path) => Some(Arc::new(SoftwareSigner::open(
-            SignerRole::LogOperator,
-            path,
-        )?)),
+
+    let signer = open_signer(SignerRole::CaCosigner, &cfg.ca_signer)?;
+    let bundle_signer = match &cfg.bundle_signer {
+        Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
         None => None,
     };
-    let mirror = load_public_key(&args.mirror_spki, MlDsaLevel::L44)?;
-    let client_key = load_public_key(&args.ra_client_spki, MlDsaLevel::L87)?;
-    let restricted_chain = pqtls::load_certs(&args.restricted_cert)?;
-    let public_chain = pqtls::load_certs(&args.public_cert)?;
-    let client_root_certs = pqtls::load_certs(&args.client_auth_root)?;
+    let mirror = load_public_key(&cfg.mirror_spki, MlDsaLevel::L44)?;
+
+    let mut client_registrations = Vec::with_capacity(cfg.ra_clients.len());
+    let mut client_spkis: Vec<(String, Vec<u8>)> = Vec::with_capacity(cfg.ra_clients.len());
+    for spec in cfg.ra_clients {
+        let public_key = load_public_key(&spec.spki_path, MlDsaLevel::L87)?;
+        let label = format!(
+            "ra-client:{}",
+            spec.kid.as_deref().unwrap_or(&public_key.key_id())
+        );
+        client_spkis.push((label, public_key.spki_der()));
+        client_registrations.push(RaClientRegistration {
+            kid: spec.kid,
+            public_key,
+            profiles: Some(spec.profiles),
+            namespace_suffixes: Some(spec.namespace_suffixes),
+            allowed_validation_methods: Some(spec.allowed_validation_methods),
+            private_namespace: spec.private_namespace,
+        });
+    }
+
+    let restricted_chain = pqtls::load_certs(&cfg.restricted_cert)?;
+    let public_chain = pqtls::load_certs(&cfg.public_cert)?;
+    let client_root_certs = pqtls::load_certs(&cfg.client_auth_root)?;
     let client_roots = pqtls::root_store(&client_root_certs)?;
     let restricted_leaf = certificate_spki(first_cert(&restricted_chain)?)?;
     let public_leaf = certificate_spki(first_cert(&public_chain)?)?;
@@ -292,15 +858,16 @@ async fn main() -> Result<(), StartupError> {
     };
     let cosigner_spki = signer.public_key().spki_der();
     let mirror_spki = mirror.spki_der();
-    let client_spki = client_key.spki_der();
     let bundle_signer_spki = bundle_signer.as_ref().map(|s| s.public_key().spki_der());
     let mut distinct: Vec<(&str, &[u8])> = vec![
         ("ca-cosigner", cosigner_spki.as_slice()),
         ("mirror", mirror_spki.as_slice()),
         ("restricted-leaf", restricted_leaf.as_slice()),
         ("public-leaf", public_leaf.as_slice()),
-        ("ra-client", client_spki.as_slice()),
     ];
+    for (label, spki) in &client_spkis {
+        distinct.push((label.as_str(), spki.as_slice()));
+    }
     if let Some(spki) = &bundle_signer_spki {
         distinct.push(("bundle-signer", spki.as_slice()));
     }
@@ -311,117 +878,164 @@ async fn main() -> Result<(), StartupError> {
         distinct.push(("mirror-root", spki.as_slice()));
     }
     require_distinct_spkis(distinct)?;
+
     let mut blocked_spkis = vec![restricted_leaf, public_leaf];
     blocked_spkis.extend(client_root_spkis);
     blocked_spkis.extend(mirror_root_spkis);
-    let restricted_key = pqtls::load_private_key(&args.restricted_key)?;
-    let public_key = pqtls::load_private_key(&args.public_key)?;
+    let restricted_key = pqtls::load_private_key(&cfg.restricted_key)?;
+    let public_key = pqtls::load_private_key(&cfg.public_key)?;
     let restricted_tls =
         pqtls::server_config(restricted_chain, restricted_key, Some(client_roots))?;
     let public_tls = pqtls::server_config(public_chain, public_key, None)?;
+
     let state = CaHttp::open(CaHttpConfig {
-        log_dir: args.log_dir,
-        database: args.sqlite,
+        log_dir: cfg.log_dir,
+        database: cfg.sqlite,
+        identity: cfg.identity.clone(),
+        allow_documentation_pen: cfg.allow_documentation_pen,
         signer,
         mirror,
-        client_key,
-        public_origin: format!("https://{}", args.public_listen),
-        bundle_signer: bundle_signer.map(|s| s as Arc<dyn Signer>),
-        log_prefix_url: args.log_prefix,
-        ca_validity,
+        clients: client_registrations,
+        public_origin: format!("https://{}", cfg.public_listen),
+        bundle_signer,
+        log_prefix_url: cfg.log_prefix,
+        ca_validity: cfg.ca_validity,
         blocked_spkis,
-        allowed_validation_methods,
-        max_active_landmarks: Some(args.max_active_landmarks),
-        namespace_suffix: policy.namespace_suffix,
+        max_active_landmarks: Some(cfg.max_active_landmarks),
         caa,
+        max_mirror_lag: cfg.max_mirror_lag,
     })?;
+
+    tracing::info!(
+        ca_id = %cfg.identity.ca_id_dotted(),
+        mirror_id = %cfg.identity.mirror_id_dotted(),
+        log_number = cfg.identity.log_number(),
+        log_origin = %cfg.identity.log_origin(),
+        restricted_listen = %cfg.restricted_listen,
+        public_listen = %cfg.public_listen,
+        admin_listen = ?cfg.admin_listen,
+        "ca.started"
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let drain_timeout = cfg.shutdown_timeout;
     let restricted_tls = Arc::new(restricted_tls);
     let public_tls = Arc::new(public_tls);
     let landmark_interval =
-        (args.landmark_interval_secs > 0).then(|| Duration::from_secs(args.landmark_interval_secs));
-    let mirror_thread = mirror_config.map(|(mirror_client, _)| {
-        let publisher = state.clone();
-        std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    tracing::warn!("mirror runtime: {err}");
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                let mut last_landmark_check = tokio::time::Instant::now();
-                let mut last_published_landmark: Option<u64> = None;
-                loop {
-                    if let Err(err) = publisher.publish_with_client(&mirror_client).await {
-                        tracing::warn!("mirror publish failed: {err}");
+        (cfg.landmark_interval_secs > 0).then(|| Duration::from_secs(cfg.landmark_interval_secs));
+
+    let (mirror_thread, mirror_done_rx) = match mirror_config {
+        Some((mirror_client, _)) => {
+            let publisher = state.clone();
+            let mut mirror_shutdown = shutdown_rx.clone();
+            let (mirror_done_tx, mirror_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        tracing::warn!("mirror runtime: {err}");
+                        let _ = mirror_done_tx.send(());
+                        return;
                     }
-                    if let Some(interval) = landmark_interval {
-                        // Time the cadence from the last persisted landmark, not from
-                        // process start, so restarts do not postpone allocation. Check at
-                        // most every few seconds to keep lock traffic low.
-                        let due = if last_landmark_check.elapsed() >= LANDMARK_CHECK_EVERY {
-                            last_landmark_check = tokio::time::Instant::now();
-                            let now_secs = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs());
-                            match publisher.latest_landmark_allocated_at().await {
-                                Some(at) => now_secs >= at.saturating_add(interval.as_secs()),
-                                None => true,
-                            }
-                        } else {
-                            false
-                        };
-                        if due {
-                            match publisher.allocate_landmark_now().await {
-                                Ok(Some(allocated)) => {
-                                    tracing::info!(
-                                        landmark = allocated.number,
-                                        tree_size = allocated.tree_size,
-                                        expiry = allocated.expiry,
-                                        "landmark.allocated"
-                                    );
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    tracing::warn!("landmark allocation failed: {err}");
+                };
+                runtime.block_on(async move {
+                    let mut last_landmark_check = tokio::time::Instant::now();
+                    let mut last_published_landmark: Option<u64> = None;
+                    loop {
+                        if *mirror_shutdown.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = wait_shutdown(&mut mirror_shutdown) => break,
+                            res = publisher.publish_with_client(&mirror_client) => {
+                                if let Err(err) = res {
+                                    tracing::warn!("mirror publish failed: {err}");
                                 }
                             }
                         }
-                        if publisher.has_log_operator() {
-                            let latest = publisher.latest_landmark_number().await;
-                            if last_published_landmark != Some(latest) {
-                                match publisher
-                                    .publish_landmarks_with_client(&mirror_client)
-                                    .await
-                                {
-                                    Ok(published) => {
-                                        last_published_landmark = Some(published);
-                                        tracing::info!(
-                                            latest_landmark = published,
-                                            "landmarks.published"
-                                        );
+                        if *mirror_shutdown.borrow() {
+                            break;
+                        }
+                        if let Some(interval) = landmark_interval {
+                            let due = if last_landmark_check.elapsed() >= LANDMARK_CHECK_EVERY {
+                                last_landmark_check = tokio::time::Instant::now();
+                                let now_secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                match publisher.latest_landmark_allocated_at().await {
+                                    Some(at) => now_secs >= at.saturating_add(interval.as_secs()),
+                                    None => true,
+                                }
+                            } else {
+                                false
+                            };
+                            if due {
+                                tokio::select! {
+                                    biased;
+                                    () = wait_shutdown(&mut mirror_shutdown) => break,
+                                    res = publisher.allocate_landmark_now() => match res {
+                                        Ok(Some(allocated)) => {
+                                            tracing::info!(
+                                                landmark = allocated.number,
+                                                tree_size = allocated.tree_size,
+                                                expiry = allocated.expiry,
+                                                "landmark.allocated"
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::warn!("landmark allocation failed: {err}");
+                                        }
                                     }
-                                    Err(err) => {
-                                        tracing::warn!("mirror landmark publish failed: {err}");
+                                }
+                            }
+                            if publisher.has_log_operator() {
+                                let latest = publisher.latest_landmark_number().await;
+                                if last_published_landmark != Some(latest) {
+                                    tokio::select! {
+                                        biased;
+                                        () = wait_shutdown(&mut mirror_shutdown) => break,
+                                        res = publisher.publish_landmarks_with_client(&mirror_client) => match res {
+                                            Ok(published) => {
+                                                last_published_landmark = Some(published);
+                                                tracing::info!(
+                                                    latest_landmark = published,
+                                                    "landmarks.published"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!("mirror landmark publish failed: {err}");
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        tokio::select! {
+                            biased;
+                            () = wait_shutdown(&mut mirror_shutdown) => break,
+                            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
                     }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                    tracing::info!("mirror.stopped");
+                });
+                let _ = mirror_done_tx.send(());
             });
-        })
-    });
+            (Some(handle), Some(mirror_done_rx))
+        }
+        None => (None, None),
+    };
+
     // Isolate the unauthenticated public listener onto its own bounded Tokio
     // runtime so a connection flood on :8443 cannot starve restricted issuance.
-    let (public_tx, public_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
-    let public_listen = args.public_listen;
+    let (public_tx, mut public_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    let public_listen = cfg.public_listen;
     let public_state = state.clone();
+    let mut public_shutdown = shutdown_rx.clone();
     let public_thread = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -430,37 +1044,222 @@ async fn main() -> Result<(), StartupError> {
             .and_then(|runtime| {
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::bind(public_listen).await?;
-                    serve_tls(
+                    serve_tls_until_with_drain(
                         listener,
                         public_tls,
                         public_router(public_state),
                         MAX_PUBLIC_CONNECTIONS,
+                        drain_timeout,
+                        wait_shutdown(&mut public_shutdown),
                     )
                     .await
                 })
             });
         let _ = public_tx.send(result);
     });
-    let restricted = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind(args.restricted_listen).await?;
-        serve_tls(
-            listener,
+
+    let mut admin_handle = match cfg.admin_listen {
+        Some(addr) => {
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    admin_listen = %addr,
+                    "admin listener is bound to a non-loopback address; /healthz, /readyz, and /metrics are unauthenticated plain HTTP"
+                );
+            }
+            let admin_state = state.clone();
+            let mut admin_shutdown = shutdown_rx.clone();
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            Some(tokio::spawn(async move {
+                serve_http_until(
+                    listener,
+                    admin_router(admin_state),
+                    MAX_ADMIN_CONNECTIONS,
+                    drain_timeout,
+                    wait_shutdown(&mut admin_shutdown),
+                )
+                .await
+            }))
+        }
+        None => None,
+    };
+
+    let restricted_listener = tokio::net::TcpListener::bind(cfg.restricted_listen).await?;
+    let restricted_state = state.clone();
+    let mut restricted_shutdown = shutdown_rx.clone();
+    let mut restricted = tokio::spawn(async move {
+        serve_tls_until_with_drain(
+            restricted_listener,
             restricted_tls,
-            restricted_router(state),
+            restricted_router(restricted_state),
             MAX_RESTRICTED_CONNECTIONS,
+            drain_timeout,
+            wait_shutdown(&mut restricted_shutdown),
         )
         .await
     });
+
+    let mut fatal_error: Option<StartupError> = None;
+    let mut restricted_done = false;
+    let mut public_done = false;
+    let mut admin_done = admin_handle.is_none();
+
     tokio::select! {
-        result = restricted => result??,
-        result = public_rx => match result {
-            Ok(inner) => inner?,
-            Err(_) => return Err(StartupError::Message("public listener stopped")),
-        },
+        () = shutdown_signal() => {
+            tracing::info!("ca.shutdown.signal");
+        }
+        result = &mut restricted => {
+            restricted_done = true;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => fatal_error = Some(err.into()),
+                Err(err) => fatal_error = Some(err.into()),
+            }
+        }
+        result = &mut public_rx => {
+            public_done = true;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => fatal_error = Some(err.into()),
+                Err(_) => fatal_error = Some(StartupError::Message("public listener stopped")),
+            }
+        }
+        result = async {
+            match admin_handle.as_mut() {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            admin_done = true;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => fatal_error = Some(err.into()),
+                Err(err) => fatal_error = Some(err.into()),
+            }
+        }
     }
-    drop(public_thread);
-    drop(mirror_thread);
-    Ok(())
+
+    // Signal all listeners and the mirror publisher to stop accepting new work and drain
+    // concurrently against a single bounded deadline.
+    let _ = shutdown_tx.send(true);
+    let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
+
+    let restricted_drain = async {
+        if !restricted_done
+            && tokio::time::timeout_at(drain_deadline, &mut restricted)
+                .await
+                .is_err()
+        {
+            restricted.abort();
+            tracing::warn!("restricted listener drain timed out");
+        }
+    };
+    let admin_drain = async {
+        if !admin_done
+            && let Some(mut handle) = admin_handle
+            && tokio::time::timeout_at(drain_deadline, &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            tracing::warn!("admin listener drain timed out");
+        }
+    };
+    let public_drain = async {
+        if public_done {
+            true
+        } else {
+            tokio::time::timeout_at(drain_deadline, &mut public_rx)
+                .await
+                .is_ok()
+        }
+    };
+    let mirror_drain = async {
+        match mirror_done_rx {
+            Some(rx) => tokio::time::timeout_at(drain_deadline, rx).await.is_ok(),
+            None => true,
+        }
+    };
+
+    let ((), (), public_stopped, mirror_stopped) =
+        tokio::join!(restricted_drain, admin_drain, public_drain, mirror_drain);
+
+    if public_stopped {
+        let _ = public_thread.join();
+    } else {
+        tracing::warn!("public listener drain timed out");
+    }
+    if mirror_stopped {
+        if let Some(handle) = mirror_thread {
+            let _ = handle.join();
+        }
+    } else {
+        tracing::error!("mirror publisher drain timed out");
+        if fatal_error.is_none() {
+            fatal_error = Some(StartupError::Message(
+                "graceful shutdown timed out waiting for mirror publisher",
+            ));
+        }
+    }
+
+    if mirror_stopped {
+        match tokio::time::timeout(drain_timeout, state.shutdown()).await {
+            Ok(Ok(())) => {
+                tracing::info!("ca.shutdown.complete");
+            }
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "ca.shutdown.wal_checkpoint_failed");
+                if fatal_error.is_none() {
+                    fatal_error = Some(err.into());
+                }
+            }
+            Err(_) => {
+                tracing::error!("ca.shutdown.wal_checkpoint_timed_out");
+                if fatal_error.is_none() {
+                    fatal_error = Some(StartupError::Message(
+                        "graceful shutdown timed out waiting for SQLite WAL checkpoint",
+                    ));
+                }
+            }
+        }
+    }
+
+    match fatal_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&stopped| stopped).await;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = sigterm.recv().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn load_public_key(
@@ -499,7 +1298,7 @@ fn chain_spkis(chain: &[CertificateDer<'static>]) -> Result<Vec<Vec<u8>>, Startu
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{Args, PolicyFlags, policy_flags};
+    use super::{Args, CaFileConfig, resolve_config};
     use clap::Parser;
 
     fn parse(extra: &[&str]) -> Args {
@@ -532,39 +1331,298 @@ mod tests {
 
     #[test]
     fn default_policy_flags_are_test_only() {
-        assert_eq!(
-            policy_flags(&parse(&[])).expect("flags"),
-            PolicyFlags {
-                namespace_suffix: None,
-                caa: None,
-            }
-        );
+        let cfg = resolve_config(&parse(&[]), &CaFileConfig::default()).expect("config");
+        assert_eq!(cfg.ra_clients.len(), 1);
+        assert_eq!(cfg.ra_clients[0].namespace_suffixes, vec![".test"]);
+        assert!(!cfg.ra_clients[0].private_namespace);
+        assert!(cfg.caa.is_none());
+        assert_eq!(cfg.identity.ca_id_dotted(), "32473.1001");
+        assert_eq!(cfg.identity.mirror_id_dotted(), "32473.1002");
+        assert_eq!(cfg.identity.log_number(), 1);
     }
 
     #[test]
-    fn real_domain_suffix_requires_caa_issuer() {
-        assert!(policy_flags(&parse(&["--ra-namespace-suffix", ".arkavo.net"])).is_err());
-        let flags = policy_flags(&parse(&[
-            "--ra-namespace-suffix",
-            "arkavo.net",
-            "--caa-issuer-domain",
-            "ca.arkavo.net",
-            "--caa-dns-server",
-            "127.0.0.1",
-            "--caa-dns-server",
-            "[::1]:5353",
-        ]))
-        .expect("flags");
-        assert_eq!(flags.namespace_suffix.as_deref(), Some(".arkavo.net"));
-        let (issuer, servers) = flags.caa.expect("caa");
+    fn real_domain_suffix_requires_caa_issuer_and_non_doc_pen_or_opt_in() {
+        // Missing CAA issuer fails.
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ca-trust-anchor-id",
+                    "54321.1001",
+                    "--mirror-trust-anchor-id",
+                    "54321.1002",
+                    "--ra-namespace-suffix",
+                    ".arkavo.net",
+                ]),
+                &CaFileConfig::default()
+            )
+            .is_err()
+        );
+        // Documentation PEN 32473 outside .test without --allow-documentation-pen fails.
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ra-namespace-suffix",
+                    ".arkavo.net",
+                    "--caa-issuer-domain",
+                    "ca.arkavo.net",
+                ]),
+                &CaFileConfig::default()
+            )
+            .is_err()
+        );
+        // With non-32473 PEN and CAA issuer, missing --log-prefix fails closed.
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ca-trust-anchor-id",
+                    "54321.1001",
+                    "--mirror-trust-anchor-id",
+                    "54321.1002",
+                    "--ra-namespace-suffix",
+                    "arkavo.net",
+                    "--caa-issuer-domain",
+                    "ca.arkavo.net",
+                ]),
+                &CaFileConfig::default(),
+            )
+            .is_err()
+        );
+        // With non-32473 PEN, explicit --log-prefix, and CAA issuer, succeeds.
+        let cfg = resolve_config(
+            &parse(&[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
+                "--log-number",
+                "2",
+                "--log-prefix",
+                "https://ca.arkavo.net/mtc/ca/54321.1001",
+                "--ra-namespace-suffix",
+                "arkavo.net",
+                "--caa-issuer-domain",
+                "ca.arkavo.net",
+                "--caa-dns-server",
+                "127.0.0.1",
+                "--caa-dns-server",
+                "[::1]:5353",
+            ]),
+            &CaFileConfig::default(),
+        )
+        .expect("config");
+        assert_eq!(cfg.identity.ca_id_dotted(), "54321.1001");
+        assert_eq!(cfg.identity.log_number(), 2);
+        assert_eq!(cfg.ra_clients[0].namespace_suffixes, vec![".arkavo.net"]);
+        let (issuer, servers) = cfg.caa.expect("caa");
         assert_eq!(issuer, "ca.arkavo.net");
         assert_eq!(
             servers.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["127.0.0.1:53", "[::1]:5353"]
         );
-        // `.test` suffixes need no CAA issuer.
-        let flags = policy_flags(&parse(&["--ra-namespace-suffix", ".lab.test"])).expect("flags");
-        assert_eq!(flags.namespace_suffix.as_deref(), Some(".lab.test"));
+        // With explicit --allow-documentation-pen and --log-prefix, 32473 outside .test succeeds.
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--allow-documentation-pen",
+                    "--log-prefix",
+                    "https://ca.arkavo.net/mtc/ca/32473.1001",
+                    "--ra-namespace-suffix",
+                    ".arkavo.net",
+                    "--caa-issuer-domain",
+                    "ca.arkavo.net",
+                ]),
+                &CaFileConfig::default()
+            )
+            .is_ok()
+        );
+        // `.test` suffixes need no CAA issuer or non-32473 PEN.
+        let cfg = resolve_config(
+            &parse(&["--ra-namespace-suffix", ".lab.test"]),
+            &CaFileConfig::default(),
+        )
+        .expect("flags");
+        assert_eq!(cfg.ra_clients[0].namespace_suffixes, vec![".lab.test"]);
+    }
+
+    #[test]
+    fn private_enterprise_namespace_requires_opt_in_and_keeps_public_caa() {
+        // Without --allow-private-namespace, .corp.internal is rejected.
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ca-trust-anchor-id",
+                    "54321.1001",
+                    "--mirror-trust-anchor-id",
+                    "54321.1002",
+                    "--ra-namespace-suffix",
+                    ".corp.internal",
+                ]),
+                &CaFileConfig::default()
+            )
+            .is_err()
+        );
+        // With --allow-private-namespace and --log-prefix, .corp.internal succeeds without CAA.
+        let cfg = resolve_config(
+            &parse(&[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
+                "--log-prefix",
+                "https://ca.corp.internal/mtc/ca/54321.1001",
+                "--allow-private-namespace",
+                "--ra-namespace-suffix",
+                ".corp.internal",
+            ]),
+            &CaFileConfig::default(),
+        )
+        .expect("private namespace");
+        assert!(cfg.ra_clients[0].private_namespace);
+        assert_eq!(cfg.ra_clients[0].namespace_suffixes, vec![".corp.internal"]);
+        assert!(cfg.caa.is_none());
+
+        // Adding a public suffix alongside .corp.internal STILL requires CAA!
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ca-trust-anchor-id",
+                    "54321.1001",
+                    "--mirror-trust-anchor-id",
+                    "54321.1002",
+                    "--allow-private-namespace",
+                    "--ra-namespace-suffix",
+                    ".corp.internal",
+                    "--ra-namespace-suffix",
+                    ".arkavo.net",
+                ]),
+                &CaFileConfig::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn toml_config_merges_with_cli_overrides() {
+        let toml_cfg = CaFileConfig::from_toml_str(
+            r#"
+log_dir = "/var/lib/ca/log"
+sqlite = "/var/lib/ca/db.sqlite"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+log_number = 1
+log_prefix = "https://ca.example.net/mtc/ca/54321.1001"
+ca_cosigner = "/etc/ca/cosigner.pem"
+mirror_spki = "/etc/ca/mirror.spki.pem"
+restricted_cert = "/etc/ca/restricted.pem"
+restricted_key = "/etc/ca/restricted.key"
+public_cert = "/etc/ca/public.pem"
+public_key = "/etc/ca/public.key"
+client_auth_root = "/etc/ca/client-root.pem"
+admin_listen = "127.0.0.1:9100"
+shutdown_timeout_secs = 10
+
+[[ra_clients]]
+kid = "ra-1"
+spki = "/etc/ca/ra1.spki.pem"
+namespace_suffixes = [".test"]
+"#,
+        )
+        .expect("toml");
+        let args = Args::try_parse_from([
+            "arkavo-ca",
+            "--log-number",
+            "4",
+            "--shutdown-timeout-secs",
+            "25",
+        ])
+        .expect("cli");
+        let resolved = resolve_config(&args, &toml_cfg).expect("resolved");
+        assert_eq!(resolved.identity.ca_id_dotted(), "54321.1001");
+        assert_eq!(resolved.identity.log_number(), 4);
+        assert_eq!(resolved.shutdown_timeout.as_secs(), 25);
+        assert_eq!(
+            resolved.admin_listen.map(|a| a.to_string()).as_deref(),
+            Some("127.0.0.1:9100")
+        );
+        assert_eq!(resolved.ra_clients.len(), 1);
+        assert_eq!(resolved.ra_clients[0].kid.as_deref(), Some("ra-1"));
+    }
+
+    #[test]
+    fn cli_boolean_false_overrides_toml_true_and_conflicts_fail_closed() {
+        let base_toml = r#"
+log_dir = "/var/lib/ca/log"
+sqlite = "/var/lib/ca/db.sqlite"
+ca_cosigner = "/etc/ca/cosigner.pem"
+mirror_spki = "/etc/ca/mirror.spki.pem"
+restricted_cert = "/etc/ca/restricted.pem"
+restricted_key = "/etc/ca/restricted.key"
+public_cert = "/etc/ca/public.pem"
+public_key = "/etc/ca/public.key"
+client_auth_root = "/etc/ca/client-root.pem"
+log_prefix = "https://ca.arkavo.net/mtc/ca/32473.1001"
+allow_documentation_pen = true
+caa_issuer_domain = "ca.arkavo.net"
+
+[[ra_clients]]
+kid = "ra-1"
+spki = "/etc/ca/ra1.spki.pem"
+namespace_suffixes = [".arkavo.net"]
+"#;
+        let toml_cfg = CaFileConfig::from_toml_str(base_toml).expect("toml");
+        // Succeeds with TOML allow_documentation_pen = true.
+        let ok_args = Args::try_parse_from(["arkavo-ca"]).expect("args");
+        assert!(resolve_config(&ok_args, &toml_cfg).is_ok());
+
+        // CLI --allow-documentation-pen=false overrides TOML true and fails closed!
+        let override_args =
+            Args::try_parse_from(["arkavo-ca", "--allow-documentation-pen=false"]).expect("args");
+        assert!(resolve_config(&override_args, &toml_cfg).is_err());
+
+        // CLI --ra-client-spki alongside TOML [[ra_clients]] fails closed instead of silently dropping.
+        let cli_ra_conflict =
+            Args::try_parse_from(["arkavo-ca", "--ra-client-spki", "/tmp/other.spki.pem"])
+                .expect("args");
+        assert!(resolve_config(&cli_ra_conflict, &toml_cfg).is_err());
+
+        // TOML setting both ra_client_spki and [[ra_clients]] fails closed.
+        let both_ra = format!("ra_client_spki = \"/tmp/single.spki.pem\"\n{base_toml}");
+        let both_cfg = CaFileConfig::from_toml_str(&both_ra).expect("toml");
+        assert!(resolve_config(&ok_args, &both_cfg).is_err());
+
+        // CLI --ca-cosigner overrides [ca_cosigner_envelope].envelope_path.
+        let env_toml = r#"
+log_dir = "/var/lib/ca/log"
+sqlite = "/var/lib/ca/db.sqlite"
+mirror_spki = "/etc/ca/mirror.spki.pem"
+ra_client_spki = "/etc/ca/ra1.spki.pem"
+restricted_cert = "/etc/ca/restricted.pem"
+restricted_key = "/etc/ca/restricted.key"
+public_cert = "/etc/ca/public.pem"
+public_key = "/etc/ca/public.key"
+client_auth_root = "/etc/ca/client-root.pem"
+ca_cosigner_backend = "kms-envelope"
+
+[ca_cosigner_envelope]
+envelope_path = "/etc/ca/original.sealed.json"
+passphrase_file = "/run/secrets/pass"
+"#;
+        let env_cfg = CaFileConfig::from_toml_str(env_toml).expect("env toml");
+        let override_env_args =
+            Args::try_parse_from(["arkavo-ca", "--ca-cosigner", "/etc/ca/override.sealed.json"])
+                .expect("args");
+        let resolved_env = resolve_config(&override_env_args, &env_cfg).expect("resolved");
+        assert!(matches!(
+            resolved_env.ca_signer,
+            super::SignerConfig::KmsEnvelope(ref c)
+                if c.envelope_path == std::path::Path::new("/etc/ca/override.sealed.json")
+        ));
+
+        // Software backend with [ca_cosigner_envelope] fails closed.
+        let sw_conflict_args =
+            Args::try_parse_from(["arkavo-ca", "--ca-cosigner-backend", "software"]).expect("args");
+        assert!(resolve_config(&sw_conflict_args, &env_cfg).is_err());
     }
 
     #[test]
@@ -572,18 +1630,30 @@ mod tests {
         for bad in [
             &["--ra-namespace-suffix", ""][..],
             &[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
                 "--ra-namespace-suffix",
                 ".net",
                 "--caa-issuer-domain",
                 "ca.arkavo.net",
             ],
             &[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
                 "--ra-namespace-suffix",
                 "*.arkavo.net",
                 "--caa-issuer-domain",
                 "ca.arkavo.net",
             ],
             &[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1002",
                 "--ra-namespace-suffix",
                 ".ARKAVO.net",
                 "--caa-issuer-domain",
@@ -610,8 +1680,19 @@ mod tests {
                 "--caa-dns-server",
                 "127.0.0.1:0",
             ],
+            &[
+                "--ca-trust-anchor-id",
+                "54321.1001",
+                "--mirror-trust-anchor-id",
+                "54321.1001",
+            ],
+            &["--log-number", "0"],
+            &["--log-number", "6"],
         ] {
-            assert!(policy_flags(&parse(bad)).is_err(), "{bad:?}");
+            assert!(
+                resolve_config(&parse(bad), &CaFileConfig::default()).is_err(),
+                "{bad:?}"
+            );
         }
     }
 }

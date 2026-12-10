@@ -7,6 +7,10 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+pkcs11 = ["dep:cryptoki"]
+
 [dependencies]
 mtc.workspace = true
 arkavo-ca-api.workspace = true
@@ -24,6 +28,7 @@ bytes.workspace = true
 clap.workspace = true
 const-oid.workspace = true
 coset.workspace = true
+cryptoki = { workspace = true, optional = true }
 der.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -37,10 +42,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tokio-rustls.workspace = true
+toml.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 x509-cert.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

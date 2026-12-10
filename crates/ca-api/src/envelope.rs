@@ -28,8 +28,11 @@ use std::sync::Mutex;
 const MAX_JTI_LEN: usize = 128;
 /// Maximum accepted length in bytes of the `iss` claim.
 const MAX_ISS_LEN: usize = 128;
-/// Default maximum number of tracked nonces in [`ReplayGuard`].
+/// Default maximum number of tracked nonces in [`ReplayGuard`] across all clients.
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
+/// Default maximum number of tracked nonces per client `kid` so one noisy or
+/// compromised RA cannot exhaust the replay guard for other registered RAs.
+const DEFAULT_MAX_ENTRIES_PER_KID: usize = 25_000;
 /// Default grace retention past `exp` (seconds) to close 1-second boundary races
 /// and small backward clock adjustments.
 const DEFAULT_GRACE_SECS: u64 = 60;
@@ -122,31 +125,49 @@ impl VerifierPolicy {
 #[derive(Debug, Default)]
 struct ReplayState {
     seen: HashMap<(String, String), u64>,
+    per_kid: HashMap<String, usize>,
     expiry: BinaryHeap<Reverse<(u64, (String, String))>>,
     max_now: u64,
 }
 
-/// Remembers `jti` values past their `exp` to reject replays.
+/// Remembers `jti` values past their `exp` to reject replays, enforcing both
+/// per-`kid` and global capacity limits so one client cannot starve others.
 #[derive(Debug)]
 pub struct ReplayGuard {
     state: Mutex<ReplayState>,
     max_entries: usize,
+    max_entries_per_kid: usize,
     grace_secs: u64,
 }
 
 impl Default for ReplayGuard {
     fn default() -> Self {
-        Self::with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_GRACE_SECS)
+        Self::with_per_kid_limit(
+            DEFAULT_MAX_ENTRIES,
+            DEFAULT_MAX_ENTRIES_PER_KID,
+            DEFAULT_GRACE_SECS,
+        )
     }
 }
 
 impl ReplayGuard {
-    /// Creates a guard with explicit capacity and post-`exp` grace retention.
+    /// Creates a guard with explicit total capacity and post-`exp` grace retention.
     #[must_use]
     pub fn with_limits(max_entries: usize, grace_secs: u64) -> Self {
+        Self::with_per_kid_limit(max_entries, max_entries, grace_secs)
+    }
+
+    /// Creates a guard with explicit total capacity, per-`kid` capacity, and post-`exp` grace.
+    #[must_use]
+    pub fn with_per_kid_limit(
+        max_entries: usize,
+        max_entries_per_kid: usize,
+        grace_secs: u64,
+    ) -> Self {
         Self {
             state: Mutex::new(ReplayState::default()),
             max_entries,
+            max_entries_per_kid: max_entries_per_kid.min(max_entries),
             grace_secs,
         }
     }
@@ -167,17 +188,25 @@ impl ReplayGuard {
                 && state.seen.get(&expired_key).copied() == Some(until)
             {
                 state.seen.remove(&expired_key);
+                if let Some(count) = state.per_kid.get_mut(&expired_key.0) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        state.per_kid.remove(&expired_key.0);
+                    }
+                }
             }
         }
         let key = (kid.to_string(), jti.to_string());
         if state.seen.contains_key(&key) {
             return false;
         }
-        if state.seen.len() >= self.max_entries {
+        let kid_count = state.per_kid.get(kid).copied().unwrap_or(0);
+        if kid_count >= self.max_entries_per_kid || state.seen.len() >= self.max_entries {
             return false;
         }
         let retain_until = exp.saturating_add(self.grace_secs);
         state.seen.insert(key.clone(), retain_until);
+        *state.per_kid.entry(kid.to_string()).or_insert(0) += 1;
         state.expiry.push(Reverse((retain_until, key)));
         true
     }
@@ -205,7 +234,8 @@ impl VerifiedRequest {
     }
 }
 
-/// Builds and signs a request envelope. `exp = now + 60`.
+/// Builds and signs a request envelope using `key.public_key().key_id()` as the COSE `kid`.
+/// `exp = now + 60`.
 ///
 /// # Errors
 /// Fails if serialization, randomness or signing fails.
@@ -217,6 +247,27 @@ pub fn sign_request<T: Serialize>(
     body: &T,
     now: u64,
 ) -> Result<Vec<u8>, EnvelopeError> {
+    let kid = key.public_key().key_id();
+    sign_request_with_kid(key, &kid, iss, aud, op, body, now)
+}
+
+/// Builds and signs a request envelope with an explicit COSE protected `kid`.
+/// `exp = now + 60`.
+///
+/// # Errors
+/// Fails if `kid` is empty, or serialization, randomness, or signing fails.
+pub fn sign_request_with_kid<T: Serialize>(
+    key: &MlDsaKey,
+    kid: &str,
+    iss: &str,
+    aud: &str,
+    op: Operation,
+    body: &T,
+    now: u64,
+) -> Result<Vec<u8>, EnvelopeError> {
+    if kid.is_empty() {
+        return Err(EnvelopeError::Malformed("kid"));
+    }
     let mut nonce = [0u8; 16];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -235,7 +286,7 @@ pub fn sign_request<T: Serialize>(
     let payload = serde_json::to_vec(&claims).map_err(|_| EnvelopeError::Malformed("claims"))?;
     let protected = HeaderBuilder::new()
         .algorithm_label(cose_alg(key.level()))
-        .key_id(key.public_key().key_id().into_bytes())
+        .key_id(kid.as_bytes().to_vec())
         .content_type(PAYLOAD_CONTENT_TYPE.to_string())
         .build();
     let sign1 = CoseSign1Builder::new()
@@ -557,6 +608,22 @@ mod tests {
         assert!(!guard.check_and_insert("k", "jti-3", 1060, 1000));
         // After grace window expires (1060 + 60 = 1120), entries evict at 1121.
         assert!(guard.check_and_insert("k", "jti-3", 1181, 1121));
+    }
+
+    #[test]
+    fn replay_guard_isolates_per_kid_quotas() {
+        // Global capacity 10, per-kid capacity 2: a noisy kid-a cannot starve kid-b.
+        let guard = ReplayGuard::with_per_kid_limit(10, 2, 60);
+        assert!(guard.check_and_insert("kid-a", "a-1", 1060, 1000));
+        assert!(guard.check_and_insert("kid-a", "a-2", 1060, 1000));
+        // kid-a hits its per-kid quota.
+        assert!(!guard.check_and_insert("kid-a", "a-3", 1060, 1000));
+        // kid-b is unaffected and can still insert up to its own quota.
+        assert!(guard.check_and_insert("kid-b", "b-1", 1060, 1000));
+        assert!(guard.check_and_insert("kid-b", "b-2", 1060, 1000));
+        assert!(!guard.check_and_insert("kid-b", "b-3", 1060, 1000));
+        // After expiry, kid-a's per-kid count drops back to 0 and accepts fresh jtis.
+        assert!(guard.check_and_insert("kid-a", "a-3", 1181, 1121));
     }
 
     #[test]

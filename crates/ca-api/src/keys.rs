@@ -301,6 +301,15 @@ impl MlDsaKey {
             .ok_or(KeyError::Encoding("PKCS#8 ML-DSA private key"))
     }
 
+    /// Parses a PEM `PRIVATE KEY` string, detecting the ML-DSA parameter set.
+    ///
+    /// # Errors
+    /// Fails if the PEM is invalid or not an ML-DSA PKCS#8 private key.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, KeyError> {
+        let der = pem_decode_private(pem, "PRIVATE KEY")?;
+        Self::from_pkcs8_der_any(&der)
+    }
+
     /// Loads a PEM `PRIVATE KEY` file, refusing symlinks or files readable by
     /// group or others (fail closed).
     ///
@@ -308,8 +317,7 @@ impl MlDsaKey {
     /// Fails on I/O, permission or encoding errors.
     pub fn load_pem_file(path: &Path) -> Result<Self, KeyError> {
         let text = read_private_file(path)?;
-        let der = pem_decode_private(&text, "PRIVATE KEY")?;
-        Self::from_pkcs8_der_any(&der)
+        Self::from_pkcs8_pem(&text)
     }
 
     /// Writes this key as a PEM `PRIVATE KEY` file with mode 0600, refusing to
@@ -528,10 +536,13 @@ fn open_private_file(path: &Path) -> Result<std::fs::File, KeyError> {
     }
 }
 
-/// Opens a private key file once with `O_NOFOLLOW`, verifies it is a regular
-/// file with exact mode `0600` on the open descriptor, and reads up to
-/// [`MAX_PRIVATE_KEY_FILE_BYTES`] into a zeroizing buffer.
-pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
+/// Opens a private file once with `O_NOFOLLOW`, verifies it is a regular file
+/// with exact mode `0600` on the open descriptor, and reads up to
+/// [`MAX_PRIVATE_KEY_FILE_BYTES`] into a zeroizing byte buffer (TOCTOU-free).
+///
+/// # Errors
+/// Fails on I/O errors, symlinks, non-`0600` permissions, or oversized files.
+pub fn read_private_file_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     let io = |source| KeyError::Io {
         path: path.display().to_string(),
         source,
@@ -544,9 +555,25 @@ pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>, KeyErr
     if raw.len() as u64 > MAX_PRIVATE_KEY_FILE_BYTES {
         return Err(KeyError::Encoding("private key file too large"));
     }
+    Ok(raw)
+}
+
+/// Opens a private file once with `O_NOFOLLOW`, verifies it is a regular file
+/// with exact mode `0600` on the open descriptor, and reads UTF-8 text into a
+/// zeroizing string buffer (TOCTOU-free).
+///
+/// # Errors
+/// Fails on I/O errors, symlinks, non-`0600` permissions, oversized files, or non-UTF-8 content.
+pub fn read_private_file_string(path: &Path) -> Result<Zeroizing<String>, KeyError> {
+    let mut raw = read_private_file_bytes(path)?;
     let text = String::from_utf8(std::mem::take(&mut *raw))
         .map_err(|_| KeyError::Encoding("private key UTF-8"))?;
     Ok(Zeroizing::new(text))
+}
+
+/// Internal crate alias for [`read_private_file_string`].
+pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
+    read_private_file_string(path)
 }
 
 /// Refuses symlinks and private files whose mode is not `0600`.

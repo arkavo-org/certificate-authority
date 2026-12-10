@@ -36,6 +36,7 @@ use x509_cert::request::{CertReq, CertReqInfo, ExtensionReq};
 use x509_cert::time::{Time, Validity};
 
 use crate::caa::{CaaVerdict, CaaVerdicts};
+use crate::identity::CaIdentity;
 use crate::log::{AllocatedLandmark, Checkpoint, IssuanceLog, LandmarkInclusion, LogError};
 use crate::signer::Signer;
 use crate::store::{NewIssuance, Store};
@@ -89,7 +90,6 @@ const MAX_NAMES: usize = 100;
 const MAX_REQUEST_ID_LEN: usize = 128;
 const MAX_CSR_DER_LEN: usize = 32 * 1024;
 const MAX_CSR_B64_LEN: usize = 44 * 1024;
-const CA_ANCHOR: &str = "32473.1001";
 
 /// Supported ACME domain-control validation methods accepted by CA policy
 /// (RFC 8555 §§8.3–8.4, RFC 8737).
@@ -147,30 +147,53 @@ pub enum LandmarkState {
     Expired,
 }
 
-/// Configured RA. Default policy is [`Client::v0`].
+/// Configured RA client policy. Default policy is [`Client::v0`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Client {
     /// COSE `kid`.
     pub kid: String,
     /// Profiles this client may request.
     pub profiles: Vec<Profile>,
-    /// DNS suffix, including the leading dot, such as `.test`. Names must be strictly
-    /// below it. A suffix outside `.test` requires CAA (see [`validate_namespace_suffix`]).
-    pub namespace_suffix: String,
+    /// Allowed DNS suffixes, each including a leading dot, such as `[".test"]` or
+    /// `[".corp.internal", ".arkavo.net"]`. Names must be strictly below at least one
+    /// suffix. Public suffixes outside `.test` require CAA (see
+    /// [`validate_namespace_suffix_with_private`]).
+    pub namespace_suffixes: Vec<String>,
+    /// Explicit opt-in allowing private enterprise suffixes (such as `.internal`,
+    /// `.corp.internal`) without public RFC 8659 CAA lookups. Public suffixes on the
+    /// same client still enforce fail-closed RFC 8659 CAA.
+    pub private_namespace: bool,
     /// DCV methods permitted for this client (strict allowlist).
     pub allowed_validation_methods: Vec<ValidationMethod>,
 }
 
 impl Client {
-    /// The default registration authority policy (`http-01`, `dns-01`, `tls-alpn-01`).
+    /// The default registration authority policy (`.test`, `http-01`, `dns-01`, `tls-alpn-01`).
     #[must_use]
     pub fn v0() -> Self {
         Self {
             kid: "ra-1".to_owned(),
             profiles: vec![Profile::MtcTlsServer],
-            namespace_suffix: ".test".to_owned(),
+            namespace_suffixes: vec![".test".to_owned()],
+            private_namespace: false,
             allowed_validation_methods: ValidationMethod::ALL.to_vec(),
         }
+    }
+
+    /// Returns `true` if any configured namespace suffix is outside `.test`.
+    #[must_use]
+    pub fn issues_outside_test(&self) -> bool {
+        self.namespace_suffixes
+            .iter()
+            .any(|suffix| !namespace_is_test(suffix))
+    }
+
+    /// Returns `true` if any configured namespace suffix requires RFC 8659 CAA.
+    #[must_use]
+    pub fn requires_caa(&self) -> bool {
+        self.namespace_suffixes
+            .iter()
+            .any(|suffix| !namespace_bypasses_caa(suffix, self.private_namespace))
     }
 }
 
@@ -320,13 +343,35 @@ struct Decision {
 }
 
 impl Issuer {
-    /// Opens log number 1 and the SQLite index (WAL, mode `0600`).
+    /// Opens the log (with default documentation-PEN test identity) and SQLite index
+    /// (WAL, mode `0600`).
     ///
     /// # Errors
     ///
     /// Fails when the log or the database cannot be opened.
     pub fn open(log_dir: &Path, signer: &dyn Signer, db_path: &Path) -> Result<Self, IssueError> {
-        let log = IssuanceLog::open(log_dir, signer)?;
+        Self::open_with_identity(
+            log_dir,
+            signer,
+            db_path,
+            CaIdentity::documentation_default(),
+        )
+    }
+
+    /// Opens the log with an explicit validated [`CaIdentity`] and the SQLite index
+    /// (WAL, mode `0600`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log or the database cannot be opened, or existing rows do
+    /// not match `identity`.
+    pub fn open_with_identity(
+        log_dir: &Path,
+        signer: &dyn Signer,
+        db_path: &Path,
+        identity: CaIdentity,
+    ) -> Result<Self, IssueError> {
+        let log = IssuanceLog::open_with_identity(log_dir, signer, identity)?;
         let store = Store::open(db_path)?;
         let mut issuer = Self {
             log,
@@ -334,13 +379,14 @@ impl Issuer {
             blocked_spkis: vec![signer.public_key().spki_der()],
             max_active_landmarks: CQRP_MAX_ACTIVE_LANDMARKS,
         };
+        let log_number = issuer.log.identity().log_number();
+        let ca_id = issuer.log.identity().ca_trust_anchor_id().clone();
         let pending = issuer.store.pending_append()?;
         let mut count = 0;
         issuer.store.check_rows(|row| {
-            let serial =
-                mtc::pack_serial(crate::LOG_NUMBER, count).map_err(|_| LogError::Diverged)?;
+            let serial = mtc::pack_serial(log_number, count).map_err(|_| LogError::Diverged)?;
             if row.index != count
-                || row.log_number != crate::LOG_NUMBER
+                || row.log_number != log_number
                 || row.serial != format_serial(serial)
             {
                 return Err(LogError::Diverged.into());
@@ -349,7 +395,7 @@ impl Issuer {
                 Some((index, bytes)) if *index == count => bytes.clone(),
                 _ => issuer.log.entry(count)?,
             };
-            verify_stored_row(&row, &stored)?;
+            verify_stored_row(&row, &stored, &ca_id)?;
             count += 1;
             Ok(())
         })?;
@@ -366,6 +412,42 @@ impl Issuer {
             return Err(LogError::Diverged.into());
         }
         Ok(issuer)
+    }
+
+    /// Validated CA/mirror identity and log number bound to this issuer.
+    #[must_use]
+    pub fn identity(&self) -> &CaIdentity {
+        self.log.identity()
+    }
+
+    /// Verifies SQLite connectivity and that the issuance log handle is healthy.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the log handle is poisoned or SQLite cannot answer a health query.
+    pub fn health_check(&self) -> Result<(), IssueError> {
+        if self.log.is_poisoned() {
+            return Err(LogError::Diverged.into());
+        }
+        self.store.health_check()
+    }
+
+    /// Oldest `created_at` (Unix seconds) among rows currently in `state = 'logged'`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot be read.
+    pub fn oldest_logged_created_at(&self) -> Result<Option<u64>, IssueError> {
+        self.store.oldest_logged_created_at()
+    }
+
+    /// Flushes and truncates the SQLite WAL cleanly during graceful shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the WAL checkpoint cannot complete cleanly.
+    pub fn checkpoint_wal(&self) -> Result<(), IssueError> {
+        self.store.checkpoint_wal()
     }
 
     /// Sets the active/7-day landmark cap (`1..=CQRP_MAX_ACTIVE_LANDMARKS`).
@@ -463,7 +545,9 @@ impl Issuer {
             }
             return Err(IssueError::Conflict);
         }
-        let decision = evaluate(client, request, now, &self.blocked_spkis, caa)?;
+        let ca_id = self.log.identity().ca_trust_anchor_id().clone();
+        let log_number = self.log.identity().log_number();
+        let decision = evaluate(client, request, now, &self.blocked_spkis, caa, &ca_id)?;
         let not_before = i64::try_from(decision.not_before).map_err(|_| IssueError::Encoding)?;
         let not_after = i64::try_from(decision.not_after).map_err(|_| IssueError::Encoding)?;
         let created_at = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
@@ -471,9 +555,8 @@ impl Issuer {
             serde_json::to_string(&request.identifiers).map_err(|_| IssueError::Encoding)?;
         let index = self.log.size();
         let log_index = i64::try_from(index).map_err(|_| IssueError::Encoding)?;
-        let serial = format_serial(
-            mtc::pack_serial(crate::LOG_NUMBER, index).map_err(|_| LogError::Serial)?,
-        );
+        let serial =
+            format_serial(mtc::pack_serial(log_number, index).map_err(|_| LogError::Serial)?);
         let bytes = decision.entry.encode().map_err(|_| policy(LINT))?;
         let entry_digest = digest(&SHA256, &bytes);
         let issuance_id = new_uuid_v4()?;
@@ -485,7 +568,7 @@ impl Issuer {
                 body_sha256: &hash,
                 profile: request.profile.as_str(),
                 serial: &serial,
-                log_number: i64::from(crate::LOG_NUMBER),
+                log_number: i64::from(log_number),
                 log_index,
                 csr_der: &decision.csr_der,
                 identifiers_json: &identifiers_json,
@@ -501,7 +584,7 @@ impl Issuer {
             issuance_id,
             state: IssuanceState::Logged,
             serial,
-            log_number: crate::LOG_NUMBER,
+            log_number,
             index,
             not_before: decision.not_before,
             not_after: decision.not_after,
@@ -669,7 +752,8 @@ impl Issuer {
                 return Err(LogError::Diverged.into());
             }
             let entry_bytes = self.log.entry(row.index)?;
-            let pem = assemble_landmark_certificate(&entry_bytes, &row, &inclusion)?;
+            let pem =
+                assemble_landmark_certificate(&entry_bytes, &row, &inclusion, self.log.identity())?;
             self.store.mark_landmark_issued(&row.issuance_id, &pem)?;
             assembled += 1;
         }
@@ -681,12 +765,13 @@ fn assemble_landmark_certificate(
     entry_bytes: &[u8],
     row: &IssuanceRecord,
     inclusion: &LandmarkInclusion,
+    identity: &CaIdentity,
 ) -> Result<String, IssueError> {
-    if row.log_number != crate::LOG_NUMBER {
+    if row.log_number != identity.log_number() {
         return Err(IssueError::Encoding);
     }
     let csr = CertReq::from_der(&row.csr_der).map_err(|_| IssueError::Encoding)?;
-    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).map_err(|_| IssueError::Encoding)?;
+    let ca_id = identity.ca_trust_anchor_id().clone();
     let logged_entry = MtcLogEntry::decode(entry_bytes).map_err(|_| LogError::Diverged)?;
     let MtcLogEntryBody::Tbs(tbs) = logged_entry.body else {
         return Err(LogError::Diverged.into());
@@ -725,7 +810,11 @@ fn assemble_landmark_certificate(
     Ok(pem_encode("CERTIFICATE", &der))
 }
 
-fn verify_stored_row(row: &IssuanceRecord, stored: &[u8]) -> Result<(), IssueError> {
+fn verify_stored_row(
+    row: &IssuanceRecord,
+    stored: &[u8],
+    ca_id: &TrustAnchorId,
+) -> Result<(), IssueError> {
     if let Some(expected_digest) = row.entry_sha256 {
         let actual = digest(&SHA256, stored);
         if actual.as_ref() != expected_digest.as_slice() {
@@ -739,9 +828,7 @@ fn verify_stored_row(row: &IssuanceRecord, stored: &[u8]) -> Result<(), IssueErr
     let csr = CertReq::from_der(&row.csr_der).map_err(|_| LogError::Diverged)?;
     let spki = &csr.info.public_key;
     let spki_hash = spki_sha256(spki).map_err(|_| LogError::Diverged)?;
-    let issuer_dn = TrustAnchorId::from_dotted(CA_ANCHOR)
-        .and_then(|id| id.distinguished_name())
-        .map_err(|_| LogError::Diverged)?;
+    let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
     let not_before = x509_time(row.not_before).map_err(|_| LogError::Diverged)?;
     let not_after = x509_time(row.not_after).map_err(|_| LogError::Diverged)?;
     if tbs.issuer != issuer_dn
@@ -820,6 +907,7 @@ fn evaluate(
     now: u64,
     blocked_spkis: &[Vec<u8>],
     caa: &CaaVerdicts,
+    ca_id: &TrustAnchorId,
 ) -> Result<Decision, IssueError> {
     allow_profile(client, request.profile)?;
     let (csr_der, csr) = proof_of_possession(&request.csr)?;
@@ -840,7 +928,12 @@ fn evaluate(
         return Err(policy(NAME_SET));
     }
     for id in &request.identifiers {
-        if !caa_supported(&id.kind, &id.value, caa.is_enabled()) {
+        if !caa_supported(
+            &id.kind,
+            &id.value,
+            client.private_namespace,
+            caa.is_enabled(),
+        ) {
             return Err(policy(CAA_UNSUPPORTED));
         }
     }
@@ -848,12 +941,12 @@ fn evaluate(
         return Err(policy(NAMESPACE));
     }
     for id in &request.identifiers {
-        if !in_namespace(&id.value, &client.namespace_suffix) {
+        if !in_any_namespace(&id.value, &client.namespace_suffixes) {
             return Err(policy(NAMESPACE));
         }
     }
     for id in &request.identifiers {
-        if is_test_name(&id.value) {
+        if name_bypasses_caa(&id.value, client.private_namespace) {
             continue;
         }
         match caa.verdict(&id.value) {
@@ -869,7 +962,7 @@ fn evaluate(
     }
     let (not_before, not_after) = window(&request.validity_hint, now)?;
     let names = unique_names(&request.identifiers);
-    let entry = build_entry(&csr.info.public_key, &names, not_before, not_after)?;
+    let entry = build_entry(&csr.info.public_key, &names, not_before, not_after, ca_id)?;
     Ok(Decision {
         csr_der,
         entry,
@@ -994,13 +1087,19 @@ fn san_names(csr: &CertReq) -> Result<BTreeSet<String>, IssueError> {
     Ok(names)
 }
 
-/// `.test` (RFC 6761) names need no CAA lookup. Other names need CAA to be configured.
-fn caa_supported(kind: &str, value: &str, caa_enabled: bool) -> bool {
-    kind == "dns" && is_ldh(value) && (is_test_name(value) || caa_enabled)
+/// `.test` (RFC 6761) and explicitly opted-in private enterprise names need no CAA lookup.
+/// Public names outside `.test` need CAA to be configured.
+fn caa_supported(kind: &str, value: &str, private_namespace: bool, caa_enabled: bool) -> bool {
+    kind == "dns" && is_ldh(value) && (name_bypasses_caa(value, private_namespace) || caa_enabled)
 }
 
-fn is_test_name(value: &str) -> bool {
-    value.ends_with(".test")
+fn name_bypasses_caa(name: &str, private_namespace: bool) -> bool {
+    name.ends_with(".test")
+        || (private_namespace
+            && (name.ends_with(".internal")
+                || name.ends_with(".alt")
+                || name.ends_with(".local")
+                || name.ends_with(".home.arpa")))
 }
 
 fn valid_request_id(request_id: &str) -> bool {
@@ -1012,9 +1111,10 @@ fn valid_request_id(request_id: &str) -> bool {
 }
 
 /// Names in `request` that need a CAA lookup before policy runs: lower-case LDH `dns`
-/// identifiers outside `.test` and under the client suffix, deduplicated. Empty when the
+/// identifiers outside `.test` (and outside opted-in private enterprise namespaces)
+/// and under at least one configured client suffix, deduplicated. Empty when the
 /// request would be refused before CAA anyway (invalid `request_id`, disallowed profile,
-/// empty or oversized name list, or any identifier invalid or outside the client suffix),
+/// empty or oversized name list, or any identifier invalid or outside the client suffixes),
 /// so the CA cannot be used to query arbitrary names.
 #[must_use]
 pub fn caa_lookup_names(client: &Client, request: &IssueRequest) -> Vec<String> {
@@ -1026,22 +1126,24 @@ pub fn caa_lookup_names(client: &Client, request: &IssueRequest) -> Vec<String> 
         return Vec::new();
     }
     if !request.identifiers.iter().all(|id| {
-        id.kind == "dns" && is_ldh(&id.value) && in_namespace(&id.value, &client.namespace_suffix)
+        id.kind == "dns"
+            && is_ldh(&id.value)
+            && in_any_namespace(&id.value, &client.namespace_suffixes)
     }) {
         return Vec::new();
     }
     request
         .identifiers
         .iter()
-        .filter(|id| !is_test_name(&id.value))
+        .filter(|id| !name_bypasses_caa(&id.value, client.private_namespace))
         .map(|id| id.value.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
 
-/// Labels that are never acceptable as a non-`.test` client suffix: RFC 6761 / RFC 9476
-/// special-use names, where CAA is meaningless.
+/// Labels that are never acceptable as a non-`.test` public client suffix: RFC 6761 / RFC 9476
+/// special-use names, where public CAA is meaningless.
 const SPECIAL_USE_TLDS: [&str; 8] = [
     "alt",
     "arpa",
@@ -1052,6 +1154,9 @@ const SPECIAL_USE_TLDS: [&str; 8] = [
     "localhost",
     "onion",
 ];
+
+/// Private-use TLDs allowed ONLY when `private_namespace` mode is explicitly opted in.
+const PRIVATE_ENTERPRISE_TLDS: [&str; 3] = ["internal", "alt", "local"];
 
 /// A few common two-label public suffixes refused as a client suffix. This is not the
 /// Public Suffix List; the two-label minimum is the general guard.
@@ -1074,7 +1179,8 @@ const TWO_LABEL_PUBLIC_SUFFIXES: [&str; 16] = [
     "vercel.app",
 ];
 
-/// Validates a client namespace suffix and returns it with exactly one leading dot.
+/// Validates a client namespace suffix in standard (public/test) mode and returns it
+/// with exactly one leading dot.
 ///
 /// Accepts `.test`, any LDH suffix under `.test`, or (CAA required) an LDH suffix of at
 /// least two labels that is not under a special-use TLD and not a listed public suffix.
@@ -1085,6 +1191,23 @@ const TWO_LABEL_PUBLIC_SUFFIXES: [&str; 16] = [
 ///
 /// A static description of the problem.
 pub fn validate_namespace_suffix(raw: &str) -> Result<String, &'static str> {
+    validate_namespace_suffix_with_private(raw, false)
+}
+
+/// Validates a client namespace suffix, optionally allowing private enterprise suffixes
+/// (such as `.internal`, `.corp.internal`, `.local`, `.alt`, `.home.arpa`) when
+/// `allow_private` is explicitly `true`.
+///
+/// Public suffixes still require at least two labels, must not be listed public suffixes,
+/// and still enforce fail-closed RFC 8659 CAA even when `allow_private` is `true`.
+///
+/// # Errors
+///
+/// A static description of the problem.
+pub fn validate_namespace_suffix_with_private(
+    raw: &str,
+    allow_private: bool,
+) -> Result<String, &'static str> {
     let apex = raw.strip_prefix('.').unwrap_or(raw);
     if apex.is_empty() {
         return Err("namespace suffix must not be empty");
@@ -1096,6 +1219,9 @@ pub fn validate_namespace_suffix(raw: &str) -> Result<String, &'static str> {
         return Err("namespace suffix must be lower-case LDH without a trailing dot");
     }
     if namespace_is_test(apex) {
+        return Ok(format!(".{apex}"));
+    }
+    if allow_private && namespace_is_private(apex) {
         return Ok(format!(".{apex}"));
     }
     let labels = apex.split('.').count();
@@ -1115,11 +1241,34 @@ pub fn validate_namespace_suffix(raw: &str) -> Result<String, &'static str> {
     Ok(format!(".{apex}"))
 }
 
-/// Whether a validated suffix is `.test` or under it (no CAA needed).
+/// Whether a validated suffix or DNS name is `.test` or under it (no CAA needed).
 #[must_use]
 pub fn namespace_is_test(suffix: &str) -> bool {
     let apex = suffix.strip_prefix('.').unwrap_or(suffix);
     apex == "test" || apex.ends_with(".test")
+}
+
+/// Whether a suffix or DNS name is under an ICANN/IETF private-enterprise namespace
+/// (`.internal`, `.alt`, `.local`, or `.home.arpa`).
+#[must_use]
+pub fn namespace_is_private(suffix: &str) -> bool {
+    let apex = suffix.strip_prefix('.').unwrap_or(suffix);
+    if !is_ldh(apex) {
+        return false;
+    }
+    if apex == "home.arpa" || apex.ends_with(".home.arpa") {
+        return true;
+    }
+    apex.rsplit('.')
+        .next()
+        .is_some_and(|tld| PRIVATE_ENTERPRISE_TLDS.contains(&tld))
+}
+
+/// Whether a validated name or suffix bypasses RFC 8659 public CAA lookups under
+/// the client's `private_namespace` policy.
+#[must_use]
+pub fn namespace_bypasses_caa(name_or_suffix: &str, private_namespace: bool) -> bool {
+    namespace_is_test(name_or_suffix) || (private_namespace && namespace_is_private(name_or_suffix))
 }
 
 /// Validates the issuer domain this CA looks for in CAA `issue` properties (RFC 8659
@@ -1148,6 +1297,10 @@ fn is_ldh(value: &str) -> bool {
     value.split('.').all(|label| {
         !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
     })
+}
+
+fn in_any_namespace(name: &str, suffixes: &[String]) -> bool {
+    suffixes.iter().any(|suffix| in_namespace(name, suffix))
 }
 
 fn in_namespace(name: &str, suffix: &str) -> bool {
@@ -1215,9 +1368,9 @@ fn build_entry(
     names: &[String],
     not_before: u64,
     not_after: u64,
+    ca_id: &TrustAnchorId,
 ) -> Result<MtcLogEntry, IssueError> {
     let hash = spki_sha256(spki).map_err(|_| policy(LINT))?;
-    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).map_err(|_| policy(LINT))?;
     let entry = MtcLogEntry {
         extensions: Vec::new(),
         body: MtcLogEntryBody::Tbs(Box::new(TbsCertificateLogEntry {
@@ -1231,11 +1384,11 @@ fn build_entry(
             issuer_unique_id: None,
             subject_unique_id: None,
             extensions: Some(
-                mtc::subscriber_extensions_with_aki(names, &ca_id).map_err(|_| policy(LINT))?,
+                mtc::subscriber_extensions_with_aki(names, ca_id).map_err(|_| policy(LINT))?,
             ),
         })),
     };
-    lint(&entry, spki, names, not_before, not_after)?;
+    lint(&entry, spki, names, not_before, not_after, ca_id)?;
     Ok(entry)
 }
 
@@ -1251,6 +1404,7 @@ fn lint(
     names: &[String],
     not_before: u64,
     not_after: u64,
+    ca_id: &TrustAnchorId,
 ) -> Result<(), IssueError> {
     if !entry.extensions.is_empty() {
         return Err(policy(LINT));
@@ -1264,9 +1418,7 @@ fn lint(
     if tbs.issuer_unique_id.is_some() || tbs.subject_unique_id.is_some() {
         return Err(policy(LINT));
     }
-    let issuer = TrustAnchorId::from_dotted(CA_ANCHOR)
-        .and_then(|id| id.distinguished_name())
-        .map_err(|_| policy(LINT))?;
+    let issuer = ca_id.distinguished_name().map_err(|_| policy(LINT))?;
     if tbs.issuer != issuer {
         return Err(policy(LINT));
     }
@@ -1323,7 +1475,6 @@ fn lint(
     {
         return Err(policy(LINT));
     }
-    let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).map_err(|_| policy(LINT))?;
     let aki = AuthorityKeyIdentifier::from_der(exts[4].extn_value.as_bytes())
         .map_err(|_| policy(LINT))?;
     if aki.key_identifier.as_ref().map(OctetString::as_bytes) != Some(ca_id.contents())
@@ -1665,7 +1816,8 @@ mod tests {
         let client = Client {
             kid: "ra-1".to_owned(),
             profiles: vec![Profile::MtcTlsServer],
-            namespace_suffix: ".lab.test".to_owned(),
+            namespace_suffixes: vec![".lab.test".to_owned()],
+            private_namespace: false,
             allowed_validation_methods: ValidationMethod::ALL.to_vec(),
         };
         let request = request_for(
@@ -1717,7 +1869,8 @@ mod tests {
             None,
         );
         let (csr_der, csr) = proof_of_possession(&request.csr).expect("pop");
-        let ca_id = TrustAnchorId::from_dotted(CA_ANCHOR).expect("ca id");
+        let ca_id =
+            TrustAnchorId::from_dotted(crate::identity::DEFAULT_CA_TRUST_ANCHOR_ID).expect("ca id");
         let spki = &csr.info.public_key;
         let hash = spki_sha256(spki).expect("spki hash");
         let legacy_entry = MtcLogEntry {
@@ -2223,7 +2376,7 @@ mod tests {
 
     fn arkavo_client() -> Client {
         Client {
-            namespace_suffix: ".arkavo.net".to_owned(),
+            namespace_suffixes: vec![".arkavo.net".to_owned()],
             ..Client::v0()
         }
     }

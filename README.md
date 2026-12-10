@@ -11,8 +11,9 @@ MTC-only post-quantum Certificate Authority workspace implementing [`draft-ietf-
 | `arkavo-ca-api` | `crates/ca-api` | RA–CA wire contract (`/v1/issue`, `/v1/issue/status`), ML-DSA-87 `COSE_Sign1` request and `/landmarks` envelopes, replay guard, PKCS#8 seed-only ML-DSA keys, and PQ-only TLS 1.3 helpers (`X25519MLKEM768` / `MLKEM1024`). |
 | `mtc` | `crates/mtc` | Pure-Rust PLANTS-09 encoding/decoding (`MtcLogEntry`, `TbsCertificateLogEntry`, `MtcProof`, `SubscriberCertificate`, RFC 9925 `CaCertificate`, `TrustAnchorId`), `mtc-tlog@v0.2.0` `/landmarks` grammar, and landmark subtree helpers. |
 | `mtc-rustls` | `crates/mtc-rustls` | Relying-party `rustls::client::danger::ServerCertVerifier` (`MtcServerVerifier`): unsigned CA trust bundles (`bundle.json` and ML-DSA-87 `COSE_Sign1` `bundle.cose`), PLANTS-09 §7.2 verification (including step-11 trusted-subtree no-fallback), PLANTS-09 §7.4 `verify_subtree_consistency_proof` landmark verification, and §7.5 `revoked_ranges`. |
-| `arkavo-ca` | `crates/arkavo-ca` | Authoritative issuance log (`IssuanceLog`), crash-safe SQLite index (`Store`), independent issuance policy, role-bound non-exporting `Signer`, `tlog-mirror` publisher, periodic landmark allocator, authenticated `/landmarks` publisher, and restricted + public HTTPS servers. |
-| `mtc-testbed` | `crates/mtc-testbed` | Cross-repo end-to-end acceptance suite orchestrating `activity-mtcd`, `arkavo-ca`, `arkavo-ra`, `instant-acme`, and `mtc-rustls`. |
+| `arkavo-ca` | `crates/arkavo-ca` | Authoritative issuance log (`IssuanceLog`), crash-safe SQLite index (`Store`), configurable Trust Anchor IDs (`CaIdentity`), independent multi-RA issuance policy, pluggable role-bound `Signer` backends (`software`, `pkcs11`, `kms-envelope`), `tlog-mirror` publisher, periodic landmark allocator, TOML config, `/healthz`/`/readyz`/`/metrics` admin listener, and graceful `SIGTERM`/`SIGINT` drain. |
+| `arkavo-mtc-ctl` | `crates/arkavo-mtc-ctl` | Production and Marketplace first-boot bootstrap and key-ceremony CLI (`init-internal-pki`, `issue-service-cert`, `keygen`, `seal-key`, `verify-wiring`). |
+| `mtc-testbed` | `crates/mtc-testbed` | Cross-repo end-to-end acceptance suite orchestrating `arkavo-mtc-ctl`, `activity-mtcd`, `arkavo-ca`, `arkavo-ra`, `instant-acme`, and `mtc-rustls`. |
 
 ## Key-Separation & Repository Boundaries
 
@@ -48,10 +49,20 @@ Served on an isolated Tokio runtime so public traffic cannot starve restricted i
 | `GET` | `/trust` | JSON index of public trust and landmark URLs. |
 | `GET` | `/trust/bundle.json` | Version-1 MTC trust bundle (`ca_certificate_pem`, cosigners, quorum policy, PLANTS-09 §7.5 `revoked_ranges`). |
 | `GET` | `/trust/bundle.cose` | ML-DSA-87 `COSE_Sign1`-signed trust bundle (external AAD `arkavo-mtc-trust-bundle-v1`, monotonic `sequence`, `issued_at`/`expires_at`). Returns `404` when `--bundle-signer` is not configured. |
-| `GET` | `/trust/mtc-ca-1001.pem` | RFC 9925 unsigned MTC CA certificate (`id-alg-unsigned`, zero-length `signatureValue`). |
+| `GET` | `/trust/ca.pem` | RFC 9925 unsigned MTC CA certificate (`id-alg-unsigned`, zero-length `signatureValue`). Also served at `/trust/mtc-ca-1001.pem` when using the default `32473.1001` dev identity. |
 | `GET` | `/trust/landmarks` | Live `c2sp.org/mtc-tlog@v0.2.0` `/landmarks` document (`text/plain; charset=utf-8`). |
 | `GET` | `/trust/landmarks.cose` | ML-DSA-87 `COSE_Sign1` envelope over exact `mtc-tlog` bytes (protected `content_type = "text/plain"`, external AAD `arkavo-mtc-landmarks-v1\n` \|\| `log_origin`). Returns `404` when `--bundle-signer` is not configured. |
-| `GET` | `/mtc/ca/32473.1001/1/landmarks` | Alias serving the live `mtc-tlog@v0.2.0` `/landmarks` document at the canonical log path. |
+| `GET` | `/mtc/ca/<ca-id>/<log-number>/landmarks` | Alias serving the live `mtc-tlog@v0.2.0` `/landmarks` document at the canonical log path derived from `--ca-trust-anchor-id` and `--log-number`. |
+
+### Optional Admin / Observability Listener (`--admin-listen`, default disabled)
+
+Plain HTTP/1.1 loopback/admin listener for Kubernetes probes, NLB health checks, and Prometheus scrapers:
+
+| Method | Path | Content |
+|---|---|---|
+| `GET` | `/healthz` | Process liveness (`200 OK`). |
+| `GET` | `/readyz` | Verifies SQLite, log health, and optional `--max-mirror-lag` threshold (`200 OK` / `503 Service Unavailable`). |
+| `GET` | `/metrics` | Prometheus text exposition (`ca_policy_rejected_total`, `ca_envelope_rejected_total`, `mirror_rejected_total`, `ca_issuance_logged_age_seconds`, `ca_log_size`, `ca_mirror_cosigned_size`, `ca_active_landmarks`, `ca_latest_landmark`). |
 
 ### Mirror & Landmark Publication (`--mirror-url` + `--mirror-root`)
 
@@ -95,17 +106,27 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 
 | Flag | Default | Description |
 |---|---|---|
+| `--config <PATH>` | *(optional)* | TOML configuration file (strict unknown-field rejection; CLI flags override individual fields). |
 | `--log-dir <PATH>` | *(required)* | Authoritative issuance log directory. |
 | `--sqlite <PATH>` | *(required)* | SQLite WAL issuance index path (mode `0600`). |
-| `--ca-cosigner <PATH>` | *(required)* | CA cosigner PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-44). |
+| `--ca-trust-anchor-id <OID>` | `32473.1001` | CA Trust Anchor ID (`RELATIVE-OID`, `<= 32` binary bytes; documentation PEN `32473` refused outside `.test` without `--allow-documentation-pen`). |
+| `--mirror-trust-anchor-id <OID>` | `32473.1002` | Mirror Trust Anchor ID (`RELATIVE-OID`, distinct from CA Trust Anchor ID). |
+| `--log-number <U16>` | `1` | Issuance log number (`1..=5`). |
+| `--allow-documentation-pen` | `false` | Explicit opt-in required to run with documentation PEN `32473.*` outside `.test`. |
+| `--ca-cosigner-backend <MODE>` | `software` | CA cosigner backend (`software` \| `pkcs11` \| `kms-envelope`). |
+| `--ca-cosigner <PATH>` | *(required)* | CA cosigner PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-44) or sealed envelope JSON. |
 | `--mirror-spki <PATH>` | *(required)* | Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44). |
-| `--ra-client-spki <PATH>` | *(required)* | Registered RA COSE client SPKI PEM (`PUBLIC KEY`, ML-DSA-87). |
-| `--bundle-signer <PATH>` | *(optional)* | Log-operator PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-87; alias `--log-operator`) for signing `/trust/bundle.cose` and `/landmarks`. |
+| `--ra-client-spki <PATH>` | *(required)* | Registered RA COSE client SPKI PEM (`PUBLIC KEY`, ML-DSA-87; repeatable, or configure `[[ra_clients]]` in TOML). |
+| `--bundle-signer <PATH>` | *(optional)* | Log-operator PKCS#8 PEM (`PRIVATE KEY`, mode `0600`, ML-DSA-87; alias `--log-operator`) or sealed envelope JSON for signing `/trust/bundle.cose` and `/landmarks`. |
+| `--admin-listen <ADDR>` | *(disabled)* | Optional plain HTTP loopback/admin listener for `/healthz`, `/readyz`, `/metrics`. |
+| `--shutdown-timeout-secs <SECS>` | `15` | Bounded graceful drain timeout on `SIGTERM`/`SIGINT` before SQLite WAL checkpoint and exit `0`. |
+| `--max-mirror-lag <COUNT>` | *(disabled)* | Optional maximum `log_size - mirror_cosigned_size` lag tolerated by `/readyz`. |
+| `--allow-private-namespace` | `false` | Explicit opt-in enabling private enterprise suffixes (e.g., `.corp.internal`) without public CAA while preserving fail-closed CAA on public suffixes. |
 | `--allow-dcv-method <METHOD>` | `http-01`, `dns-01`, `tls-alpn-01` | Repeatable strict DCV method allowlist. |
 | `--landmark-interval-secs <SECS>` | `3600` | Periodic landmark allocation cadence in seconds (`0` disables automatic allocation). |
 | `--max-active-landmarks <COUNT>` | `220` | Active and rolling 7-day landmark cap (`1..=220`, CQRP §2.6.2). |
 | `--allow-short-landmark-interval` | `false` | Opt-in for testbeds where `landmark-interval-secs * max-active-landmarks < 7 days`. |
-| `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. |
+| `--log-prefix <URL>` | `https://127.0.0.1:8700/mtc/ca/32473.1001` (dev `.test` + `32473` only) | HTTPS CA prefix URL embedded in the CA certificate and trust bundle. Required for non-documentation PENs or non-`.test` namespaces. |
 | `--ca-not-before <UNIX>` / `--ca-not-after <UNIX>` | `2026-01-01` .. `2036-01-01` | Optional CA anchor validity bounds (must be paired). |
 | `--restricted-listen <ADDR>` | `127.0.0.1:8445` | Restricted mTLS API listen address. |
 | `--public-listen <ADDR>` | `127.0.0.1:8443` | Public trust/landmarks listen address. |
@@ -134,6 +155,16 @@ cargo test --workspace --exclude mtc-testbed --offline --locked
 
 # Run strict clippy checks across all targets
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+
+# Bootstrap keys, internal PKI, sealed envelopes, and offline wiring checks
+arkavo-mtc-ctl init-internal-pki --out-dir ./pki
+arkavo-mtc-ctl issue-service-cert --ca-cert ./pki/server-root.pem --ca-key ./pki/server-root.key \
+  --role server --cn ca-restricted --san-ip 127.0.0.1 --cert-out ./certs/restricted.pem --key-out ./certs/restricted.key
+arkavo-mtc-ctl keygen --role ca-cosigner --private-out ./keys/ca-cosigner.pem --public-out ./keys/ca-cosigner.spki.pem
+# Seal a key with passphrase, local 32-byte raw/base64 KEK, or external --kms-wrap-command
+arkavo-mtc-ctl seal-key --role ca-cosigner --key-in ./keys/ca-cosigner.pem \
+  --envelope-out ./keys/ca-cosigner.sealed.json --passphrase-file /run/secrets/pass
+arkavo-mtc-ctl verify-wiring --ca-config ./ca.toml
 
 # Security & dependency policy checks
 cargo audit

@@ -504,18 +504,21 @@ async fn landmarks_and_dcv_methods_end_to_end_with_tls_verification() {
     let ca = CaHttp::open(CaHttpConfig {
         log_dir: dir.path().join("log"),
         database: dir.path().join("ca.db"),
+        identity: arkavo_ca::CaIdentity::documentation_default(),
+        allow_documentation_pen: false,
         signer: cosigner,
         mirror: mirror_pub,
-        client_key: ra_key.public_key().clone(),
+        clients: vec![arkavo_ca::RaClientRegistration::default_for_key(
+            ra_key.public_key().clone(),
+        )],
         public_origin: "https://127.0.0.1:8443".to_owned(),
         bundle_signer: Some(operator),
         log_prefix_url: Some(format!("{mirror_url}/mtc/ca/32473.1001")),
         ca_validity: None,
         blocked_spkis: Vec::new(),
-        allowed_validation_methods: None,
         max_active_landmarks: None,
-        namespace_suffix: None,
         caa: None,
+        max_mirror_lag: None,
     })
     .expect("open ca");
 
