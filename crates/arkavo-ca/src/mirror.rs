@@ -4,6 +4,7 @@
 //! signs new entries once; a later call with nothing new returns the stored note.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arkavo_ca_api::keys::pem_encode;
@@ -49,6 +50,7 @@ const MAX_ADD_ENTRY_ATTEMPTS: u32 = 8;
 const MAX_TOTAL_ADD_ENTRY_REQUESTS: u32 = 256;
 const MAX_MIRROR_RESPONSE_BYTES: usize = 256 * 1024;
 const MIRROR_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MIRROR_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP1_CLIENT_MAX_BUF_SIZE: usize = 64 * 1024;
 
 /// The mirror handshake or publication of a pending issuance failed.
@@ -188,19 +190,25 @@ fn parse_base_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedUrl, 
     if !is_https && !matches!(connect_host.as_str(), "127.0.0.1" | "::1" | "localhost") {
         return Err("http mirror requires loopback in tests");
     }
-    let port = match authority.port_u16() {
-        Some(0) => return Err("mirror url"),
-        Some(port) => port,
-        None => {
-            if is_https {
-                443
-            } else {
-                80
-            }
+    let port_suffix = authority
+        .as_str()
+        .strip_prefix(raw_host)
+        .ok_or("mirror url")?;
+    let port = if port_suffix.is_empty() {
+        if is_https { 443 } else { 80 }
+    } else if let Some(raw_port) = port_suffix.strip_prefix(':') {
+        if raw_port.is_empty()
+            || raw_port.starts_with('0')
+            || !raw_port.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err("mirror url");
         }
+        raw_port.parse::<u16>().map_err(|_| "mirror url")?
+    } else {
+        return Err("mirror url");
     };
     let host_header = authority.as_str().to_owned();
-    let base_path = uri.path().trim_end_matches('/').to_owned();
+    let base_path = normalize_base_path(uri.path())?;
     let normalized = format!("{scheme}://{host_header}{base_path}");
     Ok(ValidatedUrl {
         is_https,
@@ -212,11 +220,71 @@ fn parse_base_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedUrl, 
     })
 }
 
+fn normalize_base_path(path: &str) -> Result<String, &'static str> {
+    if path.contains('\\') {
+        return Err("mirror url");
+    }
+    if path.is_empty() || path == "/" {
+        return Ok(String::new());
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.eq_ignore_ascii_case("%2e")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+            || segment.eq_ignore_ascii_case(".%2e")
+            || segment.eq_ignore_ascii_case("%2e.")
+        {
+            return Err("mirror url");
+        }
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    while segments.last() == Some(&"") {
+        segments.pop();
+    }
+    if segments.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::with_capacity(path.len());
+    for segment in segments {
+        out.push('/');
+        out.push_str(segment);
+    }
+    Ok(out)
+}
+
+static NEXT_POOLED_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct PooledConnection {
+    id: u64,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    conn_task: tokio::task::JoinHandle<()>,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+    idle_since: tokio::time::Instant,
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.reaper.take() {
+            reaper.abort();
+        }
+        self.conn_task.abort();
+    }
+}
+
 /// Reusable PQ-TLS HTTP/1.1 client targeting a validated mirror base URL.
 #[derive(Clone)]
 pub struct MirrorClient {
     url: ValidatedUrl,
     tls: Option<Arc<ClientConfig>>,
+    pool: Arc<tokio::sync::Mutex<Option<PooledConnection>>>,
+    idle_timeout: Duration,
 }
 
 impl MirrorClient {
@@ -434,7 +502,103 @@ fn http_client(mirror_url: &str, mirror_root: Option<&str>) -> Result<MirrorClie
     } else {
         None
     };
-    Ok(MirrorClient { url, tls })
+    Ok(MirrorClient {
+        url,
+        tls,
+        pool: Arc::new(tokio::sync::Mutex::new(None)),
+        idle_timeout: MIRROR_IDLE_TIMEOUT,
+    })
+}
+
+fn build_post_request(
+    url: &ValidatedUrl,
+    target: &str,
+    content_type: Option<&str>,
+    body: Bytes,
+) -> Result<Request<Full<Bytes>>, MirrorError> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(target)
+        .header(HOST, &url.host_header)
+        .header(CONTENT_LENGTH, body.len());
+    if let Some(content_type) = content_type {
+        builder = builder.header(CONTENT_TYPE, content_type);
+    }
+    builder
+        .body(Full::new(body))
+        .map_err(|err| MirrorError::Http(err.to_string()))
+}
+
+fn response_requests_close(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("close"))
+}
+
+async fn connect_http1(
+    url: &ValidatedUrl,
+    tls: Option<&Arc<ClientConfig>>,
+) -> Result<PooledConnection, MirrorError> {
+    let tcp = TcpStream::connect((url.connect_host.as_str(), url.port))
+        .await
+        .map_err(|err| MirrorError::Http(err.to_string()))?;
+    match tls {
+        Some(tls) => {
+            let server_name = ServerName::try_from(url.connect_host.clone())
+                .map_err(|_| protocol("mirror server name"))?;
+            let tls_stream = TlsConnector::from(Arc::clone(tls))
+                .connect(server_name, tcp)
+                .await
+                .map_err(|err| MirrorError::Http(err.to_string()))?;
+            handshake_http1(TokioIo::new(tls_stream)).await
+        }
+        None => handshake_http1(TokioIo::new(tcp)).await,
+    }
+}
+
+async fn handshake_http1<IO>(io: IO) -> Result<PooledConnection, MirrorError>
+where
+    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(HTTP1_CLIENT_MAX_BUF_SIZE)
+        .handshake(io)
+        .await
+        .map_err(|err| MirrorError::Http(err.to_string()))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(PooledConnection {
+        id: NEXT_POOLED_CONN_ID.fetch_add(1, Ordering::Relaxed),
+        sender,
+        conn_task,
+        reaper: None,
+        idle_since: tokio::time::Instant::now(),
+    })
+}
+
+async fn take_ready_connection(
+    pool: &tokio::sync::Mutex<Option<PooledConnection>>,
+    idle_timeout: Duration,
+) -> Option<PooledConnection> {
+    let mut conn = {
+        let mut guard = pool.lock().await;
+        guard.take()?
+    };
+    if let Some(reaper) = conn.reaper.take() {
+        reaper.abort();
+    }
+    if conn.idle_since.elapsed() >= idle_timeout
+        || conn.sender.is_closed()
+        || conn.conn_task.is_finished()
+    {
+        return None;
+    }
+    conn.sender.ready().await.ok()?;
+    Some(conn)
 }
 
 async fn post_bytes(
@@ -444,63 +608,47 @@ async fn post_bytes(
     body: Vec<u8>,
 ) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
     let target = format!("{}/mtc/mirror/{endpoint_name}", client.url.base_path);
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(&target)
-        .header(HOST, &client.url.host_header)
-        .header(CONNECTION, "close")
-        .header(CONTENT_LENGTH, body.len());
-    if let Some(content_type) = content_type {
-        builder = builder.header(CONTENT_TYPE, content_type);
-    }
-    let request = builder
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|err| MirrorError::Http(err.to_string()))?;
+    let mut request = build_post_request(&client.url, &target, content_type, Bytes::from(body))?;
 
     tokio::time::timeout(MIRROR_REQUEST_TIMEOUT, async {
-        let tcp = TcpStream::connect((client.url.connect_host.as_str(), client.url.port))
+        if let Some(mut pooled) = take_ready_connection(&client.pool, client.idle_timeout).await {
+            match pooled.sender.try_send_request(request).await {
+                Ok(response) => return finish_response(client, pooled, response).await,
+                Err(mut err) => {
+                    drop(pooled);
+                    if let Some(unsent) = err.take_message() {
+                        request = unsent;
+                    } else {
+                        return Err(MirrorError::Http(err.into_error().to_string()));
+                    }
+                }
+            }
+        }
+        let mut fresh = connect_http1(&client.url, client.tls.as_ref()).await?;
+        fresh
+            .sender
+            .ready()
             .await
             .map_err(|err| MirrorError::Http(err.to_string()))?;
-        match &client.tls {
-            Some(tls) => {
-                let server_name = ServerName::try_from(client.url.connect_host.clone())
-                    .map_err(|_| protocol("mirror server name"))?;
-                let tls_stream = TlsConnector::from(Arc::clone(tls))
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|err| MirrorError::Http(err.to_string()))?;
-                send_http1(TokioIo::new(tls_stream), request).await
-            }
-            None => send_http1(TokioIo::new(tcp), request).await,
-        }
+        let response = fresh
+            .sender
+            .send_request(request)
+            .await
+            .map_err(|err| MirrorError::Http(err.to_string()))?;
+        finish_response(client, fresh, response).await
     })
     .await
     .map_err(|_| MirrorError::Http("mirror request timed out".to_owned()))?
 }
 
-async fn send_http1<IO>(
-    io: IO,
-    request: Request<Full<Bytes>>,
-) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError>
-where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-        .max_buf_size(HTTP1_CLIENT_MAX_BUF_SIZE)
-        .handshake(io)
-        .await
-        .map_err(|err| MirrorError::Http(err.to_string()))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let response = match sender.send_request(request).await {
-        Ok(response) => response,
-        Err(err) => {
-            conn_task.abort();
-            return Err(MirrorError::Http(err.to_string()));
-        }
-    };
+async fn finish_response(
+    client: &MirrorClient,
+    mut conn: PooledConnection,
+    response: http::Response<hyper::body::Incoming>,
+) -> Result<(StatusCode, Option<String>, Vec<u8>), MirrorError> {
     let status = response.status();
+    let keep_alive = response.version() == http::Version::HTTP_11
+        && !response_requests_close(response.headers());
     let mime = response
         .headers()
         .get(CONTENT_TYPE)
@@ -515,28 +663,40 @@ where
         .and_then(|value| value.parse::<u64>().ok())
         && len > MAX_MIRROR_RESPONSE_BYTES as u64
     {
-        conn_task.abort();
         return Err(protocol("mirror response too large"));
     }
     let mut body = response.into_body();
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(err) => {
-                conn_task.abort();
-                return Err(MirrorError::Http(err.to_string()));
-            }
-        };
+        let frame = frame.map_err(|err| MirrorError::Http(err.to_string()))?;
         if let Ok(data) = frame.into_data() {
             if bytes.len().saturating_add(data.len()) > MAX_MIRROR_RESPONSE_BYTES {
-                conn_task.abort();
                 return Err(protocol("mirror response too large"));
             }
             bytes.extend_from_slice(&data);
         }
     }
-    conn_task.abort();
+    if keep_alive && !conn.sender.is_closed() && !conn.conn_task.is_finished() {
+        conn.idle_since = tokio::time::Instant::now();
+        let weak_pool = Arc::downgrade(&client.pool);
+        let idle_timeout = client.idle_timeout;
+        let id = conn.id;
+        conn.reaper = Some(tokio::spawn(async move {
+            tokio::time::sleep(idle_timeout).await;
+            let Some(pool) = weak_pool.upgrade() else {
+                return;
+            };
+            let mut guard = pool.lock().await;
+            if guard.as_ref().is_some_and(|pooled| pooled.id == id)
+                && let Some(mut expired) = guard.take()
+            {
+                expired.reaper = None;
+                drop(expired);
+            }
+        }));
+        let mut guard = client.pool.lock().await;
+        *guard = Some(conn);
+    }
     Ok((status, mime, bytes))
 }
 
@@ -1454,19 +1614,313 @@ mod tests {
     }
 
     #[test]
-    fn http_client_rejects_whitespace_query_and_http_with_root() {
-        assert!(super::http_client(" https://127.0.0.1:8701", None).is_err());
-        assert!(super::http_client("https://127.0.0.1:8701?x=1", Some("pem")).is_err());
-        assert!(super::http_client("https://127.0.0.1:8701#frag", Some("pem")).is_err());
-        assert!(super::http_client("https://user:pass@127.0.0.1:8701", Some("pem")).is_err());
-        assert!(super::http_client("https://127.0.0.1:0", Some("pem")).is_err());
-        assert!(super::http_client("https://", Some("pem")).is_err());
-        assert!(super::http_client("http://127.0.0.1:8701", Some("pem")).is_err());
-        assert!(super::http_client("http://example.com:8701", None).is_err());
-        assert!(super::http_client("https://127.0.0.1:8701", None).is_err());
+    fn validate_mirror_url_rejects_malformed_urls_and_normalizes_paths() {
+        // Test URL validation directly (independent of trust-root PEM parsing).
+        assert!(super::validate_mirror_url("https://127.0.0.1:8701", Some("pem")).is_ok());
+        assert!(matches!(
+            super::http_client("https://127.0.0.1:8701", Some("pem")),
+            Err(super::MirrorError::Tls(_))
+        ));
+
+        for invalid in [
+            " https://127.0.0.1:8701",
+            "https://127.0.0.1:8701 ",
+            "https://127.0.0.1:8701?x=1",
+            "https://127.0.0.1:8701#frag",
+            "https://user:pass@127.0.0.1:8701",
+            "https://127.0.0.1:0",
+            "https://127.0.0.1:0443",
+            "https://mirror.example:65536",
+            "https://mirror.example:999999",
+            "https://mirror.example:",
+            "https://mirror.example:abc",
+            "https://mirror.example:+443",
+            "https://[::1]:65536",
+            "https://[::1]:0",
+            "https://[::1]:",
+            "https://",
+            "https://mirror.example/%2e%2e/live",
+            "https://mirror.example/a\\b",
+        ] {
+            let err = super::validate_mirror_url(invalid, Some("pem"))
+                .expect_err(&format!("expected URL rejection for {invalid}"));
+            assert!(
+                matches!(err, super::MirrorError::Protocol(_)),
+                "unexpected error kind for {invalid}: {err}"
+            );
+            assert!(
+                super::parse_https_base_url(invalid).is_err(),
+                "parse_https_base_url should reject {invalid}"
+            );
+        }
+
+        assert!(matches!(
+            super::validate_mirror_url("http://127.0.0.1:8701", Some("pem")),
+            Err(super::MirrorError::Protocol(_))
+        ));
+        assert!(matches!(
+            super::validate_mirror_url("http://example.com:8701", None),
+            Err(super::MirrorError::Protocol(_))
+        ));
+        assert!(matches!(
+            super::validate_mirror_url("https://127.0.0.1:8701", None),
+            Err(super::MirrorError::Protocol(_))
+        ));
+
         let v6 = super::validate_mirror_url("https://[::1]:8701/prefix/", Some("pem")).expect("v6");
         assert_eq!(v6.as_str(), "https://[::1]:8701/prefix");
         assert_eq!(v6.connect_host, "::1");
         assert_eq!(v6.port, 8701);
+
+        let normalized = super::parse_https_base_url("https://mirror.example/staging/../live/")
+            .expect("normalized dot segments");
+        assert_eq!(normalized.as_str(), "https://mirror.example/live");
+        assert_eq!(normalized.base_path, "/live");
+        assert_eq!(normalized.port, 443);
+
+        let dot_only =
+            super::parse_https_base_url("https://mirror.example/a/./b/").expect("dot segment");
+        assert_eq!(dot_only.base_path, "/a/b");
+
+        let interior_empty = super::parse_https_base_url("https://mirror.example/tenant//log/")
+            .expect("interior empty segment");
+        assert_eq!(
+            interior_empty.as_str(),
+            "https://mirror.example/tenant//log"
+        );
+        assert_eq!(interior_empty.base_path, "/tenant//log");
+
+        let pop_empty = super::parse_https_base_url("https://mirror.example/tenant//../log")
+            .expect("dot-dot pops empty segment");
+        assert_eq!(pop_empty.base_path, "/tenant/log");
+    }
+
+    #[tokio::test]
+    async fn mirror_client_reuses_http1_connection_and_recovers_after_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_handler = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/mtc/mirror/ping",
+            post(move || {
+                let requests_handler = Arc::clone(&requests_handler);
+                async move {
+                    let count = requests_handler.fetch_add(1, Ordering::SeqCst);
+                    let mut headers = HeaderMap::new();
+                    if count == 1 {
+                        headers.insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+                    }
+                    (StatusCode::OK, headers, format!("ok-{count}")).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts_server = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let service = hyper_util::service::TowerToHyperService::new(app);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        let client = super::MirrorClient::new(&format!("http://{addr}"), None).expect("client");
+        let (s0, _, b0) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("first");
+        assert_eq!((s0, b0), (StatusCode::OK, b"ok-0".to_vec()));
+        let (s1, _, b1) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("second");
+        assert_eq!((s1, b1), (StatusCode::OK, b"ok-1".to_vec()));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "second request should reuse the pooled HTTP/1.1 connection"
+        );
+
+        // Second response sent `Connection: close`; third request must reconnect cleanly.
+        let (s2, _, b2) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("third");
+        assert_eq!((s2, b2), (StatusCode::OK, b"ok-2".to_vec()));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_client_recovers_when_peer_drops_idle_keep_alive_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (close_first_tx, close_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let accepts_server = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            let mut close_first_rx = Some(close_first_rx);
+            for idx in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                loop {
+                    if stream.readable().await.is_err() {
+                        break;
+                    }
+                    match stream.try_read(&mut buf) {
+                        Ok(_) => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
+                let body = format!("ok-{idx}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut written = 0;
+                while written < response.len() {
+                    if stream.writable().await.is_err() {
+                        break;
+                    }
+                    match stream.try_write(&response.as_bytes()[written..]) {
+                        Ok(0) => break,
+                        Ok(n) => written += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
+                if let Some(rx) = close_first_rx.take() {
+                    // Hold the socket open until the client has pooled it, then drop it.
+                    let _ = rx.await;
+                }
+                drop(stream);
+            }
+        });
+
+        let client = super::MirrorClient::new(&format!("http://{addr}"), None).expect("client");
+        let (s0, _, b0) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("first");
+        assert_eq!((s0, b0), (StatusCode::OK, b"ok-0".to_vec()));
+        assert!(
+            client.pool.lock().await.is_some(),
+            "first keep-alive connection must enter the pool"
+        );
+
+        // Close the first server socket and wait until the pooled connection observes EOF.
+        let _ = close_first_tx.send(());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let stale = {
+                let guard = client.pool.lock().await;
+                guard
+                    .as_ref()
+                    .is_some_and(|conn| conn.sender.is_closed() || conn.conn_task.is_finished())
+            };
+            if stale {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pooled connection did not observe peer close"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let (s1, _, b1) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("second after peer idle drop");
+        assert_eq!((s1, b1), (StatusCode::OK, b"ok-1".to_vec()));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn mirror_client_evicts_expired_idle_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/mtc/mirror/ping",
+            post(|| async { (StatusCode::OK, "ok") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (first_closed_tx, first_closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let accepts_server = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            let mut first_closed_tx = Some(first_closed_tx);
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                let app = app.clone();
+                let closed_tx = first_closed_tx.take();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let service = hyper_util::service::TowerToHyperService::new(app);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(io, service)
+                        .await;
+                    if let Some(tx) = closed_tx {
+                        let _ = tx.send(());
+                    }
+                });
+            }
+        });
+
+        let mut client = super::MirrorClient::new(&format!("http://{addr}"), None).expect("client");
+        client.idle_timeout = std::time::Duration::from_millis(30);
+        let (s0, _, _) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("first");
+        assert_eq!(s0, StatusCode::OK);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert!(client.pool.lock().await.is_some());
+
+        // Without sending a second request, the peer must observe closure at the idle deadline.
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_closed_rx)
+            .await
+            .expect("idle connection was not closed at its deadline")
+            .expect("closed signal");
+        assert!(
+            client.pool.lock().await.is_none(),
+            "idle connection should be evicted from pool at its deadline"
+        );
+
+        let (s1, _, _) = super::post_bytes(&client, "ping", None, Vec::new())
+            .await
+            .expect("second after idle expiry");
+        assert_eq!(s1, StatusCode::OK);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "expired idle connection must be replaced with a fresh connection"
+        );
+        server.abort();
     }
 }
