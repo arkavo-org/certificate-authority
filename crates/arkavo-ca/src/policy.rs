@@ -35,6 +35,7 @@ use x509_cert::name::Name;
 use x509_cert::request::{CertReq, CertReqInfo, ExtensionReq};
 use x509_cert::time::{Time, Validity};
 
+use crate::caa::{CaaVerdict, CaaVerdicts};
 use crate::log::{AllocatedLandmark, Checkpoint, IssuanceLog, LandmarkInclusion, LogError};
 use crate::signer::Signer;
 use crate::store::{NewIssuance, Store};
@@ -51,8 +52,15 @@ pub const PROBLEM_CONFLICT: &str = "urn:arkavo:ca:error:conflict";
 /// No `issuances` row for this id.
 pub const PROBLEM_NOT_FOUND: &str = "urn:arkavo:ca:error:not-found";
 
-/// Identifier is not a lower-case LDH name under `.test`.
+/// Identifier is not a lower-case LDH `dns` name, or is outside `.test` while no CAA
+/// issuer domain is configured.
 pub const CAA_UNSUPPORTED: &str = "caa-unsupported";
+/// CAA (RFC 8659) for a name outside `.test` does not authorize this CA's issuer domain,
+/// or carries an unknown critical property.
+pub const CAA_FORBIDDEN: &str = "caa-forbidden";
+/// CAA for a name outside `.test` could not be determined (timeout, `SERVFAIL`, malformed
+/// or truncated reply). Fail closed.
+pub const CAA_LOOKUP_FAILED: &str = "caa-lookup-failed";
 /// CSR is not a verifiable ML-DSA PKCS#10 request.
 pub const POP_FAILED: &str = "pop-failed";
 /// CSR `dNSName` set is not the identifier set.
@@ -146,7 +154,8 @@ pub struct Client {
     pub kid: String,
     /// Profiles this client may request.
     pub profiles: Vec<Profile>,
-    /// DNS suffix, including the leading dot, such as `.test`.
+    /// DNS suffix, including the leading dot, such as `.test`. Names must be strictly
+    /// below it. A suffix outside `.test` requires CAA (see [`validate_namespace_suffix`]).
     pub namespace_suffix: String,
     /// DCV methods permitted for this client (strict allowlist).
     pub allowed_validation_methods: Vec<ValidationMethod>,
@@ -418,16 +427,32 @@ impl Issuer {
         request: &IssueRequest,
         now: u64,
     ) -> Result<LoggedIssuance, IssueError> {
+        self.issue_with_caa(client, kid, request, now, &CaaVerdicts::disabled())
+    }
+
+    /// [`Issuer::issue`] with CAA verdicts resolved by the caller before taking the issuer
+    /// lock (see [`caa_lookup_names`]).
+    ///
+    /// With [`CaaVerdicts::disabled`] this is exactly [`Issuer::issue`]: names outside
+    /// `.test` are `caa-unsupported`. When enabled, such a name must also be under the
+    /// client suffix and have a [`CaaVerdict::Permitted`] verdict; otherwise the refusal is
+    /// `caa-forbidden` or `caa-lookup-failed` (a missing verdict counts as a failed lookup).
+    ///
+    /// # Errors
+    ///
+    /// As [`Issuer::issue`].
+    pub fn issue_with_caa(
+        &mut self,
+        client: &Client,
+        kid: &str,
+        request: &IssueRequest,
+        now: u64,
+        caa: &CaaVerdicts,
+    ) -> Result<LoggedIssuance, IssueError> {
         if kid != client.kid {
             return Err(policy(WRONG_CLIENT));
         }
-        if request.request_id.is_empty()
-            || request.request_id.len() > MAX_REQUEST_ID_LEN
-            || !request
-                .request_id
-                .bytes()
-                .all(|b| b.is_ascii_graphic() || b == b' ')
-        {
+        if !valid_request_id(&request.request_id) {
             return Err(policy(REQUEST_ID));
         }
         self.recover_append()?;
@@ -438,7 +463,7 @@ impl Issuer {
             }
             return Err(IssueError::Conflict);
         }
-        let decision = evaluate(client, request, now, &self.blocked_spkis)?;
+        let decision = evaluate(client, request, now, &self.blocked_spkis, caa)?;
         let not_before = i64::try_from(decision.not_before).map_err(|_| IssueError::Encoding)?;
         let not_after = i64::try_from(decision.not_after).map_err(|_| IssueError::Encoding)?;
         let created_at = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
@@ -794,6 +819,7 @@ fn evaluate(
     request: &IssueRequest,
     now: u64,
     blocked_spkis: &[Vec<u8>],
+    caa: &CaaVerdicts,
 ) -> Result<Decision, IssueError> {
     allow_profile(client, request.profile)?;
     let (csr_der, csr) = proof_of_possession(&request.csr)?;
@@ -814,7 +840,7 @@ fn evaluate(
         return Err(policy(NAME_SET));
     }
     for id in &request.identifiers {
-        if !caa_supported(&id.kind, &id.value) {
+        if !caa_supported(&id.kind, &id.value, caa.is_enabled()) {
             return Err(policy(CAA_UNSUPPORTED));
         }
     }
@@ -824,6 +850,16 @@ fn evaluate(
     for id in &request.identifiers {
         if !in_namespace(&id.value, &client.namespace_suffix) {
             return Err(policy(NAMESPACE));
+        }
+    }
+    for id in &request.identifiers {
+        if is_test_name(&id.value) {
+            continue;
+        }
+        match caa.verdict(&id.value) {
+            Some(CaaVerdict::Permitted) => {}
+            Some(CaaVerdict::Forbidden) => return Err(policy(CAA_FORBIDDEN)),
+            Some(CaaVerdict::LookupFailed) | None => return Err(policy(CAA_LOOKUP_FAILED)),
         }
     }
     for id in &request.identifiers {
@@ -958,8 +994,145 @@ fn san_names(csr: &CertReq) -> Result<BTreeSet<String>, IssueError> {
     Ok(names)
 }
 
-fn caa_supported(kind: &str, value: &str) -> bool {
-    kind == "dns" && is_ldh(value) && value.ends_with(".test")
+/// `.test` (RFC 6761) names need no CAA lookup. Other names need CAA to be configured.
+fn caa_supported(kind: &str, value: &str, caa_enabled: bool) -> bool {
+    kind == "dns" && is_ldh(value) && (is_test_name(value) || caa_enabled)
+}
+
+fn is_test_name(value: &str) -> bool {
+    value.ends_with(".test")
+}
+
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= MAX_REQUEST_ID_LEN
+        && request_id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+/// Names in `request` that need a CAA lookup before policy runs: lower-case LDH `dns`
+/// identifiers outside `.test` and under the client suffix, deduplicated. Empty when the
+/// request would be refused before CAA anyway (invalid `request_id`, disallowed profile,
+/// empty or oversized name list, or any identifier invalid or outside the client suffix),
+/// so the CA cannot be used to query arbitrary names.
+#[must_use]
+pub fn caa_lookup_names(client: &Client, request: &IssueRequest) -> Vec<String> {
+    if !valid_request_id(&request.request_id)
+        || !client.profiles.contains(&request.profile)
+        || request.identifiers.is_empty()
+        || request.identifiers.len() > MAX_NAMES
+    {
+        return Vec::new();
+    }
+    if !request.identifiers.iter().all(|id| {
+        id.kind == "dns" && is_ldh(&id.value) && in_namespace(&id.value, &client.namespace_suffix)
+    }) {
+        return Vec::new();
+    }
+    request
+        .identifiers
+        .iter()
+        .filter(|id| !is_test_name(&id.value))
+        .map(|id| id.value.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Labels that are never acceptable as a non-`.test` client suffix: RFC 6761 / RFC 9476
+/// special-use names, where CAA is meaningless.
+const SPECIAL_USE_TLDS: [&str; 8] = [
+    "alt",
+    "arpa",
+    "example",
+    "internal",
+    "invalid",
+    "local",
+    "localhost",
+    "onion",
+];
+
+/// A few common two-label public suffixes refused as a client suffix. This is not the
+/// Public Suffix List; the two-label minimum is the general guard.
+const TWO_LABEL_PUBLIC_SUFFIXES: [&str; 16] = [
+    "ac.uk",
+    "co.jp",
+    "co.nz",
+    "co.uk",
+    "co.za",
+    "com.au",
+    "com.br",
+    "com.cn",
+    "com.mx",
+    "gov.uk",
+    "github.io",
+    "net.au",
+    "org.au",
+    "org.uk",
+    "pages.dev",
+    "vercel.app",
+];
+
+/// Validates a client namespace suffix and returns it with exactly one leading dot.
+///
+/// Accepts `.test`, any LDH suffix under `.test`, or (CAA required) an LDH suffix of at
+/// least two labels that is not under a special-use TLD and not a listed public suffix.
+/// Rejects an empty suffix, wildcards, upper case, underscores, trailing dots, and other
+/// non-LDH input.
+///
+/// # Errors
+///
+/// A static description of the problem.
+pub fn validate_namespace_suffix(raw: &str) -> Result<String, &'static str> {
+    let apex = raw.strip_prefix('.').unwrap_or(raw);
+    if apex.is_empty() {
+        return Err("namespace suffix must not be empty");
+    }
+    if apex.contains('*') {
+        return Err("namespace suffix must not contain a wildcard");
+    }
+    if !is_ldh(apex) {
+        return Err("namespace suffix must be lower-case LDH without a trailing dot");
+    }
+    if namespace_is_test(apex) {
+        return Ok(format!(".{apex}"));
+    }
+    let labels = apex.split('.').count();
+    if labels < 2 {
+        return Err("namespace suffix outside .test must have at least two labels");
+    }
+    if apex
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| SPECIAL_USE_TLDS.contains(&tld))
+    {
+        return Err("namespace suffix must not be under a special-use TLD");
+    }
+    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&apex) {
+        return Err("namespace suffix must not be a public suffix");
+    }
+    Ok(format!(".{apex}"))
+}
+
+/// Whether a validated suffix is `.test` or under it (no CAA needed).
+#[must_use]
+pub fn namespace_is_test(suffix: &str) -> bool {
+    let apex = suffix.strip_prefix('.').unwrap_or(suffix);
+    apex == "test" || apex.ends_with(".test")
+}
+
+/// Validates the issuer domain this CA looks for in CAA `issue` properties (RFC 8659
+/// §4.2 issuer-domain-name): lower-case LDH, at least two labels, no wildcard.
+///
+/// # Errors
+///
+/// A static description of the problem.
+pub fn validate_issuer_domain(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.contains('*') || !is_ldh(raw) || raw.split('.').count() < 2 {
+        return Err("CAA issuer domain must be a lower-case LDH name with at least two labels");
+    }
+    Ok(raw.to_owned())
 }
 
 fn is_ldh(value: &str) -> bool {
@@ -2046,5 +2219,227 @@ mod tests {
         let row0 = issuer.status(&issued0.issuance_id).expect("row0");
         assert_eq!(row0.landmark_state, LandmarkState::Issued);
         assert!(row0.landmark_certificate_pem.is_some());
+    }
+
+    fn arkavo_client() -> Client {
+        Client {
+            namespace_suffix: ".arkavo.net".to_owned(),
+            ..Client::v0()
+        }
+    }
+
+    #[test]
+    fn real_domain_needs_a_permitting_caa_verdict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let client = arkavo_client();
+        let name = "svc.arkavo.net";
+        let request = request_for("req-caa", Profile::MtcTlsServer, &[name], &[name], None);
+        assert_eq!(caa_lookup_names(&client, &request), vec![name.to_owned()]);
+
+        // CAA not configured: unchanged `caa-unsupported`.
+        let err = issuer
+            .issue(&client, "ra-1", &request, NOW)
+            .expect_err("disabled");
+        assert_policy(&err, CAA_UNSUPPORTED);
+        // Enabled but no verdict (lookup did not finish): fail closed.
+        let err = issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &CaaVerdicts::enabled([]))
+            .expect_err("missing verdict");
+        assert_policy(&err, CAA_LOOKUP_FAILED);
+        for (verdict, detail) in [
+            (CaaVerdict::Forbidden, CAA_FORBIDDEN),
+            (CaaVerdict::LookupFailed, CAA_LOOKUP_FAILED),
+        ] {
+            let verdicts = CaaVerdicts::enabled([(name.to_owned(), verdict)]);
+            let err = issuer
+                .issue_with_caa(&client, "ra-1", &request, NOW, &verdicts)
+                .expect_err("refused");
+            assert_policy(&err, detail);
+        }
+        // A verdict for another name does not count.
+        let other = CaaVerdicts::enabled([("x.arkavo.net".to_owned(), CaaVerdict::Permitted)]);
+        let err = issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &other)
+            .expect_err("other name");
+        assert_policy(&err, CAA_LOOKUP_FAILED);
+        assert_eq!(issuer.log().size(), 0);
+
+        let permitted = CaaVerdicts::enabled([(name.to_owned(), CaaVerdict::Permitted)]);
+        let logged = issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &permitted)
+            .expect("permitted");
+        assert_eq!(logged.index, 0);
+        assert_eq!(issuer.log().size(), 1);
+    }
+
+    #[test]
+    fn every_real_name_in_a_request_needs_its_own_verdict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let client = arkavo_client();
+        let names = ["a.arkavo.net", "b.arkavo.net"];
+        let request = request_for("req-two", Profile::MtcTlsServer, &names, &names, None);
+        let one = CaaVerdicts::enabled([("a.arkavo.net".to_owned(), CaaVerdict::Permitted)]);
+        let err = issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &one)
+            .expect_err("b missing");
+        assert_policy(&err, CAA_LOOKUP_FAILED);
+        let both = CaaVerdicts::enabled(names.map(|name| (name.to_owned(), CaaVerdict::Permitted)));
+        issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &both)
+            .expect("both permitted");
+    }
+
+    #[test]
+    fn real_domain_outside_suffix_is_namespace_and_not_looked_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let client = arkavo_client();
+        for name in [
+            "example.com",
+            "arkavo.net",
+            "evilarkavo.net",
+            "mtc.example.test",
+        ] {
+            let request = request_for("req-out", Profile::MtcTlsServer, &[name], &[name], None);
+            assert!(caa_lookup_names(&client, &request).is_empty(), "{name}");
+            // Even a permitting verdict cannot widen the namespace.
+            let verdicts = CaaVerdicts::enabled([(name.to_owned(), CaaVerdict::Permitted)]);
+            let err = issuer
+                .issue_with_caa(&client, "ra-1", &request, NOW, &verdicts)
+                .expect_err("namespace");
+            assert_policy(&err, NAMESPACE);
+        }
+        // Non-LDH input is still `caa-unsupported` with CAA enabled.
+        let request = request_for(
+            "req-upper",
+            Profile::MtcTlsServer,
+            &["Svc.arkavo.net"],
+            &["Svc.arkavo.net"],
+            None,
+        );
+        assert!(caa_lookup_names(&client, &request).is_empty());
+        let err = issuer
+            .issue_with_caa(&client, "ra-1", &request, NOW, &CaaVerdicts::enabled([]))
+            .expect_err("upper");
+        assert_policy(&err, CAA_UNSUPPORTED);
+        // Mixed in-namespace + out-of-namespace, disallowed profile, and invalid request_id
+        // all skip CAA lookups because earlier policy checks refuse the request.
+        let mixed = request_for(
+            "req-mixed",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net", "example.com"],
+            &["ok.arkavo.net", "example.com"],
+            None,
+        );
+        assert!(caa_lookup_names(&client, &mixed).is_empty());
+        let no_profile_client = Client {
+            profiles: Vec::new(),
+            ..client.clone()
+        };
+        let wrong_profile = request_for(
+            "req-prof",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net"],
+            &["ok.arkavo.net"],
+            None,
+        );
+        assert!(caa_lookup_names(&no_profile_client, &wrong_profile).is_empty());
+        let bad_req_id = request_for(
+            "bad\nid",
+            Profile::MtcTlsServer,
+            &["ok.arkavo.net"],
+            &["ok.arkavo.net"],
+            None,
+        );
+        assert!(caa_lookup_names(&client, &bad_req_id).is_empty());
+        assert_eq!(issuer.log().size(), 0);
+    }
+
+    #[test]
+    fn default_client_ignores_caa_verdicts_for_test_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let name = "mtc.example.test";
+        let request = request_for("req-test", Profile::MtcTlsServer, &[name], &[name], None);
+        assert!(caa_lookup_names(&Client::v0(), &request).is_empty());
+        // `.test` names never consult CAA, even with an explicit forbidding verdict.
+        let verdicts = CaaVerdicts::enabled([(name.to_owned(), CaaVerdict::Forbidden)]);
+        issuer
+            .issue_with_caa(&Client::v0(), "ra-1", &request, NOW, &verdicts)
+            .expect("test name");
+        // Default client with CAA enabled: a public name is outside `.test`.
+        let request = request_for(
+            "req-pub",
+            Profile::MtcTlsServer,
+            &["example.com"],
+            &["example.com"],
+            None,
+        );
+        let err = issuer
+            .issue_with_caa(
+                &Client::v0(),
+                "ra-1",
+                &request,
+                NOW,
+                &CaaVerdicts::enabled([("example.com".to_owned(), CaaVerdict::Permitted)]),
+            )
+            .expect_err("namespace");
+        assert_policy(&err, NAMESPACE);
+    }
+
+    #[test]
+    fn namespace_suffix_and_issuer_domain_validation() {
+        for (raw, want) in [
+            (".test", ".test"),
+            ("test", ".test"),
+            (".lab.test", ".lab.test"),
+            (".arkavo.net", ".arkavo.net"),
+            ("arkavo.net", ".arkavo.net"),
+            (".svc.arkavo.net", ".svc.arkavo.net"),
+        ] {
+            assert_eq!(validate_namespace_suffix(raw).as_deref(), Ok(want), "{raw}");
+        }
+        for raw in [
+            "",
+            ".",
+            "..",
+            ".net",
+            "com",
+            ".*.arkavo.net",
+            "*.arkavo.net",
+            ".Arkavo.net",
+            ".arkavo.net.",
+            ".ark_avo.net",
+            ".-arkavo.net",
+            ".arkavo-.net",
+            ".co.uk",
+            ".github.io",
+            ".corp.local",
+            ".x.localhost",
+            ".home.arpa",
+            ".ark avo.net",
+        ] {
+            assert!(validate_namespace_suffix(raw).is_err(), "{raw:?}");
+        }
+        assert!(namespace_is_test(".test"));
+        assert!(namespace_is_test(".lab.test"));
+        assert!(!namespace_is_test(".arkavo.net"));
+        assert!(!namespace_is_test(".contest"));
+        assert_eq!(
+            validate_issuer_domain("ca.arkavo.net").as_deref(),
+            Ok("ca.arkavo.net")
+        );
+        for raw in [
+            "",
+            "net",
+            "*.arkavo.net",
+            "CA.arkavo.net",
+            "ca.arkavo.net.",
+            "ca..net",
+        ] {
+            assert!(validate_issuer_domain(raw).is_err(), "{raw:?}");
+        }
     }
 }

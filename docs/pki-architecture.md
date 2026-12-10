@@ -24,7 +24,7 @@ The transparency log is not a second issuer. `draft-ietf-plants-merkle-tree-cert
 2. **SHA-256 MTC trees never share a build with the SHA-384 activity log.** `tlog_core`'s hash is a crate-global Cargo feature (`azul` rev `6e38b1c`, `crates/tlog_core/src/lib.rs`). MTC work stays in `certificate-authority` and in the nested workspace `activity/mtc`, both without the `sha384` feature.
 3. **Do not reuse `bootstrap_mtc_api` or `activity-log` as the MTC implementation.** The former is draft-davidben-05 with experimental OIDs. The latter is a SHA-384, ML-DSA-87 activity log with a different entry format and no tiled public HTTP API.
 4. **The RA–CA wire contract is the code in `arkavo-ca-api`, not the prose in the previous architecture note, where they differ.** In particular, the replay key is `(kid, jti)` and the `iat` window is the predicate in `verify_request`, not `|now − iat| ≤ 60s`. The doc comment on `ValidityHint` in `types.rs` ("The CA clamps to its profile policy.") is the one place this document overrides a code comment on purpose: a hint in the past, shorter than one hour, or longer than seven days is a rejection. The CA does not clamp. PR 1 may replace that comment and no other line of `ca-api`.
-5. **v0 names are `.test` only.** Any other DNS name is refused before a log append, because CAA is not implemented. This is a hard gate, not a warning.
+5. **Names outside `.test` need the RA namespace and CAA.** By default the RA client's namespace is `.test` and no CAA issuer domain is configured, so every other DNS name is refused before a log append with `caa-unsupported`, exactly as in v0. An operator may set a different suffix (`--ra-namespace-suffix`, for example `.arkavo.net`) only together with `--caa-issuer-domain`; a name outside `.test` is then issued only when it is under that suffix and RFC 8659 CAA permits this issuer, else it is refused (see [CAA gate](#caa-gate-for-names-outside-test)). This is a hard gate, not a warning. The gate alone does not make public-name issuance production-ready; see the blockers listed there.
 6. **The acceptance certificate is a standalone MTC.** Landmark-relative certificates are optional (PLANTS §6.4). The RA serves the standalone certificate and advertises an alternate only once landmark issuance is supported.
 7. **OCSP does not apply to MTCs in this deployment.** Revocation for MTCs is the validity window, the revoked serial ranges in PLANTS §7.5, and a CRL signed by the CA cosigner key (PLANTS §5.4; CQRP Policy 2.4.3.3). OCSP is reserved for a future conventional X.509 issuer and, until that issuer exists, answers `unauthorized`.
 8. **PEN `32473` is the documentation PEN.** It is acceptable for this experiment and it blocks public enrollment. Trust anchor IDs, log origins, and the CA certificate all change when Arkavo registers a PEN.
@@ -75,7 +75,7 @@ The previous note at `certificate-authority/docs/architecture.md` describes the 
 ### Non-goals for v0
 
 - Browser trust, CQRP inclusion, or use of `https://www.gstatic.com/mtcs/cosigners/v1/cosigners.json` (CQRP policy says that file is not a trust anchor for non-Chrome clients).
-- Public DNS names, CAA lookups, multi-perspective validation, `dns-01`, `tls-alpn-01`.
+- Public DNS names and multi-perspective validation. (The CAA gate now exists, but it is off by default and is not sufficient for production public-name issuance; see [CAA gate](#caa-gate-for-names-outside-test).)
 - Landmark-relative certificates as the certificate the acceptance client deploys. The URL exists; it does not have to return a certificate during the test.
 - ACME Renewal Information (RFC 9773). The directory does not advertise `renewalInfo` until a later change. Renewal in v0 is a new order.
 - A conventional ML-DSA X.509 chain in the acceptance test.
@@ -161,7 +161,7 @@ flowchart LR
 
 The parent `activity` workspace (`activity-log`, `activity-core`, `activity-pep`, `activity-verify`) stays the CNSA 2.0 activity log. `Cargo.toml` already has `exclude = ["mtc"]`. That exclusion stays. `activity/.github/workflows/ci.yml` runs `cargo test --workspace` on the parent only, so it does not build `mtc/` today. MTC CI has to be a separate job with `working-directory: mtc`.
 
-The RA and the CA are privilege-separated programs of one operator. This is not a CA/Browser Forum delegated third party. Domain validation stays inside the operator. The CA still does not trust the RA's claim without its own checks, and those checks are deliberately weaker than a second DCV: the CA cannot see the `http-01` token. That residual is accepted in v0 and closed only by multi-perspective validation plus CAA before any non-`.test` name.
+The RA and the CA are privilege-separated programs of one operator. This is not a CA/Browser Forum delegated third party. Domain validation stays inside the operator. The CA still does not trust the RA's claim without its own checks, and those checks are deliberately weaker than a second DCV: the CA cannot see the `http-01` token. That residual is accepted in v0 and closed only by multi-perspective validation plus CAA before any non-`.test` name. The CA now performs the CAA half itself (below); multi-perspective validation remains an RA deployment item.
 
 ### Why the log is split this way
 
@@ -279,16 +279,50 @@ Service TLS keys are ML-DSA-65 and are rustls keys, not `Signer` handles. They a
 
 The CA applies this after `verify_request` succeeds and before any log append. A policy failure is a synchronous `403` with `urn:arkavo:ca:error:policy` or `urn:arkavo:ca:error:profile-unavailable`. The handler writes no tile and inserts no `issuances` row. `IssuanceState::Rejected` stays in `types.rs` because this plan does not change that enum. v0 does not produce a `rejected` row, and `POST /v1/issue/status` does not return `state: "rejected"`. `StatusResponse.serial` is a required `String`. A refusal has no serial, so status is not a channel for policy errors. A later retry of the same `request_id` with the same body gets the same `403`. A different body with that `request_id` is a new attempt, because the refusal did not consume the idempotency key. The `409` conflict rule applies only after an `issuances` row exists.
 
-1. `kid` is in the client table. v0 has one client, the RA. Its profile set is `{mtc-tls-server}`. Its namespace is the DNS suffix `.test`. `revoke-any` is false.
+1. `kid` is in the client table. v0 has one client, the RA. Its profile set is `{mtc-tls-server}`. Its namespace is the DNS suffix `.test` unless `--ra-namespace-suffix` sets another; names must be strictly below the suffix (the suffix apex itself is outside it). `revoke-any` is false.
 2. `profile` is allowed for that client. `x509-tls-server` is a known enum value (`types.rs`) and is refused with `urn:arkavo:ca:error:profile-unavailable` until an X.509 issuer is loaded. Do not treat "unimplemented" as "issue an MTC instead".
 3. CSR is DER PKCS#10. The signature over `certificationRequestInfo` verifies with the SPKI inside the CSR (proof of possession). Algorithm is ML-DSA-44, 65, or 87 with the exact AlgorithmIdentifier bytes above. HashML-DSA and absent-but-wrong lengths fail.
 4. The CSR `subjectAltName` set equals the request `identifiers` set. Comparison is exact, after the checks in the next item. No extra names, no missing names.
-5. Every identifier has `type = dns`. The value is already lower-case LDH: letters, digits, hyphens, and dots; no empty label; no trailing dot; no wildcard; no underscore; at most 253 bytes; at most 100 names. It equals `test` or ends in `.test`. Anything else, including every public name, fails with reason `caa-unsupported`.
+5. Every identifier has `type = dns`. The value is already lower-case LDH: letters, digits, hyphens, and dots; no empty label; no trailing dot; no wildcard; no underscore; at most 253 bytes; at most 100 names. Anything else fails with reason `caa-unsupported`. A name that does not end in `.test` also fails with `caa-unsupported` when no CAA issuer domain is configured (the default). Then every name must be under the client suffix (`namespace`). Finally every name outside `.test` needs a CAA verdict of "permitted" for this CA's issuer domain: a forbidding relevant RRset is `caa-forbidden`, and any lookup failure, or a lookup that did not finish, is `caa-lookup-failed`. `.test` names never consult CAA.
 6. `validation.method` is `http-01`. `validated_at` is not in the future beyond 60 seconds and is not older than 1 hour. The CA does not fetch the HTTP challenge. It does not receive the token.
 7. Validity rules in the cryptographic profile.
 8. A structural lint of the `TBSCertificateLogEntry` the CA is about to hash: version, empty subject, issuer DN equals this CA, extensions are the set above, critical bits match, entry encodes to at most 65535 bytes (PLANTS §5.2.1). Unknown extension OIDs fail. This is not a third-party linter. CQRP 2.4.4's expectation of an external MTC linter is a later gap, called out in rollout.
 
 Idempotency: `UNIQUE (client_kid, request_id)`. The same body returns the same `issuance_id` and must not append a second entry. A different body with the same `request_id` is `409` `urn:arkavo:ca:error:conflict` and must not return the original certificate.
+
+### CAA gate for names outside `.test`
+
+The `.test`-only suffix check is replaced by "CAA permits this issuer, else refuse" (RFC 8659), without changing the default.
+
+Configuration (all checked at startup, before any key or file is read):
+
+| Flag | Default | Rule |
+|---|---|---|
+| `--ra-namespace-suffix <SUFFIX>` | `.test` | Leading dot optional. Lower-case LDH, no wildcard, no trailing dot, not empty. A suffix outside `.test` needs at least two labels, must not be under a special-use TLD (`alt`, `arpa`, `example`, `internal`, `invalid`, `local`, `localhost`, `onion`), must not be one of a short list of two-label public suffixes (`co.uk`, `github.io`, …), and requires `--caa-issuer-domain`. The two-label rule is the guard; the list is not the Public Suffix List. |
+| `--caa-issuer-domain <DOMAIN>` | none | The issuer-domain-name this CA accepts in an `issue` property, such as `ca.arkavo.net`. Lower-case LDH, at least two labels. Without it, CAA is off and every name outside `.test` is `caa-unsupported`. |
+| `--caa-dns-server <IP[:PORT]>` | `nameserver` lines of `/etc/resolv.conf` | Repeatable. Use a DNSSEC-validating recursive resolver. Startup fails if CAA is on and no server is known. |
+
+Request path: after the COSE envelope verifies, and **before** the issuer mutex is taken, the handler computes the names that need CAA (`policy::caa_lookup_names`: lower-case LDH `dns` names outside `.test`, under the client suffix, at most 100) and resolves them concurrently (8 at a time) within a 10-second budget, with one per-request cache so shared parents are queried once. Names outside the suffix are never queried, so the CA cannot be used to probe arbitrary names. The verdicts are passed to `Issuer::issue_with_caa`; policy stays synchronous and never does I/O under the lock. A replayed `request_id` still returns the stored issuance regardless of verdicts.
+
+Algorithm (`crates/arkavo-ca/src/caa.rs`):
+
+1. Relevant RRset (RFC 8659 §3): query CAA for the name, then each parent up to but not including the root, and stop at the first non-empty RRset. Each query follows CNAME aliases in the answer section, as a recursive resolver returns them (bounded to 8 hops, loops are an error). The climb continues from the parent of the original name, not of an alias target.
+2. Empty all the way up: permitted (RFC 8659 §4).
+3. Any property with the Issuer Critical Flag (`0x80`) and a tag other than `issue`, `issuewild`, `iodef`: forbidden. Tags match case-insensitively; other flag bits are ignored.
+4. No `issue` property: permitted (`iodef` and `issuewild` do not restrict non-wildcard names; wildcards are refused earlier).
+5. Otherwise permitted only if some `issue` value matches the RFC 8659 §4.2 grammar and its issuer-domain-name equals the configured issuer domain (case-insensitive). A malformed value, or `;` with no domain, authorizes nobody. Parameters are issuer-defined; this CA defines none and ignores them. RFC 8657 `accounturi` and `validationmethods` are not enforced.
+6. Any DNS failure is `caa-lookup-failed`: timeout (5 s per query, 2 s per server), RCODE other than `NOERROR`/`NXDOMAIN` (so a validating resolver's DNSSEC `SERVFAIL` is a refusal), mismatched transaction id or question, malformed RDATA or names (more than 16 compression pointers, more than 255 octets), or `TC=1` without a TCP answer. `NXDOMAIN` and `NODATA` are empty sets.
+
+The resolver is a hand-rolled UDP client adapted from the RA's `dns-01` resolver: random transaction ids checked on every reply, connected UDP sockets, up to four stray datagrams discarded, RFC 1035 §4.2.2 TCP fallback on truncation, EDNS0 with a 1232-byte payload, and no new dependency. It does not validate DNSSEC itself. `CaaResolver` is a trait; `MapCaaResolver` is the map-backed test implementation.
+
+What still blocks public-name issuance in production, even with this gate configured:
+
+- **Arkavo Private Enterprise Number.** The CA still uses documentation PEN `32473` for its trust anchor ID, log origin, and CA certificate (Key Decision 8). A registered PEN changes all of them and must ship before any non-test bundle is distributed.
+- **HSM-backed `Signer`.** The CA cosigner is a software PKCS#8 file (Key Decision 11). An HSM backend that cannot export is required.
+- **Multi-perspective validation on the RA.** The CA cannot re-check DCV. MPIC vantage points must be deployed on the RA before the RA's DCV evidence is acceptable for real names.
+- **Independent mirror.** The only mirror cosigner is Arkavo's own (`32473.1002`, "same operator; not independent"). An independently operated mirror is tracked in activity issue #9.
+
+Until those land, a non-`.test` suffix is for Arkavo-controlled names in a private trust bundle only.
 
 ### Acceptance names and ports
 
@@ -420,12 +454,19 @@ The handler calls `verify_request` with `VerifierPolicy::new("oid/1.3.6.1.4.1.32
 | Bad COSE, bad signature, unknown `kid`, wrong `aud` or `op`, time window, short `jti` | 401 | `urn:arkavo:ca:error:unauthorized` |
 | Replay | 401 | `urn:arkavo:ca:error:replay` |
 | Body does not match the op's schema | 400 | `urn:arkavo:ca:error:malformed` |
-| Policy refusal, including `.test` and PoP | 403 | `urn:arkavo:ca:error:policy` |
+| Policy refusal, including namespace, CAA, and PoP | 403 | `urn:arkavo:ca:error:policy` |
 | `x509-tls-server` | 403 | `urn:arkavo:ca:error:profile-unavailable` |
 | Same `request_id`, different body | 409 | `urn:arkavo:ca:error:conflict` |
 | Unknown `issuance_id` or serial | 404 | `urn:arkavo:ca:error:not-found` |
 
-Problem `detail` is a stable reason code (`caa-unsupported`, `pop-failed`, `name-set`, `validity`, `lint`, `namespace`, `validation-stale`, `wrong-client`). It is not a stack trace and it does not echo the CSR.
+Problem `detail` is a stable reason code (`caa-unsupported`, `caa-forbidden`, `caa-lookup-failed`, `pop-failed`, `name-set`, `validity`, `lint`, `namespace`, `validation-stale`, `wrong-client`, `forbidden-key`, `request-id`). It is not a stack trace and it does not echo the CSR.
+
+| Reason | Meaning |
+|---|---|
+| `caa-unsupported` | Identifier is not a lower-case LDH `dns` name, or is outside `.test` while no CAA issuer domain is configured. |
+| `namespace` | A name is not strictly below the client suffix, or there are more than 100 names. |
+| `caa-forbidden` | RFC 8659 relevant RRset has `issue` properties and none names this CA's issuer domain, or it has an unknown property with the critical flag. |
+| `caa-lookup-failed` | CAA could not be determined: timeout, `SERVFAIL`/`REFUSED`, malformed or mismatched reply, truncation without a TCP answer, or the 10-second per-request budget ran out. Fail closed; retrying later is safe. |
 
 `POST /v1/issue`, `op = issue`, body = `IssueRequest`. On success, `202` and `IssueResponse`:
 
@@ -594,7 +635,7 @@ SQLite, WAL, file mode `0600`, via `rusqlite` (already a dependency, unused). No
 
 SQLite is the operational index. The log itself is the tile directory. Both must agree or the process refuses to start.
 
-`clients`: `kid` primary key, `issuer_name`, `profiles_json`, `namespace_suffix`, `revoke_any`, `spki_sha256`. Populated from configuration, not from the network.
+`clients`: `kid` primary key, `issuer_name`, `profiles_json`, `namespace_suffix`, `revoke_any`, `spki_sha256`. Populated from configuration, not from the network. In the current implementation the client is the in-memory `Client` built from flags: `namespace_suffix` comes from `--ra-namespace-suffix` (default `.test`).
 
 `issuances`: `issuance_id` primary key, `client_kid`, `request_id`, unique `(client_kid, request_id)`, `body_sha256`, `profile`, `state` (`logged` or `issued` in v0), `serial` as the `0x` text from `format_serial` (required once the row exists, matching `StatusResponse.serial`), `log_number`, `log_index`, `csr_der`, `identifiers_json`, `not_before`, `not_after`, `certificate_pem`, `detail`, `request_sha256`, `created_at`. `IssuanceState::Rejected` is not written. A policy refusal has no row here. `detail` stays unused in v0.
 
@@ -722,7 +763,7 @@ CA cosigner seed, mirror cosigner seed, log-operator seed, RA COSE key, service 
 | Adversary | What they try | Control that fails closed |
 |---|---|---|
 | Network attacker | Forge an account, replay a JWS, or read the control plane later | RFC 8555 nonces and URL binding. TLS 1.3 with only `X25519MLKEM768` and `MLKEM1024` (`pqtls::provider`). Classical groups are not configured, so the handshake fails rather than downgrading. |
-| Malicious subscriber | Finalize a CSR for a name they do not control, or for a non-`.test` name | RA `http-01` and the CA's independent name-set, PoP, and `.test` checks. Public names never reach the log. |
+| Malicious subscriber | Finalize a CSR for a name they do not control, or for a non-`.test` name | RA DCV and the CA's independent name-set, PoP, namespace, and CAA checks. By default public names never reach the log; with a configured suffix only names under it whose CAA permits this issuer do. |
 | Malicious or compromised RA | Submit an issuance the subscriber did not ask for, or replay a CA request | CA policy, PoP, namespace, 1-hour validation age. COSE `aud`, `op`, `iat`, `exp`, `(kid, jti)`. mTLS. The log makes the issuance public at Activity. The CA cannot cryptographically re-check DCV; that is the accepted v0 residual and the reason non-`.test` names are refused. |
 | Compromised CA cosigner | Sign a subtree the policy did not build, or sign a `TBSCertificate` directly | `Signer` is role-bound and does not accept RA-supplied bytes. Startup rejects shared SPKIs. PLANTS §5.4 forbids using this key for `TBSCertificate`; the only messages the CA cosigner handle is given are `CosignedSubtree` and `TBSCertList`. Mirror quorum stops a relying party that still has an honest mirror. A cosigner compromise is still fatal for clients who accept that cosigner's history; the mitigation is serial-range distrust and key retirement, not a silent reissue. |
 | Equivocating CA | Show one tree to the client and another to monitors | Client requires the mirror signature. Mirror will not sign two inconsistent trees (`validate_checkpoint_transition`). Monitors read the mirror's tiles. |
@@ -744,6 +785,7 @@ v0 logs DNS names that are under `.test` and the subject's public key. It does n
 | `ca.call` | op, `request_sha256`, issuance id or problem type | info |
 | `issuance.appended` | serial, index, profile | info |
 | `issuance.rejected` | problem `type`, reason code. Synchronous `403`. No `issuances` row. | warn |
+| `caa.checked` | client kid, request id, name, verdict (`permitted`, `forbidden`, `lookup-failed`, `timeout`) | info |
 | `issuance.issued` | serial, checkpoint size | info |
 | `mirror.rejected` | origin, HTTP status from Activity | warn |
 | `verify.rejected` | reason code, serial if parsed | warn |
@@ -761,7 +803,7 @@ v0 does not depend on a browser trusting Arkavo. The acceptance test is the exit
 | Phase | What changes | What remains blocked |
 |---|---|---|
 | P0, this experiment | The acceptance test. Loopback, `.test`, software `Signer`, one log, one same-operator mirror, `http-01`, standalone MTC, CRL. | Public names, browsers. |
-| P1, private enrollment | Arkavo PEN and new trust anchor IDs. HSM backend of `Signer` that still cannot export. CAA implementation, at which point the `.test` suffix check is replaced by "CAA permits this issuer, else refuse". Multi-perspective `http-01`. `dns-01`. Signed bundle distribution. Landmark-relative certificates and a client that checks §7.4. RFC 9773 `renewalInfo`. External MTC linter. | Browser inclusion. The mirror is still the same operator, so CQRP 2.4.5 is not met. |
+| P1, private enrollment | Arkavo PEN and new trust anchor IDs. HSM backend of `Signer` that still cannot export. CAA implementation, at which point the `.test` suffix check is replaced by "CAA permits this issuer, else refuse" (implemented as an opt-in gate; see [CAA gate](#caa-gate-for-names-outside-test)). Multi-perspective `http-01`. `dns-01`. Signed bundle distribution. Landmark-relative certificates and a client that checks §7.4. RFC 9773 `renewalInfo`. External MTC linter. | Browser inclusion. The mirror is still the same operator, so CQRP 2.4.5 is not met. |
 | P2, independent transparency | A second organization runs `activity-mtc` or any tlog-mirror, with its own cosigner ID, and the bundle quorum names that id. Arkavo's mirror can keep serving. Witnesses, if added, are additional cosigners, not a replacement for the mirror. | CQRP eligibility (policy 1.1) unless the operator ran a usable CT log before 2026-02-01, which this design does not assume. `cqrp-apply.md` says a wider applicant pool is only expected in 2027H2, and only after time as a mirroring operator. |
 | P3, public TLS names | CP/CPS, audits, incident reporting, status page (CQRP 2.1), BR DCV, MPIC, CAA, lint mapping. PEN must already have shipped in P1. | Chrome still does not trust the bundle. |
 | P4, CQRP application | Three to six ML-DSA-44 cosigner keys, reserves offline, at most five logs, landmark cadence within CQRP 2.6.2 (about hourly, at most 220 landmarks in 7 days), ARI reports, `mtc-disclosures.json`, then the Chromium issue template. FIPS 140-3 Level 3 or CC EAL 4+ for the CA cosigner (CQRP 2.6.1), with the CMVP ML-DSA exception only until 2029-01-01. | Not started. Inclusion is not implied by finishing P0. |
@@ -790,7 +832,7 @@ Distrust, when it is needed, is removal of the CA from the bundle or a lowered `
 2. **Should the demo script also complete `x509-tls-server` in the same run?** The acceptance test does not. The CA returns `profile-unavailable` for that profile until a follow-on change loads an ML-DSA-65 issuer and serves `/crl/x509-issuing.crl` and a real OCSP responder. Say if the demo should wait for that follow-on.
 3. **When is `dns-01` required?** Not for acceptance. It is the first method that matters for names the RA cannot HTTP-fetch. It should land with CAA and multi-perspective validation, not before the `.test` gate is removed.
 
-These are decided and are not open: `.test` only, `http-01` only, software `Signer`, one log, one mirror cosigner, standalone MTC as the deployed certificate, ML-DSA-65 subscriber, ML-DSA-44 cosigners, ML-DSA-87 inter-service COSE, ES256 account JWS for the `instant-acme` client, SHA-256 log, CA as sequencer.
+These are decided and are not open: `.test` only by default (names outside it only through the opt-in CAA gate), `http-01` only, software `Signer`, one log, one mirror cosigner, standalone MTC as the deployed certificate, ML-DSA-65 subscriber, ML-DSA-44 cosigners, ML-DSA-87 inter-service COSE, ES256 account JWS for the `instant-acme` client, SHA-256 log, CA as sequencer.
 
 ## References
 

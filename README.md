@@ -67,7 +67,7 @@ When configured, `arkavo-ca` pushes over PQ-TLS HTTP/1.1 to the serving mirror (
 Before any log append, `arkavo-ca` enforces all checks fail-closed:
 
 - **Profile & key separation:** Only `mtc-tls-server` is accepted; CSR SPKI must be a canonical pure ML-DSA-44/65/87 key (parameters absent, empty context) that verifies CSR proof of possession and does not match any blocked infrastructure SPKI.
-- **Identifiers & CAA gate:** Exact match between CSR `SubjectAltName` (`dNSName` only, no duplicates, max 100) and request identifiers; lowercase LDH DNS names under `.test` only until CAA is enabled.
+- **Identifiers, namespace & CAA gate:** Exact match between CSR `SubjectAltName` (`dNSName` only, no duplicates, max 100) and request identifiers; lowercase LDH DNS names strictly below the RA client suffix (`--ra-namespace-suffix`, default `.test`). `.test` names never consult CAA. Any other name is refused with `caa-unsupported` unless `--caa-issuer-domain` is set; then it is issued only if an RFC 8659 CAA tree climb (CNAME-aware) is empty or has an `issue` property naming that issuer domain, and is refused with `caa-forbidden` (other issuer, unknown critical tag) or `caa-lookup-failed` (timeout, `SERVFAIL`, malformed or truncated reply). CAA is resolved before the issuer lock is taken. Default configuration behaves exactly as before.
 - **DCV method allowlist & freshness:** Strict lowercase allowlist defaulting to `http-01`, `dns-01`, and `tls-alpn-01` (configurable via `--allow-dcv-method`); rejects empty, uppercase, padded, or unknown methods. Enforces `now - 3600 <= validated_at <= now + 60`.
 - **Validity window:** Inclusive 1-hour to 7-day (`604_799` s) bounds without silent clamping.
 - **Pre-issuance lint & flat hierarchy:** Rejects `BasicConstraints(cA=TRUE)` and `KeyUsage(keyCertSign | cRLSign)` on CSRs; enforces the 5-extension ARI-ready subscriber profile (`SAN`, `KeyUsage(digitalSignature)`, `EKU(serverAuth)`, `CertificatePolicies(2.23.140.1.2.1)`, `AuthorityKeyIdentifier(keyIdentifier = ca_id)`).
@@ -113,6 +113,13 @@ arkavo-ca [OPTIONS] --log-dir <PATH> --sqlite <PATH> --ca-cosigner <PATH> \
 | `--public-cert <PATH>` / `--public-key <PATH>` | *(required)* | Public listener ML-DSA TLS certificate chain and `0600` key PEM. |
 | `--client-auth-root <PATH>` | *(required)* | Dedicated client-auth trust root PEM for restricted mTLS. |
 | `--mirror-url <URL>` / `--mirror-root <PATH>` | *(optional, paired)* | HTTPS mirror submission base URL and server trust root PEM. |
+| `--ra-namespace-suffix <SUFFIX>` | `.test` | RA client namespace; names must be strictly below it. Outside `.test` it needs at least two labels, no special-use TLD or listed public suffix, and `--caa-issuer-domain`. |
+| `--caa-issuer-domain <DOMAIN>` | *(off)* | Issuer domain accepted in CAA `issue` properties (for example `ca.arkavo.net`). Enables CAA for names outside `.test`. |
+| `--caa-dns-server <IP[:PORT]>` | `/etc/resolv.conf` | Repeatable recursive resolver for CAA lookups; use a DNSSEC-validating resolver. |
+
+### Issuing for real domains: what still blocks production
+
+The CAA gate lets the CA issue for Arkavo-controlled names (for example under `.arkavo.net`) in a private trust bundle. It is not sufficient for production public-name issuance. Still required: an Arkavo IANA Private Enterprise Number (the CA uses documentation PEN `32473`), an HSM-backed `Signer` for the CA cosigner, multi-perspective (MPIC) validation vantages deployed on the RA, and an independently operated mirror (activity issue #9). See [`docs/pki-architecture.md`](docs/pki-architecture.md#caa-gate-for-names-outside-test).
 
 ## Building & Testing
 
