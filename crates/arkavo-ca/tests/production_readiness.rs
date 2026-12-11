@@ -1215,7 +1215,8 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.path().join("mock-kms.sh");
         let dek_b64 = STANDARD.encode(dek);
-        std::fs::write(&script, format!("#!/bin/sh\necho '{dek_b64}'\n")).expect("write sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\necho '{dek_b64}'\n"))
+            .expect("write sh");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o500)).expect("chmod");
         let cmd_unwrapper =
             CommandKmsUnwrapper::new(script, Vec::new(), true).with_allow_self_owned_for_tests();
