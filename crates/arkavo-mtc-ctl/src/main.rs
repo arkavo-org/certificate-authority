@@ -6,8 +6,9 @@ use std::process::ExitCode;
 
 use arkavo_ca::SignerRole;
 use arkavo_mtc_ctl::{
-    CtlError, KeygenRole, KmsWrapCommandConfig, ServiceCertRole, VerifyWiringArgs,
-    init_internal_pki, issue_service_cert, keygen, seal_key_with_kms, verify_wiring,
+    AwsKmsCeremonyArgs, CtlError, KeygenRole, KmsWrapCommandConfig, ServiceCertRole,
+    VerifyWiringArgs, aws_kms_ceremony, init_internal_pki, issue_service_cert, keygen,
+    seal_key_with_kms, stage_keys, verify_wiring,
 };
 use clap::{Parser, Subcommand};
 
@@ -167,6 +168,72 @@ enum Command {
         #[arg(long = "service-key")]
         service_key: Vec<PathBuf>,
     },
+    /// Copy mounted Secret files into an in-memory tmpfs directory as exact 0600 non-symlink files.
+    StageKeys {
+        /// Source directory containing mounted Kubernetes Secret files.
+        #[arg(long)]
+        src: PathBuf,
+        /// Destination directory (typically an in-memory emptyDir tmpfs mount).
+        #[arg(long)]
+        dst: PathBuf,
+        /// Require `--dst` to reside on a Linux `tmpfs`/`ramfs` mount (`/proc/self/mountinfo`).
+        #[arg(long, default_value_t = false)]
+        require_tmpfs: bool,
+        /// Permit replacing existing regular destination files (still refuses symlinks).
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Run an AWS KMS ML-DSA key ceremony, validating FQDN/Trust Anchor IDs and writing SPKI pins.
+    Ceremony {
+        /// Customer-owned public mirror FQDN baked into `--log-prefix` (never `*.elb.amazonaws.com`).
+        #[arg(long)]
+        public_mirror_fqdn: String,
+        /// CA Trust Anchor ID (`RELATIVE-OID`, e.g., `55555.1001`).
+        #[arg(long)]
+        ca_trust_anchor_id: String,
+        /// Mirror Trust Anchor ID (`RELATIVE-OID`, e.g., `55555.1002`).
+        #[arg(long)]
+        mirror_trust_anchor_id: String,
+        /// Issuance log number (`1..=5`, default `1`).
+        #[arg(long, default_value_t = 1)]
+        log_number: u16,
+        /// Explicit opt-in permitting documentation PEN `32473.*` for eval/dev only.
+        #[arg(long, default_value_t = false)]
+        allow_documentation_pen: bool,
+        /// AWS region (e.g., `us-east-1`).
+        #[arg(long)]
+        aws_region: String,
+        /// AWS KMS Key ARN/ID for `ca-cosigner` (`ML_DSA_44`).
+        #[arg(long)]
+        ca_cosigner_kms_key: String,
+        /// Optional AWS KMS Key ARN/ID for `log-operator` (`ML_DSA_87`).
+        #[arg(long)]
+        log_operator_kms_key: Option<String>,
+        /// Optional AWS KMS Key ARN/ID for `mirror-cosigner` (`ML_DSA_44`).
+        #[arg(long)]
+        mirror_cosigner_kms_key: Option<String>,
+        /// Optional explicit HTTPS KMS endpoint URL (e.g., Interface VPC Endpoint).
+        #[arg(long)]
+        kms_endpoint_url: Option<String>,
+        /// Optional custom PEM CA bundle overriding embedded Amazon Trust Services roots.
+        #[arg(long)]
+        kms_ca_bundle: Option<PathBuf>,
+        /// Optional KMS timeout in seconds (default `15`).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Allow static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars when Pod Identity is absent.
+        #[arg(long, default_value_t = false)]
+        allow_static_env_credentials: bool,
+        /// Execute a live `EXTERNAL_MU` signing + local verification self-test on every KMS key.
+        #[arg(long, default_value_t = false)]
+        verify_sign: bool,
+        /// Output directory for SPKI PEMs, raw pubkeys, and `ceremony-pins.json`.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Permit overwriting existing ceremony output files.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -320,6 +387,53 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                 service_keys: service_key,
             })?;
             to_json(&report)
+        }
+        Command::StageKeys {
+            src,
+            dst,
+            require_tmpfs,
+            force,
+        } => {
+            let out = stage_keys(&src, &dst, require_tmpfs, force)?;
+            to_json(&out)
+        }
+        Command::Ceremony {
+            public_mirror_fqdn,
+            ca_trust_anchor_id,
+            mirror_trust_anchor_id,
+            log_number,
+            allow_documentation_pen,
+            aws_region,
+            ca_cosigner_kms_key,
+            log_operator_kms_key,
+            mirror_cosigner_kms_key,
+            kms_endpoint_url,
+            kms_ca_bundle,
+            timeout_secs,
+            allow_static_env_credentials,
+            verify_sign,
+            out_dir,
+            force,
+        } => {
+            let out = aws_kms_ceremony(&AwsKmsCeremonyArgs {
+                public_mirror_fqdn,
+                ca_trust_anchor_id,
+                mirror_trust_anchor_id,
+                log_number,
+                allow_documentation_pen,
+                aws_region,
+                ca_cosigner_kms_key,
+                log_operator_kms_key,
+                mirror_cosigner_kms_key,
+                kms_endpoint_url,
+                kms_ca_bundle,
+                timeout_secs,
+                allow_static_env_credentials,
+                verify_sign,
+                out_dir,
+                force,
+            })?;
+            to_json(&out)
         }
     }
 }

@@ -39,6 +39,15 @@ use x509_cert::ext::pkix::{
 };
 use zeroize::Zeroizing;
 
+mod ceremony;
+mod stage_keys;
+
+pub use ceremony::{
+    AwsKmsCeremonyArgs, CeremonyOutput, CeremonyRolePin, aws_kms_ceremony,
+    aws_kms_ceremony_with_clients, validate_public_mirror_fqdn,
+};
+pub use stage_keys::{MAX_STAGED_FILES, MAX_STAGED_KEY_BYTES, StageKeysOutput, stage_keys};
+
 /// Maximum permitted service leaf certificate validity (90 days).
 pub const MAX_SERVICE_CERT_VALIDITY_HOURS: u32 = 90 * 24;
 const MAX_KMS_WRAP_STDOUT_BYTES: usize = 8 * 1024;
@@ -806,6 +815,19 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
     })
 }
 
+fn validate_aws_kms_pin(section: &str, pin: &str) -> Result<(), CtlError> {
+    if pin.len() != 64
+        || !pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(CtlError::Validation(format!(
+            "{section}.pinned_spki_sha256 must be 64 lowercase hex characters"
+        )));
+    }
+    Ok(())
+}
+
 fn collect_from_ca_config(
     cfg: &CaFileConfig,
     entries: &mut Vec<(String, MlDsaPublicKey, PathBuf)>,
@@ -867,6 +889,15 @@ fn collect_from_ca_config(
                 }
             }
         }
+        SignerBackend::AwsKms => {
+            if let Some(kms) = &cfg.ca_cosigner_aws_kms {
+                validate_aws_kms_pin("ca_cosigner_aws_kms", &kms.pinned_spki_sha256)?;
+            } else {
+                return Err(CtlError::Validation(
+                    "ca_cosigner_backend = aws-kms requires [ca_cosigner_aws_kms]".to_owned(),
+                ));
+            }
+        }
     }
 
     // Optional bundle signer / log operator
@@ -911,6 +942,15 @@ fn collect_from_ca_config(
                     let pub_key = load_spki_pem(spki_pem, MlDsaLevel::L87, "log-operator")?;
                     entries.push(("log-operator".to_owned(), pub_key, spki_pem.clone()));
                 }
+            }
+        }
+        Some(SignerBackend::AwsKms) => {
+            if let Some(kms) = &cfg.bundle_signer_aws_kms {
+                validate_aws_kms_pin("bundle_signer_aws_kms", &kms.pinned_spki_sha256)?;
+            } else {
+                return Err(CtlError::Validation(
+                    "bundle_signer_backend = aws-kms requires [bundle_signer_aws_kms]".to_owned(),
+                ));
             }
         }
     }

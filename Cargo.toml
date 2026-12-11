@@ -23,6 +23,7 @@ tlog_mirror = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4
 
 mtc = { path = "crates/mtc", version = "0.1.1" }
 mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.1" }
+arkavo-aws = { path = "crates/arkavo-aws", version = "0.1.1" }
 arkavo-ca-api = { path = "crates/ca-api", version = "0.1.1" }
 arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.1" }
 

@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs_guard::{check_open_file_metadata, check_parent_directory};
 use crate::hwm::HwmCommandConfig;
-use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
+use crate::hwm_dynamodb::DynamoDbHwmConfig;
+use crate::signer::{AwsKmsConfig, KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
 const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
@@ -103,7 +104,7 @@ pub struct CaFileConfig {
     pub ca_not_after: Option<u64>,
 
     // --- Signers (#21) ---
-    /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope`, default `software`).
+    /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope` | `aws-kms`, default `software`).
     #[serde(default)]
     pub ca_cosigner_backend: Option<SignerBackend>,
     /// CA cosigner software PKCS#8 PEM path (mode `0600`, ML-DSA-44).
@@ -115,8 +116,11 @@ pub struct CaFileConfig {
     /// CA cosigner envelope-sealed key configuration (when `ca_cosigner_backend = "kms-envelope"`).
     #[serde(default)]
     pub ca_cosigner_envelope: Option<KmsEnvelopeConfig>,
+    /// CA cosigner native AWS KMS ML-DSA-44 configuration (when `ca_cosigner_backend = "aws-kms"`).
+    #[serde(default)]
+    pub ca_cosigner_aws_kms: Option<AwsKmsConfig>,
 
-    /// Optional log-operator / bundle signer backend (`software` | `pkcs11` | `kms-envelope`).
+    /// Optional log-operator / bundle signer backend (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
     #[serde(default, alias = "log_operator_backend")]
     pub bundle_signer_backend: Option<SignerBackend>,
     /// Optional log-operator / bundle signer software PKCS#8 PEM path (mode `0600`, ML-DSA-87).
@@ -128,6 +132,9 @@ pub struct CaFileConfig {
     /// Optional log-operator envelope-sealed key configuration.
     #[serde(default, alias = "log_operator_envelope")]
     pub bundle_signer_envelope: Option<KmsEnvelopeConfig>,
+    /// Optional log-operator native AWS KMS ML-DSA-87 configuration.
+    #[serde(default, alias = "log_operator_aws_kms")]
+    pub bundle_signer_aws_kms: Option<AwsKmsConfig>,
 
     /// Mirror cosigner SPKI PEM (`PUBLIC KEY`, ML-DSA-44).
     #[serde(default)]
@@ -235,6 +242,9 @@ pub struct CaFileConfig {
     /// leases, or etcd transactions).
     #[serde(default)]
     pub hwm_command: Option<HwmCommandConfig>,
+    /// Optional native Amazon DynamoDB fenced CAS high-water mark store (`[hwm_dynamodb]`).
+    #[serde(default)]
+    pub hwm_dynamodb: Option<DynamoDbHwmConfig>,
 
     // --- CAA ---
     /// Issuer domain accepted in RFC 8659 CAA `issue` properties.
@@ -477,5 +487,61 @@ kms_command = "/usr/local/bin/kms-decrypt"
         ));
         std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o440)).expect("chmod");
         assert!(CaFileConfig::load_allowing_self_owned_for_tests(&exec_cfg).is_ok());
+    }
+
+    #[test]
+    fn parses_aws_kms_and_dynamodb_hwm_tables_and_rejects_unknown_fields() {
+        let pin = "a".repeat(64);
+        let toml_text = format!(
+            r#"
+ca_trust_anchor_id = "55555.1001"
+mirror_trust_anchor_id = "55555.1002"
+ca_cosigner_backend = "aws-kms"
+bundle_signer_backend = "aws-kms"
+
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{pin}"
+endpoint_url = "https://vpce-1234.kms.us-east-1.vpce.amazonaws.com"
+
+[bundle_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/op"
+pinned_spki_sha256 = "{pin}"
+
+[hwm_dynamodb]
+region = "us-east-1"
+table_name = "mtc-ca-hwm"
+endpoint_url = "https://vpce-5678.dynamodb.us-east-1.vpce.amazonaws.com"
+timeout_secs = 10
+"#
+        );
+        let cfg = CaFileConfig::from_toml_str(&toml_text).expect("parse aws toml");
+        assert_eq!(cfg.ca_cosigner_backend, Some(SignerBackend::AwsKms));
+        assert_eq!(cfg.bundle_signer_backend, Some(SignerBackend::AwsKms));
+        assert_eq!(
+            cfg.hwm_dynamodb.as_ref().expect("hwm").table_name,
+            "mtc-ca-hwm"
+        );
+        assert_eq!(
+            cfg.hwm_dynamodb
+                .as_ref()
+                .expect("hwm")
+                .endpoint_url
+                .as_deref(),
+            Some("https://vpce-5678.dynamodb.us-east-1.vpce.amazonaws.com")
+        );
+
+        let bad_toml = format!(
+            r#"
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{pin}"
+bogus_field = true
+"#
+        );
+        assert!(CaFileConfig::from_toml_str(&bad_toml).is_err());
     }
 }

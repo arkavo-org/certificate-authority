@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arkavo_ca_api::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey};
 use serde::{Deserialize, Serialize};
 
+pub use crate::signer_aws_kms::{AwsKmsConfig, AwsKmsSigner, kms_key_spec_for_level};
 pub use crate::signer_envelope::{
     CommandKmsUnwrapper, DEFAULT_PBKDF2_ITERATIONS, EnvelopeSealedSigner, FileKekUnwrapper,
     KeyUnwrapper, MAX_PBKDF2_ITERATIONS, MIN_PBKDF2_ITERATIONS, SEALED_KEY_AAD_PREFIX,
@@ -50,7 +51,7 @@ pub enum SignerError {
     Backend(&'static str),
 }
 
-/// Signer backend selection (`software` | `pkcs11` | `kms-envelope`).
+/// Signer backend selection (`software` | `pkcs11` | `kms-envelope` | `aws-kms`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SignerBackend {
@@ -64,16 +65,19 @@ pub enum SignerBackend {
     /// into zeroized CA process memory at startup for local ML-DSA signing (this is
     /// **not** remote HSM signing).
     KmsEnvelope,
+    /// Native AWS KMS ML-DSA HSM-backed remote signing ([`AwsKmsSigner`]) via `EXTERNAL_MU`.
+    AwsKms,
 }
 
 impl SignerBackend {
-    /// Parses a CLI/config signer backend name (`software`, `pkcs11`, `kms-envelope`).
+    /// Parses a CLI/config signer backend name (`software`, `pkcs11`, `kms-envelope`, `aws-kms`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "software" => Some(Self::Software),
             "pkcs11" => Some(Self::Pkcs11),
             "kms-envelope" => Some(Self::KmsEnvelope),
+            "aws-kms" => Some(Self::AwsKms),
             _ => None,
         }
     }
@@ -85,6 +89,7 @@ impl SignerBackend {
             Self::Software => "software",
             Self::Pkcs11 => "pkcs11",
             Self::KmsEnvelope => "kms-envelope",
+            Self::AwsKms => "aws-kms",
         }
     }
 }
@@ -148,6 +153,8 @@ pub enum SignerConfig {
     Pkcs11(Pkcs11Config),
     /// Envelope-sealed key unwrapped into zeroized memory on startup.
     KmsEnvelope(KmsEnvelopeConfig),
+    /// Native AWS KMS ML-DSA remote signer (`EXTERNAL_MU`).
+    AwsKms(AwsKmsConfig),
 }
 
 /// Constructs a role-bound [`Signer`] from [`SignerConfig`] without leaking key material.
@@ -207,6 +214,9 @@ pub fn open_signer(
                 return Ok(Arc::new(signer) as Arc<dyn Signer>);
             }
             Err(SignerError::Backend("unconfigured kms-envelope unwrapper"))
+        }
+        SignerConfig::AwsKms(cfg) => {
+            Ok(Arc::new(AwsKmsSigner::open(role, cfg)?) as Arc<dyn Signer>)
         }
     }
 }
