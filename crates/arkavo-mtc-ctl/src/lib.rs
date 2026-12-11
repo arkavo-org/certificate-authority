@@ -46,7 +46,10 @@ pub use ceremony::{
     AwsKmsCeremonyArgs, CeremonyOutput, CeremonyRolePin, aws_kms_ceremony,
     aws_kms_ceremony_with_clients, validate_public_mirror_fqdn,
 };
-pub use stage_keys::{MAX_STAGED_FILES, MAX_STAGED_KEY_BYTES, StageKeysOutput, stage_keys};
+pub use stage_keys::{
+    MAX_ENV_JSON_BYTES, MAX_STAGED_FILES, MAX_STAGED_KEY_BYTES, StageKeysOutput, stage_keys,
+    stage_keys_from_env_json, stage_keys_from_json_str,
+};
 
 /// Maximum permitted service leaf certificate validity (90 days).
 pub const MAX_SERVICE_CERT_VALIDITY_HOURS: u32 = 90 * 24;
