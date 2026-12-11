@@ -13,152 +13,15 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust 1.100
-        run: rustup toolchain install 1.100 --profile minimal
-
-      - name: Run test suite before release build
-        run: |
-          cargo +1.100 test --workspace --exclude mtc-testbed --locked
-          cargo +1.100 test -p arkavo-ca --features pkcs11 --locked
-
-      - name: Build reproducible release binaries
-        env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src -C symbol-mangling-version=v0"
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && ! "${GITHUB_REF_NAME}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "error: release tag '${GITHUB_REF_NAME}' must match MAJOR.MINOR.PATCH[-prerelease] (no 'v' prefix)" >&2
-            exit 1
-          fi
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export SOURCE_DATE_EPOCH
-          SAFE_REF="${GITHUB_REF_NAME//\//-}"
-          cargo +1.100 build --release --locked --target "${{ matrix.target }}" \
-            -p arkavo-ca --features pkcs11 --bin arkavo-ca
-          cargo +1.100 build --release --locked --target "${{ matrix.target }}" \
-            -p arkavo-mtc-ctl --bin arkavo-mtc-ctl
-
-          mkdir -p dist/stage
-          cp "target/${{ matrix.target }}/release/arkavo-ca" dist/stage/arkavo-ca
-          cp "target/${{ matrix.target }}/release/arkavo-mtc-ctl" dist/stage/arkavo-mtc-ctl
-          chmod 0755 dist/stage/arkavo-ca dist/stage/arkavo-mtc-ctl
-
-          ARCHIVE="arkavo-ca-${SAFE_REF}-${{ matrix.target }}.tar.gz"
-          tar --sort=name \
-              --mtime="@${SOURCE_DATE_EPOCH}" \
-              --owner=0 --group=0 --numeric-owner \
-              -cf - -C dist/stage arkavo-ca arkavo-mtc-ctl \
-              | gzip -n -9 > "dist/${ARCHIVE}"
-
-          cp dist/stage/arkavo-ca "dist/arkavo-ca-${{ matrix.target }}"
-          cp dist/stage/arkavo-mtc-ctl "dist/arkavo-mtc-ctl-${{ matrix.target }}"
-          rm -rf dist/stage
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-
-  sbom-and-sign:
-    name: SBOM, Checksums, Cosign & Publish
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
+  release:
+    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@eb3b25a513a69442a8fc24e1de5facc030137d83
+    with:
+      release_name: arkavo-ca
+      workspace_dir: "."
+      binaries_spec: "arkavo-ca:arkavo-ca:pkcs11,arkavo-mtc-ctl:arkavo-mtc-ctl:"
+      test_profile: ca-pkcs11
     permissions:
       contents: write
       id-token: write
       attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Sanitize ref name for filenames
-        run: echo "SAFE_REF=${GITHUB_REF_NAME//\//-}" >> "${GITHUB_ENV}"
-
-      - name: Generate CycloneDX and SPDX SBOMs
-        uses: anchore/sbom-action@78fc58e266e87a38d4194b2137a3d4e9bcaf7ca1 # v0.17.10
-        with:
-          path: .
-          format: cyclonedx-json
-          output-file: dist/arkavo-ca-${{ env.SAFE_REF }}.cdx.json
-          upload-artifact: false
-
-      - name: Generate SPDX JSON SBOM
-        uses: anchore/sbom-action@78fc58e266e87a38d4194b2137a3d4e9bcaf7ca1 # v0.17.10
-        with:
-          path: .
-          format: spdx-json
-          output-file: dist/arkavo-ca-${{ env.SAFE_REF }}.spdx.json
-          upload-artifact: false
-
-      - name: Compute SHA256SUMS
-        working-directory: dist
-        run: |
-          LC_ALL=C sha256sum \
-            arkavo-ca-*.tar.gz \
-            arkavo-ca-*-unknown-linux-gnu \
-            arkavo-mtc-ctl-*-unknown-linux-gnu \
-            *.cdx.json \
-            *.spdx.json \
-            > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
-
-      - name: Sign release artifacts and SHA256SUMS with Cosign (keyless OIDC)
-        working-directory: dist
-        run: |
-          for file in SHA256SUMS arkavo-ca-*.tar.gz *.cdx.json *.spdx.json; do
-            cosign sign-blob --yes \
-              --bundle "${file}.sigstore.json" \
-              "${file}"
-          done
-
-      - name: Generate SLSA build provenance attestations
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
-        with:
-          subject-path: |
-            dist/SHA256SUMS
-            dist/arkavo-ca-*.tar.gz
-            dist/arkavo-ca-*-unknown-linux-gnu
-            dist/arkavo-mtc-ctl-*-unknown-linux-gnu
-
-      - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "arkavo-ca ${GITHUB_REF_NAME}" \
-            --generate-notes
