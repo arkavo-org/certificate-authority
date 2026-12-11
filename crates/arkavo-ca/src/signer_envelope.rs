@@ -941,11 +941,14 @@ mod tests {
                 .is_err(),
             "strict default must reject self-owned KMS helper even at 0500"
         );
-        // A real root-owned system binary (/bin/echo) passes strict production file guard.
-        if Path::new("/bin/echo").is_file() {
+        // A real root-owned system binary (canonicalized in case the distro symlinks
+        // `/bin/echo` to `coreutils` or merges `/bin -> usr/bin`) passes strict file guard.
+        if let Ok(real_bin) = std::fs::canonicalize("/bin/echo") {
+            let res = crate::fs_guard::check_hardened_file(&real_bin, true);
             assert!(
-                crate::fs_guard::check_hardened_file(Path::new("/bin/echo"), true).is_ok(),
-                "root-owned /bin/echo should satisfy strict production file guard"
+                res.is_ok(),
+                "root-owned {} should satisfy strict production file guard, got: {res:?}",
+                real_bin.display()
             );
         }
         let link_script = dir.path().join("env-link.sh");

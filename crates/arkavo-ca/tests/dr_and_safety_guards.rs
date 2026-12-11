@@ -2414,14 +2414,14 @@ fn strict_fs_guard_rejects_self_owned_and_group_writable_parents() {
         FileGuardError::ParentGroupOrWorldWritable
     ));
 
-    // Root-owned system binary passes strict production policy cleanly
-    // (including merged-/usr hosts where `/bin` is a root-owned symlink to `usr/bin`)!
+    // Root-owned system binary (canonicalized in case the distro symlinks `/bin/echo`
+    // to `coreutils`) passes strict production policy cleanly!
+    let real_bin = std::fs::canonicalize("/bin/echo").expect("canonicalize /bin/echo");
+    let res = check_hardened_file_with_policy(&real_bin, FileGuardPolicy::strict_executable());
     assert!(
-        check_hardened_file_with_policy(
-            Path::new("/bin/echo"),
-            FileGuardPolicy::strict_executable()
-        )
-        .is_ok()
+        res.is_ok(),
+        "root-owned {} should satisfy strict policy, got: {res:?}",
+        real_bin.display()
     );
 
     // Self-owned symlink pointing to `/usr/bin` MUST still be rejected under strict policy!
