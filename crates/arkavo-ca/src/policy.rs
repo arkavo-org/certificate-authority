@@ -41,7 +41,7 @@ use crate::caa::{CaaVerdict, CaaVerdicts};
 use crate::hwm::HighWaterMarkStore;
 use crate::identity::CaIdentity;
 use crate::log::{AllocatedLandmark, Checkpoint, IssuanceLog, LandmarkInclusion, LogError};
-use crate::mirror::MirrorCheckpoint;
+use crate::mirror::{MirrorCheckpoint, MirrorStartupCheck};
 use crate::signer::Signer;
 use crate::store::{NewIssuance, Store};
 use mtc::{
@@ -351,6 +351,18 @@ struct Decision {
     not_after: u64,
 }
 
+struct PreparedRecoveredRow {
+    issuance_id: String,
+    request_id: String,
+    digest_bytes: [u8; 32],
+    serial: String,
+    log_number: i64,
+    log_index: i64,
+    identifiers_json: String,
+    not_before: i64,
+    not_after: i64,
+}
+
 impl Issuer {
     /// Opens the log (with default documentation-PEN test identity) and SQLite index
     /// (WAL, mode `0600`).
@@ -397,8 +409,78 @@ impl Issuer {
         identity: CaIdentity,
         hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
     ) -> Result<Self, IssueError> {
-        let log = IssuanceLog::open_with_identity_and_hwm(log_dir, signer, identity, hwm_store)?;
-        Self::finish_open(log, signer, db_path)
+        Self::open_with_identity_and_startup(
+            log_dir, signer, db_path, identity, hwm_store, false, None,
+        )
+    }
+
+    /// Two-phase startup open: opens and verifies local log + SQLite, runs
+    /// read-only HWM preflight and startup mirror reconciliation BEFORE
+    /// acquiring the external HWM fence, and only then claims the fencing
+    /// lease. A stale standby or misconfigured startup therefore never fences
+    /// out a healthy active primary.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if local state, HWM preflight, mirror reconciliation, or
+    /// fencing acquisition fails.
+    pub fn open_with_identity_and_startup(
+        log_dir: &Path,
+        signer: &dyn Signer,
+        db_path: &Path,
+        identity: CaIdentity,
+        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+        allow_hwm_bootstrap: bool,
+        mirror_check: Option<&MirrorStartupCheck>,
+    ) -> Result<Self, IssueError> {
+        let log = IssuanceLog::open_local_unattached(log_dir, signer, identity)?;
+        let mut issuer = Self::finish_open(log, signer, db_path)?;
+
+        // Phase 1: read-only HWM preflight and mirror reconciliation (no fence claimed).
+        let preflight_hwm = if let Some(store) = hwm_store.as_deref() {
+            issuer.log.preflight_hwm_read(store, allow_hwm_bootstrap)?
+        } else {
+            None
+        };
+        match mirror_check {
+            Some(MirrorStartupCheck::Verified(mirror_cp)) => {
+                issuer.verify_against_mirror_checkpoint(mirror_cp)?;
+                if let Some(hwm) = preflight_hwm.as_ref()
+                    && hwm.size == mirror_cp.size
+                    && hwm.root != mirror_cp.hash.0
+                {
+                    return Err(LogError::RollbackDetected(
+                        "external high-water mark diverges from mirror checkpoint",
+                    )
+                    .into());
+                }
+            }
+            Some(MirrorStartupCheck::NoCheckpointPublished) => {
+                issuer.verify_mirror_monitor_empty()?;
+                if preflight_hwm.as_ref().is_some_and(|hwm| hwm.size > 0) {
+                    return Err(LogError::RollbackDetected(
+                        "mirror monitor returned 404 Not Found but external high-water mark is non-zero",
+                    )
+                    .into());
+                }
+            }
+            None => {}
+        }
+
+        // Phase 2: acquire the fencing token and re-verify against the leased HWM.
+        if let Some(store) = hwm_store {
+            issuer.log.attach_fenced_hwm(store, allow_hwm_bootstrap)?;
+            match mirror_check {
+                Some(MirrorStartupCheck::Verified(mirror_cp)) => {
+                    issuer.verify_against_mirror_checkpoint(mirror_cp)?;
+                }
+                Some(MirrorStartupCheck::NoCheckpointPublished) => {
+                    issuer.verify_mirror_monitor_empty()?;
+                }
+                None => {}
+            }
+        }
+        Ok(issuer)
     }
 
     fn finish_open(
@@ -485,11 +567,11 @@ impl Issuer {
     /// Explicitly recovers a stale local log and SQLite index up to a verified
     /// `mirror_checkpoint` using verified entry bytes fetched from mirror tiles.
     ///
-    /// Fails closed if:
-    /// - `hwm_store` shows any CA-signed checkpoint beyond `mirror_checkpoint.size`
-    ///   (tail completeness cannot be proven; escalate `--log-number` instead),
-    /// - any missing entry fails canonical decoding or Merkle root verification,
-    /// - existing local prefix rows diverge from the log.
+    /// Requires a pre-existing non-zero external [`HighWaterMarkStore`] record
+    /// proving no CA checkpoint exists beyond `mirror_checkpoint.size`. Every
+    /// missing entry, SQLite row field, and the rebuilt Merkle root (at both
+    /// `mirror_checkpoint.size` and `hwm.size`) are fully validated in memory
+    /// BEFORE claiming the fencing lease or mutating any disk/SQLite state.
     ///
     /// # Errors
     ///
@@ -499,42 +581,51 @@ impl Issuer {
         signer: &dyn Signer,
         db_path: &Path,
         identity: CaIdentity,
-        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+        hwm_store: Arc<dyn HighWaterMarkStore>,
         mirror_checkpoint: &MirrorCheckpoint,
         missing_entries: &[Vec<u8>],
     ) -> Result<Self, IssueError> {
-        let log = IssuanceLog::open_for_tail_recovery(
-            log_dir,
-            signer,
-            identity,
-            hwm_store,
+        // Phase 1: open local state and validate HWM + entries strictly in memory
+        // without acquiring the fencing lease or writing any bytes to disk.
+        let log = IssuanceLog::open_local_unattached(log_dir, signer, identity)?;
+        let mut issuer = Self::finish_open(log, signer, db_path)?;
+        let preflight_hwm = issuer.log.preflight_tail_recovery(
+            hwm_store.as_ref(),
             mirror_checkpoint.size,
             mirror_checkpoint.hash,
         )?;
-        let mut issuer = Self::finish_open(log, signer, db_path)?;
         let start_size = issuer.log.size();
         if mirror_checkpoint.size <= start_size {
             issuer.verify_against_mirror_checkpoint(mirror_checkpoint)?;
+            issuer.log.attach_fenced_hwm_for_tail_recovery(
+                hwm_store,
+                &preflight_hwm,
+                mirror_checkpoint.size,
+                mirror_checkpoint.hash,
+            )?;
             return Ok(issuer);
         }
-        issuer.log.adopt_recovered_mirror_tail(
+
+        let decoded_entries = issuer.log.verify_recovered_tail_in_memory(
             signer,
             missing_entries,
             mirror_checkpoint.size,
             mirror_checkpoint.hash,
             &mirror_checkpoint.ca_note,
+            &preflight_hwm,
         )?;
+
         let log_number = issuer.log.identity().log_number();
         let ca_id = issuer.log.identity().ca_trust_anchor_id().clone();
-        for (offset, raw) in missing_entries.iter().enumerate() {
+        let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
+        let mut prepared = Vec::with_capacity(decoded_entries.len());
+        for (offset, (raw, decoded)) in missing_entries.iter().zip(&decoded_entries).enumerate() {
             let index = start_size
                 .checked_add(offset as u64)
                 .ok_or(IssueError::Encoding)?;
-            let decoded = MtcLogEntry::decode(raw).map_err(|_| LogError::Diverged)?;
-            let MtcLogEntryBody::Tbs(tbs) = decoded.body else {
+            let MtcLogEntryBody::Tbs(tbs) = &decoded.body else {
                 return Err(LogError::Diverged.into());
             };
-            let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
             if tbs.issuer != issuer_dn {
                 return Err(LogError::Diverged.into());
             }
@@ -567,6 +658,8 @@ impl Issuer {
             let identifiers_json =
                 serde_json::to_string(&identifiers).map_err(|_| IssueError::Encoding)?;
             let entry_digest = digest(&SHA256, raw);
+            let mut digest_bytes = [0u8; 32];
+            digest_bytes.copy_from_slice(entry_digest.as_ref());
             let serial =
                 format_serial(mtc::pack_serial(log_number, index).map_err(|_| LogError::Serial)?);
             let issuance_id = format!("recovered-{log_number}-{index}");
@@ -574,26 +667,56 @@ impl Issuer {
             let log_index_i64 = i64::try_from(index).map_err(|_| IssueError::Encoding)?;
             let not_before_i64 = i64::try_from(not_before).map_err(|_| IssueError::Encoding)?;
             let not_after_i64 = i64::try_from(not_after).map_err(|_| IssueError::Encoding)?;
-            issuer.store.insert_recovered(&NewIssuance {
-                issuance_id: &issuance_id,
-                client_kid: RECOVERED_CLIENT_KID,
-                request_id: &request_id,
-                body_sha256: entry_digest.as_ref(),
-                profile: Profile::MtcTlsServer.as_str(),
-                serial: &serial,
+            prepared.push(PreparedRecoveredRow {
+                issuance_id,
+                request_id,
+                digest_bytes,
+                serial,
                 log_number: i64::from(log_number),
                 log_index: log_index_i64,
-                csr_der: &[],
-                identifiers_json: &identifiers_json,
+                identifiers_json,
                 not_before: not_before_i64,
                 not_after: not_after_i64,
-                created_at: not_before_i64,
-                entry_sha256: entry_digest.as_ref(),
-            })?;
+            });
         }
+
+        // Phase 2: claim the fencing lease, commit the verified log tail, and
+        // insert all recovered SQLite rows + mirror_state in ONE transaction.
+        issuer.log.attach_fenced_hwm_for_tail_recovery(
+            hwm_store,
+            &preflight_hwm,
+            mirror_checkpoint.size,
+            mirror_checkpoint.hash,
+        )?;
+        issuer.log.adopt_recovered_mirror_tail(
+            signer,
+            missing_entries,
+            mirror_checkpoint.size,
+            mirror_checkpoint.hash,
+            &mirror_checkpoint.ca_note,
+        )?;
+        let rows: Vec<NewIssuance<'_>> = prepared
+            .iter()
+            .map(|row| NewIssuance {
+                issuance_id: &row.issuance_id,
+                client_kid: RECOVERED_CLIENT_KID,
+                request_id: &row.request_id,
+                body_sha256: &row.digest_bytes,
+                profile: Profile::MtcTlsServer.as_str(),
+                serial: &row.serial,
+                log_number: row.log_number,
+                log_index: row.log_index,
+                csr_der: &[],
+                identifiers_json: &row.identifiers_json,
+                not_before: row.not_before,
+                not_after: row.not_after,
+                created_at: row.not_before,
+                entry_sha256: &row.digest_bytes,
+            })
+            .collect();
         issuer
             .store
-            .record_mirror_cosigned_size(mirror_checkpoint.size)?;
+            .insert_recovered_batch(&rows, mirror_checkpoint.size)?;
         Ok(issuer)
     }
 

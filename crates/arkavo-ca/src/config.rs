@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_guard::check_open_file_metadata;
+use crate::fs_guard::{check_open_file_metadata, check_parent_directory};
 use crate::hwm::HwmCommandConfig;
 use crate::signer::{KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
@@ -235,6 +235,11 @@ pub struct CaFileConfig {
     /// leases, or etcd transactions).
     #[serde(default)]
     pub hwm_command: Option<HwmCommandConfig>,
+    /// Explicit one-time opt-in allowing a brand-new (absent) external high-water mark
+    /// store to be bootstrapped from an existing local log that already has a signed
+    /// checkpoint. Never enable this during DR restores!
+    #[serde(default)]
+    pub allow_hwm_bootstrap: Option<bool>,
 
     // --- CAA ---
     /// Issuer domain accepted in RFC 8659 CAA `issue` properties.
@@ -265,6 +270,18 @@ impl CaFileConfig {
     /// Fails if the file cannot be read, has unsafe permissions, exceeds
     /// [`MAX_CONFIG_FILE_BYTES`], or fails strict TOML deserialization.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_inner(path, false)
+    }
+
+    /// Reads and parses a TOML config file while permitting files owned by the
+    /// current non-root user (still refusing `mode & 0o222 != 0` and symlinks).
+    /// Intended strictly for non-root test harnesses.
+    #[doc(hidden)]
+    pub fn load_allowing_self_owned_for_tests(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_inner(path, true)
+    }
+
+    fn load_inner(path: &Path, allow_self_owned: bool) -> Result<Self, ConfigError> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -280,7 +297,7 @@ impl CaFileConfig {
             path: path.display().to_string(),
             source,
         })?;
-        check_open_file_metadata(&meta, false, false)
+        check_open_file_metadata(&meta, false, false, true)
             .map_err(|err| ConfigError::Permissions(err.message()))?;
         if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
             return Err(ConfigError::TooLarge);
@@ -305,10 +322,13 @@ impl CaFileConfig {
         })?;
         let parsed = Self::from_toml_str(&text)?;
         // When external command execution (`kms_command` or `hwm_command`) is configured,
-        // additionally refuse config files writable by the unprivileged CA user so a
-        // compromised CA process cannot rewrite command paths/arguments before restart.
+        // additionally refuse config files and parent directories owned by or writable by
+        // the unprivileged CA user so a compromised CA process cannot `chmod u+w` or
+        // rename-replace the config file before restart.
         if parsed.uses_external_commands() {
-            check_open_file_metadata(&meta, false, true)
+            check_parent_directory(path, true, allow_self_owned)
+                .map_err(|err| ConfigError::Permissions(err.message()))?;
+            check_open_file_metadata(&meta, false, true, allow_self_owned)
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
         }
         Ok(parsed)
@@ -431,8 +451,9 @@ extra_unknown = 123
         symlink(&ok_cfg, &link_cfg).expect("symlink");
         assert!(CaFileConfig::load(&link_cfg).is_err());
 
-        // 3. Group-writable and owner-writable (unprivileged user) config with kms_command
-        //    are refused (#25); read-only 0440 is accepted.
+        // 3. Config with kms_command: strict load refuses self-owned (even 0440) because
+        //    the owner could chmod u+w or rename in its own dir; test-mode load refuses
+        //    0660/0640 and accepts 0440.
         let exec_cfg = dir.path().join("exec.toml");
         std::fs::write(
             &exec_cfg,
@@ -443,17 +464,23 @@ kms_command = "/usr/local/bin/kms-decrypt"
 "#,
         )
         .expect("write");
-        std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o660)).expect("chmod");
-        assert!(matches!(
-            CaFileConfig::load(&exec_cfg),
-            Err(ConfigError::Permissions(_))
-        ));
+        for bad_mode in [0o660, 0o640, 0o440] {
+            std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(bad_mode))
+                .expect("chmod");
+            assert!(
+                matches!(
+                    CaFileConfig::load(&exec_cfg),
+                    Err(ConfigError::Permissions(_))
+                ),
+                "strict load must refuse self-owned exec config at mode {bad_mode:04o}"
+            );
+        }
         std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o640)).expect("chmod");
         assert!(matches!(
-            CaFileConfig::load(&exec_cfg),
+            CaFileConfig::load_allowing_self_owned_for_tests(&exec_cfg),
             Err(ConfigError::Permissions(_))
         ));
         std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o440)).expect("chmod");
-        assert!(CaFileConfig::load(&exec_cfg).is_ok());
+        assert!(CaFileConfig::load_allowing_self_owned_for_tests(&exec_cfg).is_ok());
     }
 }

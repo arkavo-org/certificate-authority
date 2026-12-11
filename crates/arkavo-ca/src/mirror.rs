@@ -135,7 +135,12 @@ struct CosignedHalf {
 
 enum IssuerAccess<'a> {
     Direct(&'a mut Issuer),
-    Locked(&'a tokio::sync::Mutex<Issuer>),
+    Locked(&'a Arc<tokio::sync::Mutex<Issuer>>),
+}
+
+enum CosignerAccess<'a> {
+    Borrowed(&'a dyn Signer),
+    Shared(Arc<dyn Signer>),
 }
 
 impl IssuerAccess<'_> {
@@ -145,6 +150,21 @@ impl IssuerAccess<'_> {
             Self::Locked(mutex) => {
                 let mut guard = mutex.lock().await;
                 f(&mut guard)
+            }
+        }
+    }
+
+    async fn with_blocking<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce(&mut Issuer) -> T + Send + 'static,
+    ) -> Result<T, MirrorError> {
+        match self {
+            Self::Direct(issuer) => Ok(f(issuer)),
+            Self::Locked(mutex) => {
+                let mut guard = Arc::clone(mutex).lock_owned().await;
+                tokio::task::spawn_blocking(move || f(&mut guard))
+                    .await
+                    .map_err(|_| protocol("blocking issuer task failed"))
             }
         }
     }
@@ -578,7 +598,7 @@ pub async fn recover_tail_from_mirror(
     signer: &dyn Signer,
     db_path: &std::path::Path,
     identity: CaIdentity,
-    hwm_store: Option<Arc<dyn crate::hwm::HighWaterMarkStore>>,
+    hwm_store: Arc<dyn crate::hwm::HighWaterMarkStore>,
     client: &MirrorClient,
     mirror_public: &MlDsaPublicKey,
 ) -> Result<Issuer, MirrorError> {
@@ -586,20 +606,20 @@ pub async fn recover_tail_from_mirror(
         .fetch_checkpoint(&identity, signer.public_key(), mirror_public)
         .await?
     else {
-        let issuer =
-            Issuer::open_with_identity_and_hwm(log_dir, signer, db_path, identity, hwm_store)?;
-        issuer.verify_mirror_monitor_empty()?;
-        return Ok(issuer);
-    };
-    let local_size = {
-        let log = IssuanceLog::open_for_tail_recovery(
+        return Ok(Issuer::open_with_identity_and_startup(
             log_dir,
             signer,
-            identity.clone(),
-            hwm_store.clone(),
-            mirror_cp.size,
-            mirror_cp.hash,
-        )?;
+            db_path,
+            identity,
+            Some(hwm_store),
+            false,
+            Some(&MirrorStartupCheck::NoCheckpointPublished),
+        )?);
+    };
+    // Read-only preflight before fetching tiles (never acquires the fence early).
+    let local_size = {
+        let log = IssuanceLog::open_local_unattached(log_dir, signer, identity.clone())?;
+        let _ = log.preflight_tail_recovery(hwm_store.as_ref(), mirror_cp.size, mirror_cp.hash)?;
         log.size()
     };
     let missing_entries = if local_size < mirror_cp.size {
@@ -640,7 +660,7 @@ pub async fn publish(
     let client = MirrorClient::new(mirror_url, mirror_root)?;
     publish_inner(
         IssuerAccess::Direct(issuer),
-        cosigner,
+        CosignerAccess::Borrowed(cosigner),
         mirror_public,
         &client,
     )
@@ -648,14 +668,15 @@ pub async fn publish(
 }
 
 /// Runs one mirror handshake against a shared `Mutex<Issuer>`, releasing the
-/// lock before every HTTP call so mirror latency never stalls CA handlers.
+/// lock before every HTTP call and offloading blocking HWM/checkpoint I/O onto
+/// Tokio's blocking thread pool so mirror or HWM latency never stalls CA handlers.
 ///
 /// # Errors
 ///
 /// See [`publish`].
 pub(crate) async fn publish_locked(
-    issuer: &tokio::sync::Mutex<Issuer>,
-    cosigner: &dyn Signer,
+    issuer: &Arc<tokio::sync::Mutex<Issuer>>,
+    cosigner: Arc<dyn Signer>,
     mirror_public: &MlDsaPublicKey,
     mirror_url: &str,
     mirror_root: Option<&str>,
@@ -666,49 +687,69 @@ pub(crate) async fn publish_locked(
 
 /// Same as [`publish_locked`], reusing a pre-built [`MirrorClient`] across ticks.
 pub(crate) async fn publish_locked_with_client(
-    issuer: &tokio::sync::Mutex<Issuer>,
-    cosigner: &dyn Signer,
+    issuer: &Arc<tokio::sync::Mutex<Issuer>>,
+    cosigner: Arc<dyn Signer>,
     mirror_public: &MlDsaPublicKey,
     client: &MirrorClient,
 ) -> Result<(), MirrorError> {
     publish_inner(
         IssuerAccess::Locked(issuer),
-        cosigner,
+        CosignerAccess::Shared(cosigner),
         mirror_public,
         client,
     )
     .await
 }
 
+type PublishSnapshot = Option<(
+    CaIdentity,
+    crate::Checkpoint,
+    Vec<(IssuanceRecord, Inclusion, Vec<u8>)>,
+)>;
+
+fn checkpoint_snapshot(
+    issuer: &mut Issuer,
+    cosigner: &dyn Signer,
+) -> Result<PublishSnapshot, MirrorError> {
+    let identity = issuer.identity().clone();
+    let checkpoint = match issuer.checkpoint(cosigner) {
+        Ok(checkpoint) => checkpoint,
+        Err(IssueError::Log(LogError::Refused)) if issuer.log().size() == 0 => {
+            return Ok(None);
+        }
+        Err(err) => return Err(MirrorError::from(err)),
+    };
+    let logged = issuer.list_logged()?;
+    if checkpoint.inclusions.is_empty() && logged.is_empty() {
+        return Ok(None);
+    }
+    let mut items = Vec::with_capacity(logged.len());
+    for row in logged {
+        let inclusion = issuer.log().inclusion(row.index)?;
+        let entry_bytes = issuer.log().entry(row.index)?;
+        items.push((row, inclusion, entry_bytes));
+    }
+    Ok(Some((identity, checkpoint, items)))
+}
+
 async fn publish_inner(
     mut issuer: IssuerAccess<'_>,
-    cosigner: &dyn Signer,
+    cosigner: CosignerAccess<'_>,
     mirror_public: &MlDsaPublicKey,
     mirror_client: &MirrorClient,
 ) -> Result<(), MirrorError> {
-    let snapshot = issuer
-        .with(|issuer| {
-            let identity = issuer.identity().clone();
-            let checkpoint = match issuer.checkpoint(cosigner) {
-                Ok(checkpoint) => checkpoint,
-                Err(IssueError::Log(LogError::Refused)) if issuer.log().size() == 0 => {
-                    return Ok(None);
-                }
-                Err(err) => return Err(MirrorError::from(err)),
-            };
-            let logged = issuer.list_logged()?;
-            if checkpoint.inclusions.is_empty() && logged.is_empty() {
-                return Ok(None);
-            }
-            let mut items = Vec::with_capacity(logged.len());
-            for row in logged {
-                let inclusion = issuer.log().inclusion(row.index)?;
-                let entry_bytes = issuer.log().entry(row.index)?;
-                items.push((row, inclusion, entry_bytes));
-            }
-            Ok(Some((identity, checkpoint, items)))
-        })
-        .await?;
+    let snapshot = match cosigner {
+        CosignerAccess::Borrowed(signer) => {
+            issuer
+                .with(|issuer| checkpoint_snapshot(issuer, signer))
+                .await?
+        }
+        CosignerAccess::Shared(signer) => {
+            issuer
+                .with_blocking(move |issuer| checkpoint_snapshot(issuer, signer.as_ref()))
+                .await??
+        }
+    };
     let Some((identity, checkpoint, items)) = snapshot else {
         return Ok(());
     };

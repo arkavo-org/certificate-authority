@@ -1,23 +1,28 @@
 //! External fenced high-water mark store for CA equivocation prevention.
 //!
 //! Block-storage snapshots (EBS, Azure Managed Disk, GCP PD, SAN) are
-//! asynchronous relative to the last CA-signed checkpoint. Restoring a snapshot
-//! whose local log size is shorter than the last CA-signed checkpoint would
-//! allow the CA to emit a second, conflicting Merkle root at an already-signed
-//! tree size—an unrecoverable PKI compromise.
+//! asynchronous relative to the last CA-signed checkpoint and landmark
+//! allocation. Restoring a snapshot whose local log size or landmark sequence
+//! is behind the last signed checkpoint or landmark would allow the CA or log
+//! operator to emit conflicting Merkle roots or conflicting landmark documents
+//! at already-committed indices—an unrecoverable PKI compromise.
 //!
 //! [`HighWaterMarkStore`] provides a pluggable fenced compare-and-set (CAS)
 //! barrier stored *outside* the CA's block-storage volume:
-//! - On startup, [`HighWaterMarkStore::acquire_fence`] atomically advances the
-//!   fencing token (fencing out any prior writer) and returns the authoritative
-//!   `(log_origin, log_number, size, root)` high-water mark.
+//! - On startup, callers first `read()` to validate local + mirror state
+//!   without disturbing a healthy primary, and only then call `acquire_fence()`
+//!   to atomically advance the fencing token and re-verify.
 //! - Before signing any checkpoint or subtree, the CA calls
 //!   [`HighWaterMarkStore::advance`] under its fencing token; if CAS or fencing
 //!   fails, the CA fails closed and refuses to sign.
+//! - Before persisting or signing any new landmark, the CA calls
+//!   [`HighWaterMarkStore::advance_landmark`] under its fencing token; if CAS
+//!   or fencing fails, it refuses to allocate or sign the landmark.
 //!
 //! Built-in implementations:
-//! - [`FileHighWaterMarkStore`]: external `0600` JSON file + exclusive advisory
-//!   lock for dev/test and independent-mount setups.
+//! - [`FileHighWaterMarkStore`]: external `0600` JSON file + bounded advisory
+//!   lock for dev/test and independent-mount setups. Never creates missing
+//!   parent directories (fails closed if the external volume is unmounted).
 //! - [`CommandHighWaterMarkStore`]: hardened external CAS helper binary adapter
 //!   suitable for DynamoDB conditional writes, GCS object generation
 //!   preconditions, Azure Blob leases, or etcd transactions.
@@ -26,7 +31,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,11 +42,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use crate::fs_guard::check_hardened_file;
+use crate::fs_guard::{FileGuardPolicy, check_hardened_file_with_policy};
 use crate::tiles;
 
 /// Default timeout for external HWM CAS helper commands.
 pub const DEFAULT_HWM_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum wait time when acquiring the local HWM advisory lock file.
+pub const DEFAULT_HWM_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HWM_FILE_BYTES: usize = 16 * 1024;
 const MAX_HWM_STDOUT_BYTES: u64 = 16 * 1024;
 const HWM_SCHEMA_VERSION: u32 = 1;
@@ -55,7 +62,7 @@ pub enum HwmError {
     /// Compare-and-set version/state mismatch.
     #[error("high-water mark compare-and-set conflict")]
     Conflict,
-    /// Attempted rollback (smaller tree size or conflicting root at the same size).
+    /// Attempted rollback (smaller tree size, conflicting root, or landmark regression).
     #[error("high-water mark rollback or equivocation detected")]
     Rollback,
     /// Stored state did not match the expected `(log_origin, log_number)` or schema.
@@ -77,6 +84,10 @@ pub struct HighWaterMark {
     pub size: u64,
     /// SHA-256 Merkle root hash at `size` (all zeroes when `size == 0`).
     pub root: [u8; 32],
+    /// Highest landmark number ever authorized for allocation/publication (`0` when none).
+    pub landmark_number: u64,
+    /// Tree size bound to `landmark_number` (`0` when `landmark_number == 0`).
+    pub landmark_tree_size: u64,
     /// Monotonically increasing fencing epoch held by the active writer.
     pub fencing_token: u64,
     /// Monotonically increasing compare-and-set version.
@@ -84,7 +95,7 @@ pub struct HighWaterMark {
 }
 
 impl HighWaterMark {
-    /// Initial empty high-water mark before any checkpoint has been signed.
+    /// Initial empty high-water mark before any checkpoint or landmark has been signed.
     #[must_use]
     pub fn initial(log_origin: impl Into<String>, log_number: u16) -> Self {
         Self {
@@ -92,6 +103,8 @@ impl HighWaterMark {
             log_number,
             size: 0,
             root: [0u8; 32],
+            landmark_number: 0,
+            landmark_tree_size: 0,
             fencing_token: 0,
             version: 0,
         }
@@ -100,10 +113,10 @@ impl HighWaterMark {
 
 /// Pluggable external high-water mark store with fenced compare-and-set semantics.
 ///
-/// Implementations must ensure that `acquire_fence` and `advance` execute
-/// atomically (for example via DynamoDB conditional `PutItem`/`UpdateItem`,
-/// GCS `ifGenerationMatch`, Azure Blob lease + `If-Match` ETag, or etcd
-/// compare-and-swap transactions).
+/// Implementations must ensure that `acquire_fence`, `advance`, and
+/// `advance_landmark` execute atomically (for example via DynamoDB conditional
+/// `PutItem`/`UpdateItem`, GCS `ifGenerationMatch`, Azure Blob lease +
+/// `If-Match` ETag, or etcd compare-and-swap transactions).
 pub trait HighWaterMarkStore: Send + Sync {
     /// Reads the current high-water mark for `(log_origin, log_number)` without
     /// modifying the fencing token. Returns `Ok(None)` if no record exists yet.
@@ -123,12 +136,12 @@ pub trait HighWaterMarkStore: Send + Sync {
     /// stored record is corrupt/mismatched.
     fn acquire_fence(&self, log_origin: &str, log_number: u16) -> Result<HighWaterMark, HwmError>;
 
-    /// Atomically advances the high-water mark from `expected` to
+    /// Atomically advances the checkpoint high-water mark from `expected` to
     /// `(next_size, next_root)` under `expected.fencing_token`.
     ///
     /// Must fail closed with:
     /// - [`HwmError::Fenced`] if the stored `fencing_token != expected.fencing_token`,
-    /// - [`HwmError::Conflict`] if `version`/`size`/`root` no longer matches `expected`,
+    /// - [`HwmError::Conflict`] if `version`/`size`/`root`/landmark state no longer matches `expected`,
     /// - [`HwmError::Rollback`] if `next_size < expected.size` or
     ///   (`next_size == expected.size && next_root != expected.root`).
     ///
@@ -141,6 +154,23 @@ pub trait HighWaterMarkStore: Send + Sync {
         next_size: u64,
         next_root: [u8; 32],
     ) -> Result<HighWaterMark, HwmError>;
+
+    /// Atomically advances the landmark high-water mark from `expected` to
+    /// `(next_landmark_number, next_landmark_tree_size)` under `expected.fencing_token`.
+    ///
+    /// Prevents landmark equivocation if a disk snapshot is restored from
+    /// between checkpoint signing and landmark allocation.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`HwmError::Fenced`], [`HwmError::Conflict`],
+    /// [`HwmError::Rollback`], or [`HwmError::Backend`].
+    fn advance_landmark(
+        &self,
+        expected: &HighWaterMark,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    ) -> Result<HighWaterMark, HwmError>;
 }
 
 /// Serialized JSON wire/disk representation of [`HighWaterMark`].
@@ -152,6 +182,10 @@ struct WireHwm {
     log_number: u16,
     size: u64,
     root_b64: String,
+    #[serde(default)]
+    landmark_number: u64,
+    #[serde(default)]
+    landmark_tree_size: u64,
     fencing_token: u64,
     version: u64,
 }
@@ -164,6 +198,8 @@ impl WireHwm {
             log_number: hwm.log_number,
             size: hwm.size,
             root_b64: STANDARD.encode(hwm.root),
+            landmark_number: hwm.landmark_number,
+            landmark_tree_size: hwm.landmark_tree_size,
             fencing_token: hwm.fencing_token,
             version: hwm.version,
         }
@@ -184,23 +220,33 @@ impl WireHwm {
                 "HWM at size 0 must have zeroed root",
             ));
         }
+        if self.landmark_number == 0 && self.landmark_tree_size != 0 {
+            return Err(HwmError::InvalidState(
+                "HWM at landmark 0 must have zero landmark_tree_size",
+            ));
+        }
+        if self.landmark_tree_size > self.size {
+            return Err(HwmError::InvalidState(
+                "HWM landmark_tree_size exceeds checkpoint size",
+            ));
+        }
         Ok(HighWaterMark {
             log_origin: self.log_origin,
             log_number: self.log_number,
             size: self.size,
             root,
+            landmark_number: self.landmark_number,
+            landmark_tree_size: self.landmark_tree_size,
             fencing_token: self.fencing_token,
             version: self.version,
         })
     }
 }
 
-fn apply_cas_advance(
+fn check_cas_precondition(
     current: &HighWaterMark,
     expected: &HighWaterMark,
-    next_size: u64,
-    next_root: [u8; 32],
-) -> Result<HighWaterMark, HwmError> {
+) -> Result<(), HwmError> {
     if current.log_origin != expected.log_origin || current.log_number != expected.log_number {
         return Err(HwmError::InvalidState("HWM log identity mismatch"));
     }
@@ -210,9 +256,21 @@ fn apply_cas_advance(
     if current.version != expected.version
         || current.size != expected.size
         || current.root != expected.root
+        || current.landmark_number != expected.landmark_number
+        || current.landmark_tree_size != expected.landmark_tree_size
     {
         return Err(HwmError::Conflict);
     }
+    Ok(())
+}
+
+fn apply_cas_advance(
+    current: &HighWaterMark,
+    expected: &HighWaterMark,
+    next_size: u64,
+    next_root: [u8; 32],
+) -> Result<HighWaterMark, HwmError> {
+    check_cas_precondition(current, expected)?;
     if next_size < current.size {
         return Err(HwmError::Rollback);
     }
@@ -233,6 +291,46 @@ fn apply_cas_advance(
         log_number: current.log_number,
         size: next_size,
         root: next_root,
+        landmark_number: current.landmark_number,
+        landmark_tree_size: current.landmark_tree_size,
+        fencing_token: current.fencing_token,
+        version: next_version,
+    })
+}
+
+fn apply_cas_advance_landmark(
+    current: &HighWaterMark,
+    expected: &HighWaterMark,
+    next_landmark_number: u64,
+    next_landmark_tree_size: u64,
+) -> Result<HighWaterMark, HwmError> {
+    check_cas_precondition(current, expected)?;
+    if next_landmark_number < current.landmark_number {
+        return Err(HwmError::Rollback);
+    }
+    if next_landmark_number == current.landmark_number {
+        if next_landmark_tree_size != current.landmark_tree_size {
+            return Err(HwmError::Rollback);
+        }
+    } else if next_landmark_tree_size <= current.landmark_tree_size {
+        return Err(HwmError::Rollback);
+    }
+    if next_landmark_tree_size > current.size {
+        return Err(HwmError::InvalidState(
+            "landmark tree size cannot exceed checkpoint high-water mark",
+        ));
+    }
+    let next_version = current
+        .version
+        .checked_add(1)
+        .ok_or(HwmError::InvalidState("HWM version overflow"))?;
+    Ok(HighWaterMark {
+        log_origin: current.log_origin.clone(),
+        log_number: current.log_number,
+        size: current.size,
+        root: current.root,
+        landmark_number: next_landmark_number,
+        landmark_tree_size: next_landmark_tree_size,
         fencing_token: current.fencing_token,
         version: next_version,
     })
@@ -265,6 +363,8 @@ fn apply_fence_acquire(
         log_number: base.log_number,
         size: base.size,
         root: base.root,
+        landmark_number: base.landmark_number,
+        landmark_tree_size: base.landmark_tree_size,
         fencing_token: next_fence,
         version: next_version,
     })
@@ -322,18 +422,45 @@ impl HighWaterMarkStore for InMemoryHighWaterMarkStore {
         guard.insert(key, updated.clone());
         Ok(updated)
     }
+
+    fn advance_landmark(
+        &self,
+        expected: &HighWaterMark,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| HwmError::Backend("mutex poisoned".to_owned()))?;
+        let key = (expected.log_origin.clone(), expected.log_number);
+        let current = guard
+            .get(&key)
+            .ok_or(HwmError::InvalidState("HWM record missing during advance"))?;
+        let updated = apply_cas_advance_landmark(
+            current,
+            expected,
+            next_landmark_number,
+            next_landmark_tree_size,
+        )?;
+        guard.insert(key, updated.clone());
+        Ok(updated)
+    }
 }
 
 /// Local/external-mount file-backed fenced CAS store for dev, test, and
 /// independent-storage deployments.
 ///
-/// Serializes updates with an in-process mutex plus a blocking advisory lock
-/// on `<path>.lock`, reads with `O_NOFOLLOW`, and persists atomically via
-/// temp+fsync+rename with mode `0600`.
+/// Serializes updates with an in-process mutex plus a bounded advisory lock
+/// on `<path>.lock`, reads with `O_NOFOLLOW`, never creates missing parent
+/// directories (so an unmounted external volume fails closed instead of
+/// silently creating a fresh HWM on the root filesystem), and persists
+/// atomically via temp+fsync+rename with mode `0600`.
 pub struct FileHighWaterMarkStore {
     path: PathBuf,
     lock_path: PathBuf,
     in_proc: Mutex<()>,
+    lock_timeout: Duration,
 }
 
 impl fmt::Debug for FileHighWaterMarkStore {
@@ -362,29 +489,90 @@ impl FileHighWaterMarkStore {
             path: abs,
             lock_path: PathBuf::from(lock_name),
             in_proc: Mutex::new(()),
+            lock_timeout: DEFAULT_HWM_LOCK_TIMEOUT,
         })
     }
 
-    /// Ensures the HWM file is NOT placed inside `log_dir`, where a volume
-    /// snapshot restore would roll back the HWM alongside the log.
+    /// Ensures the HWM file is NOT placed inside `log_dir` (after resolving `..`
+    /// and symlinks where the paths exist), so a volume snapshot restore of
+    /// `log_dir` cannot roll back the HWM alongside the log.
     ///
     /// # Errors
     ///
     /// Returns [`HwmError::InvalidState`] if `self.path` resides inside `log_dir`.
     pub fn ensure_outside_dir(&self, log_dir: &Path) -> Result<(), HwmError> {
-        let abs_dir =
-            std::path::absolute(log_dir).map_err(|err| HwmError::Backend(err.to_string()))?;
-        if self.path.starts_with(&abs_dir) {
+        let norm_hwm = normalize_path(&self.path)?;
+        let norm_log = normalize_path(log_dir)?;
+        if norm_hwm.starts_with(&norm_log) {
             return Err(HwmError::InvalidState(
                 "HWM file must be stored outside log_dir to survive snapshot rollback",
+            ));
+        }
+        if let (Ok(canon_log), Some(hwm_parent)) = (fs::canonicalize(log_dir), self.path.parent())
+            && let Ok(canon_parent) = fs::canonicalize(hwm_parent)
+            && canon_parent.starts_with(&canon_log)
+        {
+            return Err(HwmError::InvalidState(
+                "HWM file resolves inside log_dir via symlink or relative path",
             ));
         }
         Ok(())
     }
 
+    /// Returns `Ok(true)` if the HWM parent directory and `log_dir` reside on
+    /// the same underlying Unix block device (`st_dev`), meaning a single-volume
+    /// block snapshot would roll back both together.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either directory cannot be stated.
+    pub fn is_same_filesystem(&self, log_dir: &Path) -> Result<bool, HwmError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let parent = self
+                .path
+                .parent()
+                .ok_or(HwmError::InvalidState("HWM file path must have a parent"))?;
+            let hwm_meta = fs::metadata(parent).map_err(|err| {
+                HwmError::Backend(format!(
+                    "HWM parent directory {} unavailable: {err}",
+                    parent.display()
+                ))
+            })?;
+            let log_check = if log_dir.exists() {
+                log_dir.to_path_buf()
+            } else {
+                nearest_existing_ancestor(log_dir)
+                    .ok_or(HwmError::InvalidState("log_dir has no existing ancestor"))?
+            };
+            let log_meta = fs::metadata(&log_check)
+                .map_err(|err| HwmError::Backend(format!("log_dir metadata failed: {err}")))?;
+            Ok(hwm_meta.dev() == log_meta.dev())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = log_dir;
+            Ok(false)
+        }
+    }
+
     fn lock_file(&self) -> Result<File, HwmError> {
-        if let Some(parent) = self.lock_path.parent() {
-            tiles::create_dir_durably(parent).map_err(|err| HwmError::Backend(err.to_string()))?;
+        // Never auto-create missing parent directories: if an external HWM mount
+        // is missing/unmounted, fail closed instead of silently creating a fresh
+        // HWM on the local root filesystem.
+        let parent = self
+            .lock_path
+            .parent()
+            .ok_or(HwmError::InvalidState("HWM lock path must have a parent"))?;
+        let parent_meta = fs::metadata(parent).map_err(|_| {
+            HwmError::Backend(format!(
+                "HWM parent directory {} does not exist (external volume unmounted?)",
+                parent.display()
+            ))
+        })?;
+        if !parent_meta.is_dir() {
+            return Err(HwmError::InvalidState("HWM parent path is not a directory"));
         }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
@@ -396,9 +584,23 @@ impl FileHighWaterMarkStore {
         let file = opts
             .open(&self.lock_path)
             .map_err(|err| HwmError::Backend(err.to_string()))?;
-        file.lock()
-            .map_err(|err| HwmError::Backend(err.to_string()))?;
-        Ok(file)
+        let deadline = Instant::now() + self.lock_timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(HwmError::Backend(
+                            "timed out acquiring HWM advisory lock".to_owned(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(HwmError::Backend(err.to_string()));
+                }
+            }
+        }
     }
 
     fn read_unlocked(&self) -> Result<Option<HighWaterMark>, HwmError> {
@@ -495,6 +697,59 @@ impl HighWaterMarkStore for FileHighWaterMarkStore {
         self.write_unlocked(&updated)?;
         Ok(updated)
     }
+
+    fn advance_landmark(
+        &self,
+        expected: &HighWaterMark,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        let _guard = self
+            .in_proc
+            .lock()
+            .map_err(|_| HwmError::Backend("mutex poisoned".to_owned()))?;
+        let _lock = self.lock_file()?;
+        let current = self
+            .read_unlocked()?
+            .ok_or(HwmError::InvalidState("HWM record missing during advance"))?;
+        let updated = apply_cas_advance_landmark(
+            &current,
+            expected,
+            next_landmark_number,
+            next_landmark_tree_size,
+        )?;
+        self.write_unlocked(&updated)?;
+        Ok(updated)
+    }
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf, HwmError> {
+    use std::path::Component;
+    let abs = std::path::absolute(path).map_err(|err| HwmError::Backend(err.to_string()))?;
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
+
+#[cfg(unix)]
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = std::path::absolute(path).ok()?;
+    loop {
+        if cur.exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
 }
 
 /// Configuration for [`CommandHighWaterMarkStore`] in TOML (`[hwm_command]`).
@@ -505,7 +760,7 @@ impl HighWaterMarkStore for FileHighWaterMarkStore {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HwmCommandConfig {
-    /// Absolute path to the non-writable helper binary.
+    /// Absolute path to the non-writable, root/admin-owned helper binary.
     pub program: PathBuf,
     /// Optional fixed arguments passed to `program`.
     #[serde(default)]
@@ -522,6 +777,7 @@ pub struct HwmCommandConfig {
 ///   - `{"op":"read","log_origin":"...","log_number":1}`
 ///   - `{"op":"acquire_fence","log_origin":"...","log_number":1}`
 ///   - `{"op":"advance","expected":{...},"next_size":N,"next_root_b64":"..."}`
+///   - `{"op":"advance_landmark","expected":{...},"next_landmark_number":K,"next_landmark_tree_size":N}`
 /// - Response:
 ///   - `{"status":"ok","hwm":{...}}` (or `"hwm":null` for `read` when absent)
 ///   - `{"status":"fenced"}` -> [`HwmError::Fenced`]
@@ -532,6 +788,7 @@ pub struct CommandHighWaterMarkStore {
     program: PathBuf,
     args: Vec<String>,
     timeout: Duration,
+    allow_self_owned: bool,
 }
 
 impl fmt::Debug for CommandHighWaterMarkStore {
@@ -560,6 +817,11 @@ enum HwmCmdRequest<'a> {
         next_size: u64,
         next_root_b64: String,
     },
+    AdvanceLandmark {
+        expected: WireHwm,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -573,14 +835,29 @@ enum HwmCmdResponse {
 }
 
 impl CommandHighWaterMarkStore {
-    /// Creates an external CAS command store after validating the helper path
-    /// and permissions (absolute path, `O_NOFOLLOW`, regular executable file,
-    /// not writable by group/others or the current unprivileged user).
+    /// Creates an external CAS command store after validating the helper path,
+    /// parent directory, and ownership/permissions strictly (absolute path,
+    /// `O_NOFOLLOW`, regular executable file, not group/world-writable, and not
+    /// owned by the current unprivileged CA user).
     ///
     /// # Errors
     ///
-    /// Fails closed if `program` is relative, missing, a symlink, or writable.
+    /// Fails closed if `program` is relative, missing, a symlink, writable, or
+    /// owned by the current unprivileged CA user.
     pub fn new(config: &HwmCommandConfig) -> Result<Self, HwmError> {
+        Self::new_inner(config, false)
+    }
+
+    /// Creates an external CAS command store permitting helper binaries owned
+    /// by the current non-root user (still enforcing `mode & 0o222 == 0`,
+    /// `O_NOFOLLOW`, and parent non-group/world-writability). Intended strictly
+    /// for non-root test harnesses.
+    #[doc(hidden)]
+    pub fn new_allowing_self_owned_for_tests(config: &HwmCommandConfig) -> Result<Self, HwmError> {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(config: &HwmCommandConfig, allow_self_owned: bool) -> Result<Self, HwmError> {
         if !config.program.is_absolute() {
             return Err(HwmError::Backend(
                 "HWM helper program must be an absolute path".to_owned(),
@@ -595,18 +872,31 @@ impl CommandHighWaterMarkStore {
             Some(secs) => Duration::from_secs(secs),
             None => DEFAULT_HWM_COMMAND_TIMEOUT,
         };
-        check_hardened_file(&config.program, true)
-            .map_err(|err| HwmError::Backend(format!("HWM helper binary: {}", err.message())))?;
+        check_hardened_file_with_policy(
+            &config.program,
+            FileGuardPolicy {
+                require_executable: true,
+                allow_self_owned,
+            },
+        )
+        .map_err(|err| HwmError::Backend(format!("HWM helper binary: {}", err.message())))?;
         Ok(Self {
             program: config.program.clone(),
             args: config.args.clone(),
             timeout,
+            allow_self_owned,
         })
     }
 
     fn invoke(&self, req: &HwmCmdRequest<'_>) -> Result<HwmCmdResponse, HwmError> {
-        check_hardened_file(&self.program, true)
-            .map_err(|err| HwmError::Backend(format!("HWM helper binary: {}", err.message())))?;
+        check_hardened_file_with_policy(
+            &self.program,
+            FileGuardPolicy {
+                require_executable: true,
+                allow_self_owned: self.allow_self_owned,
+            },
+        )
+        .map_err(|err| HwmError::Backend(format!("HWM helper binary: {}", err.message())))?;
         let payload = serde_json::to_vec(req).map_err(|err| HwmError::Backend(err.to_string()))?;
         let mut child = Command::new(&self.program)
             .args(&self.args)
@@ -759,6 +1049,8 @@ impl HighWaterMarkStore for CommandHighWaterMarkStore {
                     || parsed.fencing_token != expected.fencing_token
                     || parsed.size != next_size
                     || parsed.root != next_root
+                    || parsed.landmark_number != expected.landmark_number
+                    || parsed.landmark_tree_size != expected.landmark_tree_size
                     || parsed.version <= expected.version
                 {
                     return Err(HwmError::InvalidState(
@@ -776,6 +1068,52 @@ impl HighWaterMarkStore for CommandHighWaterMarkStore {
             HwmCmdResponse::Error { message } => Err(HwmError::Backend(message)),
         }
     }
+
+    fn advance_landmark(
+        &self,
+        expected: &HighWaterMark,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        if next_landmark_number < expected.landmark_number
+            || (next_landmark_number == expected.landmark_number
+                && next_landmark_tree_size != expected.landmark_tree_size)
+            || (next_landmark_number > expected.landmark_number
+                && next_landmark_tree_size <= expected.landmark_tree_size)
+        {
+            return Err(HwmError::Rollback);
+        }
+        match self.invoke(&HwmCmdRequest::AdvanceLandmark {
+            expected: WireHwm::from_hwm(expected),
+            next_landmark_number,
+            next_landmark_tree_size,
+        })? {
+            HwmCmdResponse::Ok { hwm: Some(wire) } => {
+                let parsed = wire.into_hwm()?;
+                if parsed.log_origin != expected.log_origin
+                    || parsed.log_number != expected.log_number
+                    || parsed.fencing_token != expected.fencing_token
+                    || parsed.size != expected.size
+                    || parsed.root != expected.root
+                    || parsed.landmark_number != next_landmark_number
+                    || parsed.landmark_tree_size != next_landmark_tree_size
+                    || parsed.version <= expected.version
+                {
+                    return Err(HwmError::InvalidState(
+                        "HWM advance_landmark response violated CAS invariants",
+                    ));
+                }
+                Ok(parsed)
+            }
+            HwmCmdResponse::Ok { hwm: None } => {
+                Err(HwmError::InvalidState("HWM advance_landmark returned null"))
+            }
+            HwmCmdResponse::Fenced => Err(HwmError::Fenced),
+            HwmCmdResponse::Conflict => Err(HwmError::Conflict),
+            HwmCmdResponse::Rollback => Err(HwmError::Rollback),
+            HwmCmdResponse::Error { message } => Err(HwmError::Backend(message)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -786,7 +1124,7 @@ mod tests {
     const ORIGIN: &str = "oid/1.3.6.1.4.1.54321.1001.0.1";
 
     #[test]
-    fn file_hwm_fences_stale_writer_and_rejects_rollback() {
+    fn file_hwm_fences_stale_writer_rejects_rollback_and_tracks_landmarks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hwm_path = dir.path().join("external-hwm.json");
         let store = FileHighWaterMarkStore::new(&hwm_path).expect("store");
@@ -801,8 +1139,21 @@ mod tests {
         assert_eq!(after5.size, 5);
         assert_eq!(after5.root, root5);
 
+        // Advance landmark to (1, 5), then reject landmark rollback.
+        let after_lm1 = store.advance_landmark(&after5, 1, 5).expect("lm 1");
+        assert_eq!(after_lm1.landmark_number, 1);
+        assert_eq!(after_lm1.landmark_tree_size, 5);
+        assert!(matches!(
+            store.advance_landmark(&after_lm1, 1, 4),
+            Err(HwmError::Rollback)
+        ));
+        assert!(matches!(
+            store.advance_landmark(&after_lm1, 0, 0),
+            Err(HwmError::Rollback)
+        ));
+
         // Idempotent same (size, root) succeeds; conflicting root or smaller size fails closed.
-        let same5 = store.advance(&after5, 5, root5).expect("same root ok");
+        let same5 = store.advance(&after_lm1, 5, root5).expect("same root ok");
         assert!(matches!(
             store.advance(&same5, 5, [0x66u8; 32]),
             Err(HwmError::Rollback)
@@ -817,9 +1168,15 @@ mod tests {
         assert_eq!(lease2.fencing_token, 2);
         assert_eq!(lease2.size, 5);
         assert_eq!(lease2.root, root5);
+        assert_eq!(lease2.landmark_number, 1);
+        assert_eq!(lease2.landmark_tree_size, 5);
 
         assert!(matches!(
             store.advance(&same5, 6, [0x66u8; 32]),
+            Err(HwmError::Fenced)
+        ));
+        assert!(matches!(
+            store.advance_landmark(&same5, 2, 5),
             Err(HwmError::Fenced)
         ));
 
@@ -830,11 +1187,26 @@ mod tests {
     }
 
     #[test]
-    fn file_hwm_rejects_placement_inside_log_dir() {
+    fn file_hwm_rejects_missing_parent_and_placement_inside_log_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log_dir = dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).expect("mkdir log");
+
+        // Missing parent directory fails closed (never auto-created!).
+        let unmounted =
+            FileHighWaterMarkStore::new(dir.path().join("unmounted-vol/hwm.json")).expect("new");
+        assert!(matches!(
+            unmounted.read(ORIGIN, 1),
+            Err(HwmError::Backend(_))
+        ));
+        assert!(!dir.path().join("unmounted-vol").exists());
+
+        // Inside log_dir (direct or via ..) fails closed.
         let inside = FileHighWaterMarkStore::new(log_dir.join("hwm.json")).expect("store");
         assert!(inside.ensure_outside_dir(&log_dir).is_err());
+        let traversal =
+            FileHighWaterMarkStore::new(log_dir.join("sub/../hwm.json")).expect("store");
+        assert!(traversal.ensure_outside_dir(&log_dir).is_err());
 
         let outside = FileHighWaterMarkStore::new(dir.path().join("hwm.json")).expect("store");
         assert!(outside.ensure_outside_dir(&log_dir).is_ok());

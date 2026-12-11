@@ -485,6 +485,7 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         caa: None,
         max_mirror_lag: Some(5),
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     })
     .expect("open ca");
@@ -785,6 +786,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(dup_err.is_err(), "duplicate RA SPKI must fail closed");
@@ -815,6 +817,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(matches!(
@@ -893,6 +896,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         }),
         max_mirror_lag: Some(0),
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     })
     .expect("open multi-ra ca");
@@ -1213,7 +1217,8 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
         let dek_b64 = STANDARD.encode(dek);
         std::fs::write(&script, format!("#!/bin/sh\necho '{dek_b64}'\n")).expect("write sh");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o500)).expect("chmod");
-        let cmd_unwrapper = CommandKmsUnwrapper::new(script, Vec::new(), true);
+        let cmd_unwrapper =
+            CommandKmsUnwrapper::new(script, Vec::new(), true).with_allow_self_owned_for_tests();
         let cmd_signer = EnvelopeSealedSigner::open_with_unwrapper(
             SignerRole::CaCosigner,
             &env_path,
@@ -1459,6 +1464,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(matches!(err, Err(CaHttpError::Config(_))));
@@ -1489,6 +1495,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(matches!(err, Err(CaHttpError::Config(_))));

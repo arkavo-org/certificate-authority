@@ -521,6 +521,7 @@ async fn landmarks_and_dcv_methods_end_to_end_with_tls_verification() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     })
     .expect("open ca");

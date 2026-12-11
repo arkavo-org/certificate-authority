@@ -116,6 +116,7 @@ impl Store {
             return Err(IssueError::Encoding);
         }
         conn.execute("PRAGMA synchronous = FULL", [])?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute("PRAGMA foreign_keys = ON", [])?;
         conn.execute_batch(SCHEMA)?;
         ensure_schema_columns(&conn)?;
@@ -392,36 +393,55 @@ impl Store {
             .transpose()
     }
 
-    pub(crate) fn insert_recovered(&self, row: &NewIssuance<'_>) -> Result<(), IssueError> {
-        self.conn.execute(
-            "INSERT INTO issuances (
-                issuance_id, client_kid, request_id, body_sha256, profile, state,
-                serial, log_number, log_index, csr_der, identifiers_json,
-                not_before, not_after, certificate_pem, created_at, entry_sha256,
-                landmark_state
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, 'issued',
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, NULL, ?13, ?14,
-                'expired'
-            )",
-            rusqlite::params![
-                row.issuance_id,
-                row.client_kid,
-                row.request_id,
-                row.body_sha256,
-                row.profile,
-                row.serial,
-                row.log_number,
-                row.log_index,
-                row.csr_der,
-                row.identifiers_json,
-                row.not_before,
-                row.not_after,
-                row.created_at,
-                row.entry_sha256,
-            ],
+    /// Atomically inserts all recovered historical issuance rows and advances
+    /// `mirror_state.cosigned_size` in a single SQLite transaction so a failure
+    /// never leaves half-committed recovery state.
+    pub(crate) fn insert_recovered_batch(
+        &mut self,
+        rows: &[NewIssuance<'_>],
+        cosigned_size: u64,
+    ) -> Result<(), IssueError> {
+        let size_i64 = i64::try_from(cosigned_size).map_err(|_| IssueError::Encoding)?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO issuances (
+                    issuance_id, client_kid, request_id, body_sha256, profile, state,
+                    serial, log_number, log_index, csr_der, identifiers_json,
+                    not_before, not_after, certificate_pem, created_at, entry_sha256,
+                    landmark_state
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, 'issued',
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, NULL, ?13, ?14,
+                    'expired'
+                )",
+            )?;
+            for row in rows {
+                stmt.execute(rusqlite::params![
+                    row.issuance_id,
+                    row.client_kid,
+                    row.request_id,
+                    row.body_sha256,
+                    row.profile,
+                    row.serial,
+                    row.log_number,
+                    row.log_index,
+                    row.csr_der,
+                    row.identifiers_json,
+                    row.not_before,
+                    row.not_after,
+                    row.created_at,
+                    row.entry_sha256,
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO mirror_state (singleton, cosigned_size) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET cosigned_size = MAX(cosigned_size, excluded.cosigned_size)",
+            [size_i64],
         )?;
+        tx.commit()?;
         self.restrict()?;
         Ok(())
     }
@@ -501,6 +521,95 @@ impl Store {
     fn restrict(&self) -> Result<(), IssueError> {
         restrict_private(&self.path)?;
         Ok(())
+    }
+}
+
+/// Dedicated WAL SQLite connection for durable COSE replay-guard persistence.
+///
+/// Kept separate from [`Store`] so authenticated request verification never
+/// contends on the issuance/checkpoint mutex.
+pub(crate) struct ReplayStore {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl ReplayStore {
+    pub(crate) fn open(path: &Path) -> Result<Self, IssueError> {
+        let conn = Connection::open(path)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(IssueError::Encoding);
+        }
+        conn.execute("PRAGMA synchronous = FULL", [])?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS replay_guard (
+                kid TEXT NOT NULL,
+                jti TEXT NOT NULL,
+                retain_until INTEGER NOT NULL,
+                PRIMARY KEY (kid, jti)
+            );
+            CREATE INDEX IF NOT EXISTS replay_guard_retain_until ON replay_guard(retain_until);",
+        )?;
+        let store = Self {
+            path: path.to_path_buf(),
+            conn,
+        };
+        restrict_private(&store.path)?;
+        Ok(store)
+    }
+
+    pub(crate) fn load_active_replays(
+        &self,
+        now: u64,
+    ) -> Result<Vec<(String, String, u64)>, IssueError> {
+        let now_i64 = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
+        self.conn.execute(
+            "DELETE FROM replay_guard WHERE retain_until < ?1",
+            [now_i64],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT kid, jti, retain_until FROM replay_guard WHERE retain_until >= ?1 ORDER BY retain_until ASC",
+        )?;
+        let rows = stmt.query_map([now_i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kid, jti, until) = row?;
+            let until = u64::try_from(until).map_err(|_| IssueError::Encoding)?;
+            out.push((kid, jti, until));
+        }
+        Ok(out)
+    }
+
+    /// Atomically prunes expired replay entries and persists `(kid, jti, retain_until)`.
+    /// Returns `Ok(false)` if `(kid, jti)` was already recorded.
+    pub(crate) fn record_replay(
+        &mut self,
+        kid: &str,
+        jti: &str,
+        retain_until: u64,
+        now: u64,
+    ) -> Result<bool, IssueError> {
+        let until_i64 = i64::try_from(retain_until).map_err(|_| IssueError::Encoding)?;
+        let now_i64 = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM replay_guard WHERE retain_until < ?1",
+            [now_i64],
+        )?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO replay_guard (kid, jti, retain_until) VALUES (?1, ?2, ?3)",
+            rusqlite::params![kid, jti, until_i64],
+        )?;
+        tx.commit()?;
+        restrict_private(&self.path)?;
+        Ok(inserted == 1)
     }
 }
 

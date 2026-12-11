@@ -325,6 +325,45 @@ impl HashReader for Overlay<'_> {
     }
 }
 
+/// Disk-backed committed hashes plus in-memory simulated hashes for a tail
+/// recovery candidate, enabling full Merkle root verification before touching disk.
+struct SimulatedTailHashes<'a> {
+    dir: &'a Path,
+    committed_size: u64,
+    extra: HashMap<u64, Hash>,
+}
+
+impl HashReader for SimulatedTailHashes<'_> {
+    fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
+        let mut committed = Vec::new();
+        for &index in indexes {
+            if !self.extra.contains_key(&index) {
+                committed.push(index);
+            }
+        }
+        let mut disk_hashes = if committed.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            DiskHashes {
+                dir: self.dir,
+                size: self.committed_size,
+            }
+            .read_hashes(&committed)?
+            .into_iter()
+        };
+        indexes
+            .iter()
+            .map(|&index| {
+                if let Some(&hash) = self.extra.get(&index) {
+                    Ok(hash)
+                } else {
+                    disk_hashes.next().ok_or(TlogError::IndexesNotInTree)
+                }
+            })
+            .collect()
+    }
+}
+
 /// The CA's authoritative issuance log.
 #[must_use]
 pub struct IssuanceLog {
@@ -373,20 +412,57 @@ impl IssuanceLog {
     /// Opens a log directory with an explicit validated [`CaIdentity`] and an
     /// optional external fenced [`HighWaterMarkStore`].
     ///
-    /// When `hwm_store` is provided, this acquires a strictly higher fencing
-    /// token before enabling appends or signing, and verifies
-    /// `local_size >= external_hwm.size` and matching Merkle root hash.
+    /// Uses a two-phase protocol: reads the external HWM and verifies local
+    /// state first (without fencing out a healthy primary on failure), then
+    /// acquires a strictly higher fencing token and re-verifies.
+    ///
+    /// Refuses startup if the external HWM record is absent while the local log
+    /// already has a signed checkpoint or allocated landmarks (use
+    /// [`Self::open_with_identity_and_hwm_options`] with `allow_hwm_bootstrap = true`
+    /// only for one-time migration of a pre-HWM log).
     ///
     /// # Errors
     ///
     /// Fails closed if `signer` is not the CA cosigner, the directory is locked,
     /// stored tiles/checkpoint diverge, the external HWM cannot be fenced, or a
-    /// disk rollback / root mismatch is detected.
+    /// disk rollback / root mismatch / landmark rollback is detected.
     pub fn open_with_identity_and_hwm(
         dir: &Path,
         signer: &dyn Signer,
         identity: CaIdentity,
         hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+    ) -> Result<Self, LogError> {
+        Self::open_with_identity_and_hwm_options(dir, signer, identity, hwm_store, false)
+    }
+
+    /// Same as [`Self::open_with_identity_and_hwm`] with an explicit
+    /// `allow_hwm_bootstrap` opt-in for one-time migration of an existing log
+    /// onto a brand-new external HWM store.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open_with_identity_and_hwm`].
+    pub fn open_with_identity_and_hwm_options(
+        dir: &Path,
+        signer: &dyn Signer,
+        identity: CaIdentity,
+        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+        allow_hwm_bootstrap: bool,
+    ) -> Result<Self, LogError> {
+        let mut log = Self::open_local_unattached(dir, signer, identity)?;
+        if let Some(store) = hwm_store {
+            let _ = log.preflight_hwm_read(store.as_ref(), allow_hwm_bootstrap)?;
+            log.attach_fenced_hwm(store, allow_hwm_bootstrap)?;
+        }
+        Ok(log)
+    }
+
+    /// Phase 1 helper: opens and validates local log tiles, checkpoint, and
+    /// landmarks WITHOUT acquiring an external HWM fence.
+    pub(crate) fn open_local_unattached(
+        dir: &Path,
+        signer: &dyn Signer,
+        identity: CaIdentity,
     ) -> Result<Self, LogError> {
         require_cosigner(signer)?;
         let dir = std::path::absolute(dir)?;
@@ -406,46 +482,6 @@ impl IssuanceLog {
         verify_tiles_streaming(&dir, size)?;
         let loaded = load_checkpoint(&dir, signer.public_key(), &identity, size)?;
         let landmarks = load_landmarks(&dir, size)?;
-        let checkpoint_size = loaded
-            .interval_index
-            .last()
-            .map_or(0, |interval| interval.hi);
-
-        let hwm = match hwm_store {
-            Some(store) => {
-                let mut leased =
-                    store.acquire_fence(identity.log_origin(), identity.log_number())?;
-                if size < leased.size {
-                    return Err(LogError::RollbackDetected(
-                        "local log size is behind external high-water mark",
-                    ));
-                }
-                let reader = DiskHashes { dir: &dir, size };
-                if leased.size > 0 {
-                    let local_root =
-                        tree_hash(leased.size, &reader).map_err(|_| LogError::Diverged)?;
-                    if local_root.0 != leased.root {
-                        return Err(LogError::RollbackDetected(
-                            "local Merkle root diverges from external high-water mark",
-                        ));
-                    }
-                    if checkpoint_size > leased.size {
-                        return Err(LogError::RollbackDetected(
-                            "external high-water mark is behind local signed checkpoint",
-                        ));
-                    }
-                } else if checkpoint_size > 0 {
-                    // First-time attachment of a fresh external HWM to an existing log:
-                    // immediately advance the external HWM to the local signed checkpoint.
-                    let local_cp_root =
-                        tree_hash(checkpoint_size, &reader).map_err(|_| LogError::Diverged)?;
-                    leased = store.advance(&leased, checkpoint_size, local_cp_root.0)?;
-                }
-                Some((store, leased))
-            }
-            None => None,
-        };
-
         Ok(Self {
             dir,
             _lock: lock,
@@ -459,84 +495,266 @@ impl IssuanceLog {
             landmarks,
             note: loaded.note,
             timestamp: loaded.timestamp,
-            hwm,
+            hwm: None,
             poisoned: false,
         })
     }
 
-    /// Opens a potentially stale local log exclusively for verified mirror-tail
-    /// recovery up to `(mirror_size, mirror_root)`.
+    /// Phase 1 helper: reads the external HWM (without incrementing the fencing
+    /// token) and validates local log size, root hash, and landmark sequence.
     ///
-    /// Fails closed if `hwm_store` proves any checkpoint was signed beyond
-    /// `mirror_size` (requiring escalation to the next `--log-number`).
-    pub(crate) fn open_for_tail_recovery(
-        dir: &Path,
-        signer: &dyn Signer,
-        identity: CaIdentity,
-        hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+    /// Failing here never fences out a healthy primary on another host.
+    pub(crate) fn preflight_hwm_read(
+        &self,
+        store: &dyn HighWaterMarkStore,
+        allow_hwm_bootstrap: bool,
+    ) -> Result<Option<HighWaterMark>, LogError> {
+        let existing = store.read(self.identity.log_origin(), self.identity.log_number())?;
+        match &existing {
+            Some(hwm) => {
+                self.validate_against_hwm(hwm)?;
+            }
+            None => {
+                if (self.checkpoint_size() > 0 || !self.landmarks.is_empty())
+                    && !allow_hwm_bootstrap
+                {
+                    return Err(LogError::RollbackDetected(
+                        "external high-water mark record is absent while local log has signed checkpoints or landmarks (pass --allow-hwm-bootstrap only for initial migration)",
+                    ));
+                }
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Phase 2 helper: acquires a strictly higher fencing token from `store`,
+    /// re-verifies all rollback/root/landmark invariants against the fenced
+    /// record, and binds the HWM lease to this log handle.
+    pub(crate) fn attach_fenced_hwm(
+        &mut self,
+        store: Arc<dyn HighWaterMarkStore>,
+        allow_hwm_bootstrap: bool,
+    ) -> Result<(), LogError> {
+        let mut leased =
+            store.acquire_fence(self.identity.log_origin(), self.identity.log_number())?;
+        let checkpoint_size = self.checkpoint_size();
+        if leased.size > 0 || leased.landmark_number > 0 {
+            self.validate_against_hwm(&leased)?;
+        } else if checkpoint_size > 0 || !self.landmarks.is_empty() {
+            // Only a brand-new record (fencing_token == 1, version == 1) with explicit
+            // bootstrap opt-in may be seeded from an existing pre-HWM local log.
+            if !allow_hwm_bootstrap || leased.fencing_token != 1 || leased.version != 1 {
+                return Err(LogError::RollbackDetected(
+                    "external high-water mark is at size 0 while local log already has signed state",
+                ));
+            }
+            if checkpoint_size > 0 {
+                let local_cp_root =
+                    tree_hash(checkpoint_size, self).map_err(|_| LogError::Diverged)?;
+                leased = store.advance(&leased, checkpoint_size, local_cp_root.0)?;
+            }
+            if let Some(latest_lm) = self.landmarks.last() {
+                leased = store.advance_landmark(&leased, latest_lm.number, latest_lm.tree_size)?;
+            }
+        }
+        self.hwm = Some((store, leased));
+        Ok(())
+    }
+
+    fn validate_against_hwm(&self, hwm: &HighWaterMark) -> Result<(), LogError> {
+        let checkpoint_size = self.checkpoint_size();
+        if self.size < hwm.size {
+            return Err(LogError::RollbackDetected(
+                "local log size is behind external high-water mark",
+            ));
+        }
+        if hwm.size > 0 {
+            let local_root = tree_hash(hwm.size, self).map_err(|_| LogError::Diverged)?;
+            if local_root.0 != hwm.root {
+                return Err(LogError::RollbackDetected(
+                    "local Merkle root diverges from external high-water mark",
+                ));
+            }
+            if checkpoint_size > hwm.size {
+                return Err(LogError::RollbackDetected(
+                    "external high-water mark is behind local signed checkpoint",
+                ));
+            }
+        } else if checkpoint_size > 0 {
+            return Err(LogError::RollbackDetected(
+                "external high-water mark is at size 0 while local log already has a signed checkpoint",
+            ));
+        }
+        if hwm.landmark_number > 0 {
+            let Some(local_lm) = self
+                .landmarks
+                .iter()
+                .find(|lm| lm.number == hwm.landmark_number)
+            else {
+                return Err(LogError::RollbackDetected(
+                    "local landmark history is behind external high-water mark",
+                ));
+            };
+            if local_lm.tree_size != hwm.landmark_tree_size {
+                return Err(LogError::RollbackDetected(
+                    "local landmark tree size diverges from external high-water mark",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 1 tail-recovery preflight: requires a PRE-EXISTING non-zero
+    /// external high-water mark proving no CA checkpoint exists beyond
+    /// `mirror_size`, and verifies local prefix consistency WITHOUT acquiring
+    /// a fence or mutating disk state.
+    pub(crate) fn preflight_tail_recovery(
+        &self,
+        store: &dyn HighWaterMarkStore,
         mirror_size: u64,
         mirror_root: Hash,
-    ) -> Result<Self, LogError> {
-        require_cosigner(signer)?;
-        let dir = std::path::absolute(dir)?;
-        tiles::create_dir_durably(&dir)?;
-        let lock = lock_dir(&dir)?;
-        let size = read_size(&dir)?;
-        if size.is_none()
-            && (dir.join(CHECKPOINT_FILE).exists()
-                || dir.join(COVERAGE_JOURNAL).exists()
-                || dir.join(LEGACY_COVERAGE_FILE).exists()
-                || dir.join(LANDMARKS_FILE).exists())
-        {
-            return Err(LogError::Diverged);
-        }
-        let size = size.unwrap_or(0);
-        verify_tiles_streaming(&dir, size)?;
-        let loaded = load_checkpoint(&dir, signer.public_key(), &identity, size)?;
-        let landmarks = load_landmarks(&dir, size)?;
-        let hwm = match hwm_store {
-            Some(store) => {
-                let leased = store.acquire_fence(identity.log_origin(), identity.log_number())?;
-                if leased.size > mirror_size {
-                    return Err(LogError::RollbackDetected(
-                        "external high-water mark exceeds mirror checkpoint; cannot prove tail completeness, escalate --log-number",
-                    ));
-                }
-                if leased.size == mirror_size && leased.size > 0 && leased.root != mirror_root.0 {
-                    return Err(LogError::RollbackDetected(
-                        "external high-water mark diverges from mirror checkpoint",
-                    ));
-                }
-                if leased.size > 0 && leased.size <= size {
-                    let reader = DiskHashes { dir: &dir, size };
-                    let local_root =
-                        tree_hash(leased.size, &reader).map_err(|_| LogError::Diverged)?;
-                    if local_root.0 != leased.root {
-                        return Err(LogError::RollbackDetected(
-                            "local Merkle root diverges from external high-water mark",
-                        ));
-                    }
-                }
-                Some((store, leased))
-            }
-            None => None,
+    ) -> Result<HighWaterMark, LogError> {
+        let Some(existing) = store.read(self.identity.log_origin(), self.identity.log_number())?
+        else {
+            return Err(LogError::RollbackDetected(
+                "mirror tail recovery requires a pre-existing external high-water mark; escalate --log-number",
+            ));
         };
-        Ok(Self {
-            dir,
-            _lock: lock,
-            identity,
-            public: signer.public_key().clone(),
-            size,
-            entry_cache: BTreeMap::new(),
-            interval_index: loaded.interval_index,
-            recent_intervals: loaded.recent_intervals,
-            coverage_len: loaded.coverage_len,
-            landmarks,
-            note: loaded.note,
-            timestamp: loaded.timestamp,
-            hwm,
-            poisoned: false,
-        })
+        if existing.size == 0 {
+            return Err(LogError::RollbackDetected(
+                "mirror tail recovery refuses an uninitialized size-0 external high-water mark; escalate --log-number",
+            ));
+        }
+        if existing.size > mirror_size {
+            return Err(LogError::RollbackDetected(
+                "external high-water mark exceeds mirror checkpoint; cannot prove tail completeness, escalate --log-number",
+            ));
+        }
+        if existing.size == mirror_size && existing.root != mirror_root.0 {
+            return Err(LogError::RollbackDetected(
+                "external high-water mark diverges from mirror checkpoint",
+            ));
+        }
+        if existing.size <= self.size {
+            let local_root = tree_hash(existing.size, self).map_err(|_| LogError::Diverged)?;
+            if local_root.0 != existing.root {
+                return Err(LogError::RollbackDetected(
+                    "local Merkle root diverges from external high-water mark",
+                ));
+            }
+        }
+        if existing.landmark_number > 0 {
+            let matches_lm = self.landmarks.iter().any(|lm| {
+                lm.number == existing.landmark_number && lm.tree_size == existing.landmark_tree_size
+            });
+            if !matches_lm {
+                return Err(LogError::RollbackDetected(
+                    "local landmark history rolled back past external high-water mark; escalate --log-number",
+                ));
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Pre-validates recovered mirror entries and verifies the exact rebuilt
+    /// Merkle root at BOTH `mirror_size` and (when `self.size < hwm.size <= mirror_size`)
+    /// `hwm.size` strictly in memory BEFORE writing any bytes to disk.
+    pub(crate) fn verify_recovered_tail_in_memory(
+        &self,
+        signer: &dyn Signer,
+        entries: &[Vec<u8>],
+        mirror_size: u64,
+        mirror_root: Hash,
+        mirror_ca_note: &[u8],
+        hwm: &HighWaterMark,
+    ) -> Result<Vec<MtcLogEntry>, LogError> {
+        self.same_signer(signer)?;
+        if mirror_size <= self.size {
+            self.verify_against_mirror_checkpoint(mirror_size, mirror_root)?;
+            return Ok(Vec::new());
+        }
+        let expected_missing = mirror_size - self.size;
+        if entries.len() as u64 != expected_missing {
+            return Err(LogError::RollbackDetected(
+                "mirror tail entry count does not match missing range",
+            ));
+        }
+        let (_, note_size, note_root) =
+            verify_note(mirror_ca_note, signer.public_key(), &self.identity)?;
+        if note_size != mirror_size || note_root != mirror_root {
+            return Err(LogError::RollbackDetected(
+                "mirror CA checkpoint note does not match target size/root",
+            ));
+        }
+        let mut decoded_entries = Vec::with_capacity(entries.len());
+        let mut sim = SimulatedTailHashes {
+            dir: &self.dir,
+            committed_size: self.size,
+            extra: HashMap::new(),
+        };
+        let mut next_index = self.size;
+        for raw in entries {
+            let entry = MtcLogEntry::decode(raw).map_err(|_| LogError::Diverged)?;
+            let canonical = accept_entry(&entry)?;
+            if canonical.as_slice() != raw.as_slice() {
+                return Err(LogError::Diverged);
+            }
+            let start_idx = stored_hash_index(0, next_index);
+            let fresh = stored_hashes(next_index, raw, &sim).map_err(|_| LogError::Diverged)?;
+            for (offset, hash) in fresh.into_iter().enumerate() {
+                let pos = start_idx
+                    .checked_add(offset as u64)
+                    .ok_or(LogError::Diverged)?;
+                sim.extra.insert(pos, hash);
+            }
+            next_index = next_index.checked_add(1).ok_or(LogError::Serial)?;
+            decoded_entries.push(entry);
+        }
+        let rebuilt_root = tree_hash(mirror_size, &sim).map_err(|_| LogError::Diverged)?;
+        if rebuilt_root != mirror_root {
+            return Err(LogError::RollbackDetected(
+                "rebuilt local tail root does not match verified mirror checkpoint",
+            ));
+        }
+        if hwm.size > self.size && hwm.size <= mirror_size {
+            let intermediate_root = tree_hash(hwm.size, &sim).map_err(|_| LogError::Diverged)?;
+            if intermediate_root.0 != hwm.root {
+                return Err(LogError::RollbackDetected(
+                    "rebuilt local tail diverges from external high-water mark at hwm.size",
+                ));
+            }
+        }
+        Ok(decoded_entries)
+    }
+
+    /// Acquires the external HWM fence for verified tail recovery and re-checks
+    /// that no primary advanced the HWM during preflight.
+    pub(crate) fn attach_fenced_hwm_for_tail_recovery(
+        &mut self,
+        store: Arc<dyn HighWaterMarkStore>,
+        expected_hwm: &HighWaterMark,
+        mirror_size: u64,
+        mirror_root: Hash,
+    ) -> Result<(), LogError> {
+        let leased = store.acquire_fence(self.identity.log_origin(), self.identity.log_number())?;
+        if leased.size == 0
+            || leased.size > mirror_size
+            || leased.size != expected_hwm.size
+            || leased.root != expected_hwm.root
+            || leased.landmark_number != expected_hwm.landmark_number
+            || leased.landmark_tree_size != expected_hwm.landmark_tree_size
+        {
+            return Err(LogError::RollbackDetected(
+                "external high-water mark changed during recovery; re-run preflight or escalate --log-number",
+            ));
+        }
+        if leased.size == mirror_size && leased.root != mirror_root.0 {
+            return Err(LogError::RollbackDetected(
+                "external high-water mark root conflicts with mirror checkpoint",
+            ));
+        }
+        self.hwm = Some((store, leased));
+        Ok(())
     }
 
     /// Current fenced external high-water mark, if an external store is configured.
@@ -637,41 +855,24 @@ impl IssuanceLog {
         if mirror_size <= self.size {
             return self.verify_against_mirror_checkpoint(mirror_size, mirror_root);
         }
-        let expected_missing = mirror_size - self.size;
-        if entries.len() as u64 != expected_missing {
-            return Err(LogError::RollbackDetected(
-                "mirror tail entry count does not match missing range",
-            ));
-        }
-        let (note_ts, note_size, note_root) =
-            verify_note(mirror_ca_note, signer.public_key(), &self.identity)?;
-        if note_size != mirror_size || note_root != mirror_root {
-            return Err(LogError::RollbackDetected(
-                "mirror CA checkpoint note does not match target size/root",
-            ));
-        }
-        if let Some((_, hwm)) = &self.hwm {
-            if hwm.size > mirror_size {
-                return Err(LogError::RollbackDetected(
-                    "external high-water mark exceeds mirror checkpoint; escalate --log-number",
-                ));
-            }
-            if hwm.size == mirror_size && hwm.root != mirror_root.0 {
-                return Err(LogError::RollbackDetected(
-                    "external high-water mark root conflicts with mirror checkpoint",
-                ));
-            }
-        }
-        // Validate every entry before mutating disk state.
-        let mut decoded_entries = Vec::with_capacity(entries.len());
-        for raw in entries {
-            let entry = MtcLogEntry::decode(raw).map_err(|_| LogError::Diverged)?;
-            let canonical = accept_entry(&entry)?;
-            if canonical.as_slice() != raw.as_slice() {
-                return Err(LogError::Diverged);
-            }
-            decoded_entries.push(entry);
-        }
+        // Pre-validate every entry AND the rebuilt Merkle root in memory BEFORE
+        // writing any bytes to disk so a bad mirror tile never leaves a partial log.
+        let hwm_snapshot =
+            self.hwm
+                .as_ref()
+                .map(|(_, hwm)| hwm.clone())
+                .ok_or(LogError::RollbackDetected(
+                    "mirror tail recovery requires a fenced external high-water mark",
+                ))?;
+        let (note_ts, _, _) = verify_note(mirror_ca_note, signer.public_key(), &self.identity)?;
+        let decoded_entries = self.verify_recovered_tail_in_memory(
+            signer,
+            entries,
+            mirror_size,
+            mirror_root,
+            mirror_ca_note,
+            &hwm_snapshot,
+        )?;
         for entry in &decoded_entries {
             self.append(entry)?;
         }
@@ -891,11 +1092,25 @@ impl IssuanceLog {
         if let Some((store, current_hwm)) = &mut self.hwm {
             match store.advance(current_hwm, size, root.0) {
                 Ok(updated) => *current_hwm = updated,
+                Err(HwmError::Conflict) => {
+                    // Recover cleanly if a previous helper call timed out after
+                    // committing this exact (size, root) under OUR fencing token.
+                    if let Ok(Some(fresh)) =
+                        store.read(self.identity.log_origin(), self.identity.log_number())
+                        && fresh.fencing_token == current_hwm.fencing_token
+                        && fresh.size == size
+                        && fresh.root == root.0
+                        && fresh.landmark_number == current_hwm.landmark_number
+                        && fresh.landmark_tree_size == current_hwm.landmark_tree_size
+                    {
+                        *current_hwm = fresh;
+                    } else {
+                        self.poisoned = true;
+                        return Err(LogError::HighWaterMark(HwmError::Conflict));
+                    }
+                }
                 Err(err) => {
-                    if matches!(
-                        err,
-                        HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
-                    ) {
+                    if matches!(err, HwmError::Fenced | HwmError::Rollback) {
                         self.poisoned = true;
                     }
                     return Err(LogError::HighWaterMark(err));
@@ -1147,6 +1362,32 @@ impl IssuanceLog {
             expiry,
             allocated_at: now,
         };
+        // Durably advance external landmark HWM BEFORE persisting landmarks.log
+        // so a restored snapshot can never re-allocate `number` at an older size.
+        if let Some((store, current_hwm)) = &mut self.hwm {
+            match store.advance_landmark(current_hwm, number, target_tree_size) {
+                Ok(updated) => *current_hwm = updated,
+                Err(HwmError::Conflict) => {
+                    if let Ok(Some(fresh)) =
+                        store.read(self.identity.log_origin(), self.identity.log_number())
+                        && fresh.fencing_token == current_hwm.fencing_token
+                        && fresh.landmark_number == number
+                        && fresh.landmark_tree_size == target_tree_size
+                    {
+                        *current_hwm = fresh;
+                    } else {
+                        self.poisoned = true;
+                        return Err(LogError::HighWaterMark(HwmError::Conflict));
+                    }
+                }
+                Err(err) => {
+                    if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                        self.poisoned = true;
+                    }
+                    return Err(LogError::HighWaterMark(err));
+                }
+            }
+        }
         let mut next = self.landmarks.clone();
         next.push(allocated);
         let encoded = encode_landmarks_journal(&next);

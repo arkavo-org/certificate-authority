@@ -223,6 +223,14 @@ struct Args {
     /// Optional external file-backed fenced high-water mark path (must reside outside `--log-dir`).
     #[arg(long)]
     hwm_file: Option<PathBuf>,
+    /// Explicit one-time migration opt-in allowing an empty external HWM store to be
+    /// initialized from an already non-empty local log. Leave unset/false in steady state.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_hwm_bootstrap: Option<bool>,
+    /// Explicitly recover missing local tail entries `[local_size..mirror_size)` from
+    /// `--mirror-monitor-url` verified against `--hwm-file` / `[hwm_command]`, then exit.
+    #[arg(long, default_value_t = false)]
+    recover_tail_from_mirror: bool,
     /// RA client namespace suffix; names must be strictly below it (default `.test`; repeatable).
     /// A public suffix outside `.test` needs at least two labels and `--caa-issuer-domain`.
     #[arg(long = "ra-namespace-suffix")]
@@ -246,8 +254,11 @@ struct ResolvedConfig {
     log_dir: PathBuf,
     sqlite: PathBuf,
     identity: CaIdentity,
+    issues_outside_test: bool,
     allow_documentation_pen: bool,
     allow_software_signer_in_production: bool,
+    allow_hwm_bootstrap: bool,
+    recover_tail_from_mirror: bool,
     ca_signer: SignerConfig,
     bundle_signer: Option<SignerConfig>,
     mirror_spki: PathBuf,
@@ -365,6 +376,11 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .allow_software_signer_in_production
         .or(file.allow_software_signer_in_production)
         .unwrap_or(false);
+    let allow_hwm_bootstrap = args
+        .allow_hwm_bootstrap
+        .or(file.allow_hwm_bootstrap)
+        .unwrap_or(false);
+    let recover_tail_from_mirror = args.recover_tail_from_mirror;
 
     let ca_signer = resolve_signer_config(
         true,
@@ -534,6 +550,11 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
     if let Some(ref path) = hwm_file {
         let store = FileHighWaterMarkStore::new(path)?;
         store.ensure_outside_dir(&log_dir)?;
+        if issues_outside_test && store.is_same_filesystem(&log_dir)? {
+            return Err(StartupError::Message(
+                "hwm-file must reside on a separate filesystem/volume from log-dir outside .test",
+            ));
+        }
     }
 
     let ca_not_before = args.ca_not_before.or(file.ca_not_before);
@@ -614,8 +635,11 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         log_dir,
         sqlite,
         identity,
+        issues_outside_test,
         allow_documentation_pen,
         allow_software_signer_in_production,
+        allow_hwm_bootstrap,
+        recover_tail_from_mirror,
         ca_signer,
         bundle_signer,
         mirror_spki,
@@ -986,8 +1010,20 @@ async fn main() -> Result<(), StartupError> {
     };
 
     let hwm_store: Option<Arc<dyn HighWaterMarkStore>> = if let Some(path) = cfg.hwm_file {
-        let store = FileHighWaterMarkStore::new(path)?;
+        let store = FileHighWaterMarkStore::new(&path)?;
         store.ensure_outside_dir(&cfg.log_dir)?;
+        if store.is_same_filesystem(&cfg.log_dir)? {
+            if cfg.issues_outside_test {
+                return Err(StartupError::Message(
+                    "hwm-file must reside on a separate filesystem/volume from log-dir outside .test",
+                ));
+            }
+            tracing::warn!(
+                hwm_file = %path.display(),
+                log_dir = %cfg.log_dir.display(),
+                "hwm-file shares a filesystem with log-dir; place hwm-file on an independent volume in production"
+            );
+        }
         Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
     } else if let Some(cmd_cfg) = cfg.hwm_command {
         let store = CommandHighWaterMarkStore::new(&cmd_cfg)?;
@@ -1002,6 +1038,36 @@ async fn main() -> Result<(), StartupError> {
         None => None,
     };
     let mirror = load_public_key(&cfg.mirror_spki, MlDsaLevel::L44)?;
+
+    if cfg.recover_tail_from_mirror {
+        let Some((monitor_client, _)) = &mirror_monitor_config else {
+            return Err(StartupError::Message(
+                "--recover-tail-from-mirror requires --mirror-monitor-url",
+            ));
+        };
+        let Some(hwm) = hwm_store else {
+            return Err(StartupError::Message(
+                "--recover-tail-from-mirror requires --hwm-file or [hwm_command]",
+            ));
+        };
+        let issuer = arkavo_ca::mirror::recover_tail_from_mirror(
+            &cfg.log_dir,
+            signer.as_ref(),
+            &cfg.sqlite,
+            cfg.identity.clone(),
+            hwm,
+            monitor_client,
+            &mirror,
+        )
+        .await?;
+        issuer.checkpoint_wal()?;
+        tracing::info!(
+            log_size = issuer.log().size(),
+            checkpoint_size = issuer.log().checkpoint_size(),
+            "ca.dr.tail_recovered"
+        );
+        return Ok(());
+    }
 
     let mirror_checkpoint = match &mirror_monitor_config {
         Some((monitor_client, _)) => {
@@ -1123,20 +1189,34 @@ async fn main() -> Result<(), StartupError> {
         caa,
         max_mirror_lag: cfg.max_mirror_lag,
         hwm_store,
+        allow_hwm_bootstrap: cfg.allow_hwm_bootstrap,
         mirror_checkpoint,
     })?;
 
-    if let Some(ref export_dir) = cfg.trust_export_dir {
+    let initial_landmark = state.latest_landmark_number().await;
+    let initial_trust_exported = if let Some(ref export_dir) = cfg.trust_export_dir {
         let _ = state.export_trust_artifacts(export_dir)?;
         tracing::info!(dir = %export_dir.display(), "trust.artifacts.exported");
-    }
-    let trust_publish_client = match trust_publish_config {
-        Some((client, _)) => {
-            state.publish_trust_artifacts_with_client(&client).await?;
-            tracing::info!(url = %client.base_url(), "trust.artifacts.published");
-            Some(client)
-        }
-        None => None,
+        Some(initial_landmark)
+    } else {
+        None
+    };
+    let (trust_publish_client, initial_trust_pushed) = match trust_publish_config {
+        Some((client, _)) => match state.publish_trust_artifacts_with_client(&client).await {
+            Ok(()) => {
+                tracing::info!(url = %client.base_url(), "trust.artifacts.published");
+                (Some(client), Some(initial_landmark))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    url = %client.base_url(),
+                    error = %err,
+                    "initial trust artifact publish failed; will retry in background"
+                );
+                (Some(client), None)
+            }
+        },
+        None => (None, None),
     };
 
     tracing::info!(
@@ -1178,6 +1258,8 @@ async fn main() -> Result<(), StartupError> {
                 runtime.block_on(async move {
                     let mut last_landmark_check = tokio::time::Instant::now();
                     let mut last_published_landmark: Option<u64> = None;
+                    let mut last_exported_trust_landmark: Option<u64> = initial_trust_exported;
+                    let mut last_pushed_trust_landmark: Option<u64> = initial_trust_pushed;
                     loop {
                         if *mirror_shutdown.borrow() {
                             break;
@@ -1219,16 +1301,6 @@ async fn main() -> Result<(), StartupError> {
                                                 expiry = allocated.expiry,
                                                 "landmark.allocated"
                                             );
-                                            if let Some(ref dir) = export_dir_for_loop
-                                                && let Err(err) = publisher.export_trust_artifacts(dir)
-                                            {
-                                                tracing::warn!("trust artifact export failed: {err}");
-                                            }
-                                            if let Some(ref client) = publish_client_for_loop
-                                                && let Err(err) = publisher.publish_trust_artifacts_with_client(client).await
-                                            {
-                                                tracing::warn!("trust artifact publish failed: {err}");
-                                            }
                                         }
                                         Ok(None) => {}
                                         Err(err) => {
@@ -1255,6 +1327,40 @@ async fn main() -> Result<(), StartupError> {
                                                 tracing::warn!("mirror landmark publish failed: {err}");
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        let latest_trust = publisher.latest_landmark_number().await;
+                        if let Some(ref dir) = export_dir_for_loop
+                            && last_exported_trust_landmark != Some(latest_trust)
+                        {
+                            match publisher.export_trust_artifacts(dir) {
+                                Ok(_) => {
+                                    last_exported_trust_landmark = Some(latest_trust);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("trust artifact export failed: {err}");
+                                }
+                            }
+                        }
+                        if let Some(ref client) = publish_client_for_loop
+                            && last_pushed_trust_landmark != Some(latest_trust)
+                        {
+                            tokio::select! {
+                                biased;
+                                () = wait_shutdown(&mut mirror_shutdown) => break,
+                                res = publisher.publish_trust_artifacts_with_client(client) => match res {
+                                    Ok(()) => {
+                                        last_pushed_trust_landmark = Some(latest_trust);
+                                        tracing::info!(
+                                            latest_landmark = latest_trust,
+                                            url = %client.base_url(),
+                                            "trust.artifacts.published"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("trust artifact publish failed: {err}");
                                     }
                                 }
                             }

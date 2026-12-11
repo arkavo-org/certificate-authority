@@ -15,7 +15,10 @@ mod signer_envelope;
 mod signer_pkcs11;
 
 pub use config::{CaFileConfig, ConfigError, RaClientFileConfig};
-pub use fs_guard::{FileGuardError, check_hardened_file};
+pub use fs_guard::{
+    FileGuardError, FileGuardPolicy, check_hardened_file, check_hardened_file_with_policy,
+    check_parent_directory,
+};
 pub use http::{
     CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
     MAX_RESTRICTED_CONNECTIONS, PublicTrustArtifacts, RaClientRegistration, admin_router,

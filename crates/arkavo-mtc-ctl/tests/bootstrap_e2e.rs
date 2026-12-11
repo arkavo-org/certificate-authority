@@ -519,7 +519,8 @@ private_namespace = true
         "kms/cmd-test",
     ]);
     // CommandKmsUnwrapper feeds base64(wrapped_dek) on stdin; /bin/cat echoes it back as base64.
-    let cmd_unwrapper = arkavo_ca::CommandKmsUnwrapper::new(wrap_cmd, Vec::new(), true);
+    let cmd_unwrapper = arkavo_ca::CommandKmsUnwrapper::new(wrap_cmd, Vec::new(), true)
+        .with_allow_self_owned_for_tests();
     let opened_cmd = arkavo_ca::EnvelopeSealedSigner::open_with_unwrapper(
         arkavo_ca::SignerRole::CaCosigner,
         &sealed_cmd,

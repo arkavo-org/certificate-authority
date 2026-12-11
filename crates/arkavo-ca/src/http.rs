@@ -186,6 +186,10 @@ pub struct CaHttpConfig {
     pub max_mirror_lag: Option<u64>,
     /// Optional external fenced high-water mark store preventing CA equivocation on DR restore.
     pub hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+    /// Explicit one-time migration opt-in allowing an empty/uninitialized HWM
+    /// store to be seeded from an already non-empty local log. Leave `false` in
+    /// normal operation so an unmounted or wiped HWM backend fails closed.
+    pub allow_hwm_bootstrap: bool,
     /// Optional startup mirror reconciliation outcome (`NoCheckpointPublished` on
     /// `404` or `Verified(MirrorCheckpoint)` on `200`). `None` means no mirror
     /// monitoring URL was configured.
@@ -250,6 +254,7 @@ struct Inner {
     clients: HashMap<String, RegisteredClient>,
     caa: Option<CaaState>,
     guard: ReplayGuard,
+    replay_store: Arc<std::sync::Mutex<crate::store::ReplayStore>>,
     origin: String,
     bundle_json: Vec<u8>,
     bundle_cose: Option<Vec<u8>>,
@@ -441,22 +446,15 @@ impl CaHttp {
             &log_prefix,
             config.ca_validity,
         )?;
-        let mut issuer = Issuer::open_with_identity_and_hwm(
+        let mut issuer = Issuer::open_with_identity_and_startup(
             &config.log_dir,
             config.signer.as_ref(),
             &config.database,
             config.identity.clone(),
             config.hwm_store,
+            config.allow_hwm_bootstrap,
+            config.mirror_checkpoint.as_ref(),
         )?;
-        match &config.mirror_checkpoint {
-            Some(MirrorStartupCheck::Verified(mirror_cp)) => {
-                issuer.verify_against_mirror_checkpoint(mirror_cp)?;
-            }
-            Some(MirrorStartupCheck::NoCheckpointPublished) => {
-                issuer.verify_mirror_monitor_empty()?;
-            }
-            None => {}
-        }
         if let Some(max_active) = config.max_active_landmarks {
             issuer
                 .set_max_active_landmarks(max_active)
@@ -466,8 +464,9 @@ impl CaHttp {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| CaHttpError::Config("system clock"))?;
+        let replay_store = crate::store::ReplayStore::open(&config.database)?;
         let guard = ReplayGuard::default();
-        for (kid, jti, retain_until) in issuer.load_active_replays(now_secs)? {
+        for (kid, jti, retain_until) in replay_store.load_active_replays(now_secs)? {
             if !guard.seed(&kid, &jti, retain_until, now_secs) {
                 return Err(CaHttpError::Config(
                     "replay guard capacity exceeded during startup recovery",
@@ -498,6 +497,7 @@ impl CaHttp {
                 clients,
                 caa,
                 guard,
+                replay_store: Arc::new(std::sync::Mutex::new(replay_store)),
                 origin,
                 bundle_json: docs.bundle_json,
                 bundle_cose: docs.bundle_cose,
@@ -552,7 +552,7 @@ impl CaHttp {
         let _publish = self.inner.publish_lock.lock().await;
         let result = crate::mirror::publish_locked(
             &self.inner.issuer,
-            self.inner.signer.as_ref(),
+            Arc::clone(&self.inner.signer),
             &self.inner.mirror,
             mirror_url,
             mirror_root,
@@ -576,7 +576,7 @@ impl CaHttp {
         let _publish = self.inner.publish_lock.lock().await;
         let result = crate::mirror::publish_locked_with_client(
             &self.inner.issuer,
-            self.inner.signer.as_ref(),
+            Arc::clone(&self.inner.signer),
             &self.inner.mirror,
             client,
         )
@@ -631,8 +631,10 @@ impl CaHttp {
         &self,
         now: u64,
     ) -> Result<Option<AllocatedLandmark>, IssueError> {
-        let mut issuer = self.inner.issuer.lock().await;
-        let result = issuer.allocate_landmark(now);
+        let mut issuer = Arc::clone(&self.inner.issuer).lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || issuer.allocate_landmark(now))
+            .await
+            .map_err(|_| IssueError::Encoding)?;
         if let Ok(Some(allocated)) = result
             && let Ok(mut cache) = self.inner.landmarks_cache.write()
         {
@@ -1772,17 +1774,19 @@ impl CaHttp {
         )
         .map_err(|err| envelope_problem(op_name, &err, &self.inner.metrics))?;
 
-        // Persist the active `(kid, jti)` replay entry durably in SQLite so
-        // replays within the `exp` + grace window are still rejected after restart.
+        // Persist the active `(kid, jti)` replay entry durably via the dedicated
+        // WAL replay connection so replays survive restart without contending on
+        // the issuance/checkpoint mutex.
         let kid = verified.kid.clone();
         let jti = verified.claims.jti.clone();
         let retain_until = verified
             .claims
             .exp
             .saturating_add(self.inner.guard.grace_secs());
-        let issuer = Arc::clone(&self.inner.issuer).lock_owned().await;
+        let replay_store = Arc::clone(&self.inner.replay_store);
         let persisted = tokio::task::spawn_blocking(move || {
-            issuer.record_replay(&kid, &jti, retain_until, now)
+            let mut guard = replay_store.lock().map_err(|_| IssueError::Encoding)?;
+            guard.record_replay(&kid, &jti, retain_until, now)
         })
         .await;
         match persisted {
@@ -2361,6 +2365,7 @@ mod tests {
             caa,
             max_mirror_lag: None,
             hwm_store: None,
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: None,
         })?;
         assert!(dir.path().join("ca.db").is_file());

@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::fs_guard::check_hardened_file;
+use crate::fs_guard::{FileGuardPolicy, check_hardened_file_with_policy};
 use crate::signer::{Signer, SignerBackend, SignerError, SignerRole};
 
 /// Envelope schema version.
@@ -157,6 +157,7 @@ pub struct CommandKmsUnwrapper {
     args: Vec<String>,
     base64_output: bool,
     timeout: Duration,
+    allow_self_owned: bool,
 }
 
 impl fmt::Debug for CommandKmsUnwrapper {
@@ -179,6 +180,7 @@ impl CommandKmsUnwrapper {
             args,
             base64_output,
             timeout: DEFAULT_KMS_COMMAND_TIMEOUT,
+            allow_self_owned: false,
         }
     }
 
@@ -186,6 +188,16 @@ impl CommandKmsUnwrapper {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Permits helper binaries owned by the current non-root user (still
+    /// enforcing `mode & 0o222 == 0`, `O_NOFOLLOW`, and parent directory
+    /// non-group/world-writability). Intended strictly for non-root test harnesses.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_allow_self_owned_for_tests(mut self) -> Self {
+        self.allow_self_owned = true;
         self
     }
 }
@@ -201,8 +213,14 @@ impl KeyUnwrapper for CommandKmsUnwrapper {
                 "KMS unwrap helper program must be an absolute path",
             ));
         }
-        check_hardened_file(&self.program, true)
-            .map_err(|err| SignerError::Backend(err.message()))?;
+        check_hardened_file_with_policy(
+            &self.program,
+            FileGuardPolicy {
+                require_executable: true,
+                allow_self_owned: self.allow_self_owned,
+            },
+        )
+        .map_err(|err| SignerError::Backend(err.message()))?;
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .env_clear()
@@ -853,7 +871,8 @@ mod tests {
         .expect("write");
         std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
-        let big = CommandKmsUnwrapper::new(big_script, Vec::new(), false);
+        let big = CommandKmsUnwrapper::new(big_script, Vec::new(), false)
+            .with_allow_self_owned_for_tests();
         assert!(big.unwrap_dek("k1", b"wrapped").is_err());
 
         // 3. Hung helper is killed on timeout rather than hanging forever.
@@ -862,6 +881,7 @@ mod tests {
         std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
         let hang = CommandKmsUnwrapper::new(hang_script, Vec::new(), false)
+            .with_allow_self_owned_for_tests()
             .with_timeout(Duration::from_millis(200));
         let start = Instant::now();
         assert!(hang.unwrap_dek("k1", b"wrapped").is_err());
@@ -880,6 +900,7 @@ mod tests {
         std::fs::set_permissions(&orphan_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
         let orphan = CommandKmsUnwrapper::new(orphan_script, Vec::new(), false)
+            .with_allow_self_owned_for_tests()
             .with_timeout(Duration::from_millis(200));
         let start = Instant::now();
         assert!(orphan.unwrap_dek("k1", b"wrapped").is_err());
@@ -889,7 +910,8 @@ mod tests {
         );
 
         // 4. Child environment is cleared: only ARKAVO_KMS_KEY_ID is passed, not PATH/HOME/etc.
-        // Also verifies writable helper binaries (0700/0775/0777) and symlinks are refused (#25).
+        // Also verifies strict default rejects self-owned scripts (even 0500), and test-mode
+        // rejects writable (0700/0775/0777), non-exec (0400), and symlink helpers (#25).
         let env_script = dir.path().join("env-check.sh");
         let dek = [0x5Au8; 32];
         let dek_b64 = STANDARD.encode(dek);
@@ -903,7 +925,8 @@ mod tests {
         for bad_mode in [0o700, 0o775, 0o777, 0o400] {
             std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(bad_mode))
                 .expect("chmod");
-            let bad = CommandKmsUnwrapper::new(env_script.clone(), Vec::new(), true);
+            let bad = CommandKmsUnwrapper::new(env_script.clone(), Vec::new(), true)
+                .with_allow_self_owned_for_tests();
             assert!(
                 bad.unwrap_dek("kms-test-key", b"wrapped").is_err(),
                 "helper mode {bad_mode:04o} must be rejected"
@@ -911,15 +934,31 @@ mod tests {
         }
         std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o500))
             .expect("chmod");
+        // Strict default MUST reject self-owned script even at 0500 (owner can chmod u+w).
+        assert!(
+            CommandKmsUnwrapper::new(env_script.clone(), Vec::new(), true)
+                .unwrap_dek("kms-test-key", b"wrapped")
+                .is_err(),
+            "strict default must reject self-owned KMS helper even at 0500"
+        );
+        // A real root-owned system binary (/bin/echo) passes strict production file guard.
+        if Path::new("/bin/echo").is_file() {
+            assert!(
+                crate::fs_guard::check_hardened_file(Path::new("/bin/echo"), true).is_ok(),
+                "root-owned /bin/echo should satisfy strict production file guard"
+            );
+        }
         let link_script = dir.path().join("env-link.sh");
         std::os::unix::fs::symlink(&env_script, &link_script).expect("symlink");
         assert!(
             CommandKmsUnwrapper::new(link_script, Vec::new(), true)
+                .with_allow_self_owned_for_tests()
                 .unwrap_dek("kms-test-key", b"wrapped")
                 .is_err(),
             "symlink helper must be rejected"
         );
-        let env_unwrapper = CommandKmsUnwrapper::new(env_script, Vec::new(), true);
+        let env_unwrapper = CommandKmsUnwrapper::new(env_script, Vec::new(), true)
+            .with_allow_self_owned_for_tests();
         let unwrapped = env_unwrapper
             .unwrap_dek("kms-test-key", b"wrapped")
             .expect("env-cleared non-writable helper succeeds");

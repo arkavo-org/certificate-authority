@@ -557,6 +557,19 @@ elif op == 'acquire_fence':
     with open(STATE, 'w') as f:
         json.dump(cur, f)
     print(json.dumps({{'status': 'ok', 'hwm': cur}}))
+elif op == 'advance_landmark':
+    exp = req['expected']
+    if cur is None or cur['fencing_token'] != exp['fencing_token']:
+        print(json.dumps({{'status': 'fenced'}}))
+    elif cur['version'] != exp['version']:
+        print(json.dumps({{'status': 'conflict'}}))
+    else:
+        cur['landmark_number'] = req['next_landmark_number']
+        cur['landmark_tree_size'] = req['next_landmark_tree_size']
+        cur['version'] += 1
+        with open(STATE, 'w') as f:
+            json.dump(cur, f)
+        print(json.dumps({{'status': 'ok', 'hwm': cur}}))
 elif op == 'advance':
     exp = req['expected']
     if cur is None or cur['fencing_token'] != exp['fencing_token']:
@@ -584,19 +597,32 @@ elif op == 'advance':
     };
     assert!(CommandHighWaterMarkStore::new(&cfg).is_err());
 
-    // Read-only executable helper (0o500) succeeds!
+    // Read-only self-owned helper (0o500) is ALSO rejected by strict production default
+    // when running as non-root (prevents chmod/unlink-replace bypass by the CA user).
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o500)).expect("chmod");
-    let store = CommandHighWaterMarkStore::new(&cfg).expect("hardened helper ok");
+    if let Ok(out) = std::process::Command::new("/usr/bin/id").arg("-u").output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() != "0"
+    {
+        assert!(CommandHighWaterMarkStore::new(&cfg).is_err());
+    }
+    let store = CommandHighWaterMarkStore::new_allowing_self_owned_for_tests(&cfg)
+        .expect("test helper opt-in ok");
     let origin = "oid/1.3.6.1.4.1.54321.1001.0.1";
     assert!(store.read(origin, 1).expect("read").is_none());
     let lease1 = store.acquire_fence(origin, 1).expect("fence 1");
     assert_eq!(lease1.fencing_token, 1);
     let adv = store.advance(&lease1, 3, [0x33u8; 32]).expect("advance 3");
     assert_eq!(adv.size, 3);
+    let lm = store
+        .advance_landmark(&adv, 1, 3)
+        .expect("advance landmark");
+    assert_eq!(lm.landmark_number, 1);
+    assert_eq!(lm.landmark_tree_size, 3);
     let lease2 = store.acquire_fence(origin, 1).expect("fence 2");
     assert_eq!(lease2.fencing_token, 2);
     assert!(matches!(
-        store.advance(&adv, 4, [0x44u8; 32]),
+        store.advance(&lm, 4, [0x44u8; 32]),
         Err(HwmError::Fenced)
     ));
 }
@@ -1027,6 +1053,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: Some(MirrorStartupCheck::Verified(mirror_cp.clone())),
     });
     assert!(
@@ -1061,6 +1088,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: Some(MirrorStartupCheck::NoCheckpointPublished),
     });
     assert!(
@@ -1095,6 +1123,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             caa: None,
             max_mirror_lag: None,
             hwm_store: None,
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: Some(MirrorStartupCheck::NoCheckpointPublished),
         })
         .is_ok(),
@@ -1113,7 +1142,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         signer.as_ref(),
         &db_path,
         identity.clone(),
-        None,
+        Arc::clone(&hwm_store),
         &bad_monitor_client,
         &mirror_pub,
     )
@@ -1132,7 +1161,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             signer.as_ref(),
             &db_path,
             identity.clone(),
-            Some(Arc::clone(&hwm_store)),
+            Arc::clone(&hwm_store),
             &monitor_client,
             &mirror_pub,
         )
@@ -1166,6 +1195,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             caa: None,
             max_mirror_lag: None,
             hwm_store: Some(Arc::clone(&hwm_store)),
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: Some(MirrorStartupCheck::Verified(mirror_cp)),
         })
         .expect("startup after tail rebuild succeeds");
@@ -1228,7 +1258,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         signer.as_ref(),
         &db_path,
         identity.clone(),
-        Some(Arc::clone(&hwm_store)),
+        Arc::clone(&hwm_store),
         &monitor_client,
         &mirror_pub,
     )
@@ -1277,6 +1307,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     })
     .expect("open push ca");
@@ -1357,6 +1388,7 @@ async fn replay_guard_persists_active_jtis_in_sqlite_across_restarts() {
             caa: None,
             max_mirror_lag: None,
             hwm_store: None,
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: None,
         })
         .expect("open ca")
@@ -1543,6 +1575,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
         caa: caa.clone(),
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(
@@ -1576,6 +1609,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
         caa: None,
         max_mirror_lag: None,
         hwm_store: None,
+        allow_hwm_bootstrap: false,
         mirror_checkpoint: None,
     });
     assert!(
@@ -1610,6 +1644,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
             caa,
             max_mirror_lag: None,
             hwm_store: None,
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: None,
         })
         .is_ok()
@@ -1642,6 +1677,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
             caa: None,
             max_mirror_lag: None,
             hwm_store: None,
+            allow_hwm_bootstrap: false,
             mirror_checkpoint: None,
         })
         .is_ok()
@@ -1821,6 +1857,571 @@ shutdown_timeout_secs = 5
     assert!(kill_status.success());
     let exit = child.wait().expect("wait");
     assert!(exit.success(), "expected clean exit 0 on SIGTERM: {exit:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Security hardening regression tests (Claude PR #26 review findings)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn absent_hwm_on_non_empty_log_fails_closed_unless_bootstrap_opt_in_and_unmounted_dir_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let now = now_secs();
+
+    // 1. Pre-existing non-empty log without an HWM (legacy migration or wiped HWM backend).
+    {
+        let mut issuer =
+            Issuer::open_with_identity(&log_dir, signer.as_ref(), &db_path, identity.clone())
+                .expect("open legacy");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("b0", "b0.example.test", now),
+                now,
+            )
+            .expect("issue 0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("b1", "b1.example.test", now),
+                now,
+            )
+            .expect("issue 1");
+        let cp = issuer.checkpoint(signer.as_ref()).expect("cp 2");
+        assert_eq!(cp.size, 2);
+        issuer.checkpoint_wal().expect("wal");
+    }
+
+    // 2. Unmounted / missing parent directory for FileHighWaterMarkStore MUST fail closed
+    //    and MUST NOT auto-create the missing parent directory.
+    let unmounted_parent = dir.path().join("unmounted-volume");
+    let unmounted_hwm = unmounted_parent.join("hwm.json");
+    let unmounted_store: Arc<dyn HighWaterMarkStore> =
+        Arc::new(FileHighWaterMarkStore::new(&unmounted_hwm).expect("new store"));
+    let unmounted_err = Issuer::open_with_identity_and_startup(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        Some(unmounted_store),
+        true,
+        None,
+    );
+    assert!(
+        unmounted_err.is_err(),
+        "unmounted parent dir must fail closed"
+    );
+    assert!(
+        !unmounted_parent.exists(),
+        "FileHighWaterMarkStore must never auto-create missing parent dirs"
+    );
+
+    // 3. Empty HWM file in an existing dir MUST fail closed on a non-empty log
+    //    when allow_hwm_bootstrap == false (blocks wiped/empty HWM bypass).
+    let hwm_path = dir.path().join("external-hwm.json");
+    let hwm_store: Arc<dyn HighWaterMarkStore> =
+        Arc::new(FileHighWaterMarkStore::new(&hwm_path).expect("hwm"));
+    let err = Issuer::open_with_identity_and_startup(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        Some(Arc::clone(&hwm_store)),
+        false,
+        None,
+    );
+    assert!(
+        matches!(err, Err(IssueError::Log(LogError::RollbackDetected(_)))),
+        "absent HWM on non-empty log must fail closed without allow_hwm_bootstrap"
+    );
+    // Failed preflight must NOT have created or leased the HWM file.
+    assert!(
+        hwm_store
+            .read(identity.log_origin(), identity.log_number())
+            .expect("read")
+            .is_none()
+    );
+
+    // 4. Explicit one-time allow_hwm_bootstrap = true initializes HWM to size 2.
+    {
+        let issuer = Issuer::open_with_identity_and_startup(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+            true,
+            None,
+        )
+        .expect("bootstrap migration succeeds");
+        assert_eq!(issuer.log().high_water_mark().expect("hwm").size, 2);
+        issuer.checkpoint_wal().expect("wal");
+    }
+
+    // 5. Subsequent normal startup with allow_hwm_bootstrap = false succeeds cleanly.
+    let reopened = Issuer::open_with_identity_and_startup(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        Some(hwm_store),
+        false,
+        None,
+    )
+    .expect("normal reopen after bootstrap succeeds");
+    assert_eq!(reopened.log().size(), 2);
+}
+
+#[test]
+fn failing_startup_never_acquires_fence_or_fences_live_primary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let primary_log = dir.path().join("primary-log");
+    let primary_db = dir.path().join("primary.db");
+    let standby_log = dir.path().join("standby-log");
+    let standby_db = dir.path().join("standby.db");
+    let now = now_secs();
+
+    // Primary opens (fencing_token = 1), issues 2 certs, checkpoints at size 2.
+    let mut primary = Issuer::open_with_identity_and_hwm(
+        &primary_log,
+        signer.as_ref(),
+        &primary_db,
+        identity.clone(),
+        Some(Arc::clone(&hwm_store)),
+    )
+    .expect("open primary");
+    primary
+        .issue(
+            &Client::v0(),
+            "ra-1",
+            &issue_req("p0", "p0.example.test", now),
+            now,
+        )
+        .expect("p0");
+    primary
+        .issue(
+            &Client::v0(),
+            "ra-1",
+            &issue_req("p1", "p1.example.test", now),
+            now,
+        )
+        .expect("p1");
+    primary.checkpoint(signer.as_ref()).expect("cp 2");
+    primary.checkpoint_wal().expect("wal");
+
+    // Snapshot primary at size 2 into standby directory.
+    copy_dir_recursive(&primary_log, &standby_log);
+    std::fs::copy(&primary_db, &standby_db).expect("copy db");
+
+    // Primary advances to size 3 (fencing_token is still 1).
+    primary
+        .issue(
+            &Client::v0(),
+            "ra-1",
+            &issue_req("p2", "p2.example.test", now),
+            now,
+        )
+        .expect("p2");
+    primary.checkpoint(signer.as_ref()).expect("cp 3");
+    let token_before = hwm_store
+        .read(identity.log_origin(), identity.log_number())
+        .expect("read")
+        .expect("hwm")
+        .fencing_token;
+    assert_eq!(token_before, 1);
+
+    // 1. Stale standby attempts startup -> fails in Phase 1 preflight WITHOUT fencing primary!
+    let stale_err = Issuer::open_with_identity_and_startup(
+        &standby_log,
+        signer.as_ref(),
+        &standby_db,
+        identity.clone(),
+        Some(Arc::clone(&hwm_store)),
+        false,
+        None,
+    );
+    assert!(matches!(
+        stale_err,
+        Err(IssueError::Log(LogError::RollbackDetected(_)))
+    ));
+    let token_after_stale = hwm_store
+        .read(identity.log_origin(), identity.log_number())
+        .expect("read")
+        .expect("hwm")
+        .fencing_token;
+    assert_eq!(
+        token_after_stale, token_before,
+        "failing stale standby startup must NOT bump fencing_token"
+    );
+
+    // 2. Startup with MirrorStartupCheck::NoCheckpointPublished on a non-empty log
+    //    also fails in Phase 1 WITHOUT bumping fencing_token!
+    let log404 = dir.path().join("clone3-log");
+    let db404 = dir.path().join("clone3.db");
+    primary.checkpoint_wal().expect("wal");
+    copy_dir_recursive(&primary_log, &log404);
+    std::fs::copy(&primary_db, &db404).expect("copy db");
+    let err_404 = Issuer::open_with_identity_and_startup(
+        &log404,
+        signer.as_ref(),
+        &db404,
+        identity.clone(),
+        Some(Arc::clone(&hwm_store)),
+        false,
+        Some(&MirrorStartupCheck::NoCheckpointPublished),
+    );
+    assert!(matches!(
+        err_404,
+        Err(IssueError::Log(LogError::RollbackDetected(_)))
+    ));
+    assert_eq!(
+        hwm_store
+            .read(identity.log_origin(), identity.log_number())
+            .expect("read")
+            .expect("hwm")
+            .fencing_token,
+        token_before,
+        "failing mirror reconciliation must NOT bump fencing_token"
+    );
+
+    // 3. Live primary is STILL unfenced and can checkpoint entry 3 (size 4)!
+    primary
+        .issue(
+            &Client::v0(),
+            "ra-1",
+            &issue_req("p3", "p3.example.test", now),
+            now,
+        )
+        .expect("p3");
+    let cp4 = primary
+        .checkpoint(signer.as_ref())
+        .expect("primary must remain unfenced");
+    assert_eq!(cp4.size, 4);
+}
+
+#[test]
+fn landmark_rollback_at_same_checkpoint_size_is_caught_by_hwm() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let snap_log = dir.path().join("snap-pre-lm-log");
+    let snap_db = dir.path().join("snap-pre-lm.db");
+    let now = now_secs();
+
+    // 1. Issue 2 certs, checkpoint at size 2, record mirror cosigned size 2.
+    {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("l0", "l0.example.test", now),
+                now,
+            )
+            .expect("l0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("l1", "l1.example.test", now),
+                now,
+            )
+            .expect("l1");
+        issuer.checkpoint(signer.as_ref()).expect("cp 2");
+        issuer.record_mirror_cosigned_size(2).expect("cosigned 2");
+        issuer.checkpoint_wal().expect("wal");
+    }
+
+    // Snapshot BEFORE allocating landmark 1 (at exact same checkpoint_size == 2!).
+    copy_dir_recursive(&log_dir, &snap_log);
+    std::fs::copy(&db_path, &snap_db).expect("copy db");
+
+    // 2. Allocate landmark 1 covering tree_size = 2 (durably recorded in HWM!).
+    {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("reopen");
+        let lm = issuer
+            .allocate_landmark(now + 10)
+            .expect("allocate lm 1")
+            .expect("lm allocated");
+        assert_eq!(lm.number, 1);
+        assert_eq!(lm.tree_size, 2);
+        let hwm = hwm_store
+            .read(identity.log_origin(), identity.log_number())
+            .expect("read")
+            .expect("hwm");
+        assert_eq!(hwm.landmark_number, 1);
+        assert_eq!(hwm.landmark_tree_size, 2);
+        issuer.checkpoint_wal().expect("wal");
+    }
+
+    // 3. Restore snapshot from BEFORE landmark 1 (checkpoint_size == 2, root matches,
+    //    ONLY landmarks.log rolled back!). Startup MUST fail closed!
+    restore_snapshot(&snap_log, &snap_db, &log_dir, &db_path);
+    let err = Issuer::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        Some(hwm_store),
+    );
+    assert!(
+        matches!(err, Err(IssueError::Log(LogError::RollbackDetected(_)))),
+        "landmark rollback at identical checkpoint size must fail closed"
+    );
+}
+
+#[test]
+fn tail_recovery_requires_existing_nonzero_hwm_and_is_atomic_on_corrupted_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let snap2_log = dir.path().join("snap2-log");
+    let snap2_db = dir.path().join("snap2.db");
+    let now = now_secs();
+
+    // Build size 2, snapshot, then advance to size 4 and capture verified mirror checkpoint + entries.
+    let (cp4, entry2, entry3) = {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("r0", "r0.example.test", now),
+                now,
+            )
+            .expect("r0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("r1", "r1.example.test", now),
+                now,
+            )
+            .expect("r1");
+        issuer.checkpoint(signer.as_ref()).expect("cp 2");
+        issuer.record_mirror_cosigned_size(2).expect("cosigned 2");
+        issuer.checkpoint_wal().expect("wal");
+        copy_dir_recursive(&log_dir, &snap2_log);
+        std::fs::copy(&db_path, &snap2_db).expect("snap2 db");
+
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("r2", "r2.example.test", now),
+                now,
+            )
+            .expect("r2");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("r3", "r3.example.test", now),
+                now,
+            )
+            .expect("r3");
+        let cp4 = issuer.checkpoint(signer.as_ref()).expect("cp 4");
+        let e2 = issuer.log().entry(2).expect("entry 2");
+        let e3 = issuer.log().entry(3).expect("entry 3");
+        issuer.checkpoint_wal().expect("wal");
+        (cp4, e2, e3)
+    };
+    let mirror_cp = arkavo_ca::MirrorCheckpoint {
+        size: cp4.size,
+        hash: cp4.hash,
+        ca_timestamp: cp4.timestamp,
+        ca_note: cp4.note.clone(),
+    };
+    let token_before = hwm_store
+        .read(identity.log_origin(), identity.log_number())
+        .expect("read")
+        .expect("hwm")
+        .fencing_token;
+
+    // Restore snapshot at size 2.
+    restore_snapshot(&snap2_log, &snap2_db, &log_dir, &db_path);
+
+    // 1. Tail recovery against an EMPTY (non-existent) HWM store MUST fail closed!
+    let empty_hwm: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let empty_err = Issuer::recover_tail_from_mirror_entries(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        empty_hwm,
+        &mirror_cp,
+        &[entry2.clone(), entry3.clone()],
+    );
+    assert!(matches!(
+        empty_err,
+        Err(IssueError::Log(LogError::RollbackDetected(_)))
+    ));
+
+    // 2. Tail recovery with a CORRUPTED entry (flipped byte) MUST fail in memory
+    //    WITHOUT acquiring a fence OR mutating local log/SQLite (log is NOT bricked!).
+    let mut bad_entry3 = entry3.clone();
+    if let Some(last) = bad_entry3.last_mut() {
+        *last ^= 0xff;
+    }
+    let bad_err = Issuer::recover_tail_from_mirror_entries(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        Arc::clone(&hwm_store),
+        &mirror_cp,
+        &[entry2.clone(), bad_entry3],
+    );
+    assert!(
+        bad_err.is_err(),
+        "corrupted mirror tail entry must fail closed"
+    );
+    assert_eq!(
+        hwm_store
+            .read(identity.log_origin(), identity.log_number())
+            .expect("read")
+            .expect("hwm")
+            .fencing_token,
+        token_before,
+        "failed in-memory tail validation must NOT bump fencing_token"
+    );
+    // Verify local log is STILL intact at size 2 (not half-written / bricked!).
+    {
+        let local_check =
+            Issuer::open_with_identity(&log_dir, signer.as_ref(), &db_path, identity.clone())
+                .expect("local log must remain completely uncorrupted after failed recovery");
+        assert_eq!(local_check.log().size(), 2);
+        assert_eq!(local_check.log().checkpoint_size(), 2);
+    }
+
+    // 3. Intermediate HWM root mismatch (hwm.size = 3 < mirror_size = 4, wrong hwm.root)
+    //    MUST fail closed in memory without mutating disk!
+    let diverged_hwm: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let lease = diverged_hwm
+        .acquire_fence(identity.log_origin(), identity.log_number())
+        .expect("fence");
+    diverged_hwm
+        .advance(&lease, 3, [0xeeu8; 32])
+        .expect("advance diverged hwm at size 3");
+    let div_err = Issuer::recover_tail_from_mirror_entries(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        diverged_hwm,
+        &mirror_cp,
+        &[entry2.clone(), entry3.clone()],
+    );
+    assert!(
+        matches!(div_err, Err(IssueError::Log(LogError::RollbackDetected(_)))),
+        "diverged intermediate HWM root at size 3 must fail closed"
+    );
+
+    // 4. Valid entries against the real HWM recover atomically to size 4!
+    let recovered = Issuer::recover_tail_from_mirror_entries(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        hwm_store,
+        &mirror_cp,
+        &[entry2, entry3],
+    )
+    .expect("valid tail recovery succeeds");
+    assert_eq!(recovered.log().size(), 4);
+    assert_eq!(recovered.log().checkpoint_size(), 4);
+    assert_eq!(recovered.mirror_cosigned_size().expect("cosigned"), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_fs_guard_rejects_self_owned_and_group_writable_parents() {
+    use arkavo_ca::{FileGuardError, FileGuardPolicy, check_hardened_file_with_policy};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = dir.path().join("helper.sh");
+    std::fs::write(&helper, "#!/bin/sh\nexit 0\n").expect("write");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+
+    // Non-root: strict production policy refuses self-owned file or parent.
+    if let Ok(out) = std::process::Command::new("/usr/bin/id").arg("-u").output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() != "0"
+    {
+        let err = check_hardened_file_with_policy(&helper, FileGuardPolicy::strict_executable())
+            .expect_err("self-owned file/parent must fail closed under strict policy");
+        assert!(matches!(
+            err,
+            FileGuardError::OwnedByCurrentUser | FileGuardError::ParentOwnedByCurrentUser
+        ));
+    }
+
+    // Group-writable parent directory fails even when allow_self_owned is true!
+    let bad_parent = dir.path().join("group-writable");
+    std::fs::create_dir(&bad_parent).expect("mkdir");
+    std::fs::set_permissions(&bad_parent, std::fs::Permissions::from_mode(0o770))
+        .expect("chmod parent");
+    let child = bad_parent.join("helper.sh");
+    std::fs::write(&child, "#!/bin/sh\nexit 0\n").expect("write");
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let parent_err = check_hardened_file_with_policy(
+        &child,
+        FileGuardPolicy {
+            require_executable: true,
+            allow_self_owned: true,
+        },
+    )
+    .expect_err("group-writable parent must fail closed");
+    assert!(matches!(
+        parent_err,
+        FileGuardError::ParentGroupOrWorldWritable
+    ));
+
+    // Root-owned system binary passes strict production policy cleanly!
+    assert!(
+        check_hardened_file_with_policy(
+            Path::new("/bin/echo"),
+            FileGuardPolicy::strict_executable()
+        )
+        .is_ok()
+    );
 }
 
 // Keep unused imports check clean if needed.
