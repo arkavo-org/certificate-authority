@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_guard::{check_open_file_metadata, check_parent_directory};
+use crate::fs_guard::{
+    check_open_file_metadata, check_parent_directory, is_file_on_readonly_mount,
+};
 use crate::hwm::HwmCommandConfig;
 use crate::hwm_dynamodb::DynamoDbHwmConfig;
 use crate::signer::{AwsKmsConfig, KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
@@ -330,11 +332,15 @@ impl CaFileConfig {
         // (`hwm_dynamodb`), or custom AWS KMS endpoints/CA bundles are configured,
         // additionally refuse config files and parent directories owned by or writable by
         // the unprivileged CA user so a compromised CA process cannot redirect HWM/KMS
-        // endpoints or rewrite helper commands before restart.
+        // endpoints or rewrite helper commands before restart. On a Linux kernel-enforced
+        // read-only mount (`ro` in `/proc/self/mountinfo`, e.g. ECS Fargate `ReadOnly: true`
+        // config volume staged by an initContainer), the kernel enforces EROFS on writes,
+        // chmod, unlink, and rename even for the file owner.
         if parsed.requires_hardened_config() {
-            check_parent_directory(path, true, allow_self_owned)
+            let readonly_mount = is_file_on_readonly_mount(path, &meta);
+            check_parent_directory(path, true, allow_self_owned || readonly_mount)
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
-            check_open_file_metadata(&meta, false, true, allow_self_owned)
+            check_open_file_metadata(&meta, false, !readonly_mount, allow_self_owned)
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
         }
         Ok(parsed)

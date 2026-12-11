@@ -217,7 +217,12 @@ pub fn check_hardened_file_with_policy(
     path: &Path,
     policy: FileGuardPolicy,
 ) -> Result<(), FileGuardError> {
-    check_parent_directory(path, true, policy.allow_self_owned)?;
+    let parent_res = check_parent_directory(path, true, policy.allow_self_owned);
+    if let Err(err) = parent_res
+        && (policy.require_executable || !matches!(err, FileGuardError::ParentOwnedByCurrentUser))
+    {
+        return Err(err);
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -227,12 +232,136 @@ pub fn check_hardened_file_with_policy(
     }
     let file = opts.open(path).map_err(|_| FileGuardError::Open)?;
     let meta = file.metadata().map_err(|_| FileGuardError::Open)?;
+    let readonly_mount = !policy.require_executable && is_file_on_readonly_mount(path, &meta);
+    if !readonly_mount {
+        parent_res?;
+    }
     check_open_file_metadata(
         &meta,
         policy.require_executable,
-        true,
+        !readonly_mount,
         policy.allow_self_owned,
     )
+}
+
+/// Returns `true` iff `path` and its parent directory are non-symlinks whose
+/// already-opened inode resides on a kernel-enforced read-only mount (`ro` in
+/// Linux `/proc/self/mountinfo`), where `chmod`/`unlink`/`rename`/writes fail
+/// with `EROFS` even when owned by the current unprivileged UID.
+///
+/// Fails closed (`false`) on non-Linux platforms, symlinks, `(dev, ino)`
+/// mismatches, or any error reading `/proc/self/mountinfo`.
+pub(crate) fn is_file_on_readonly_mount(path: &Path, open_meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return false;
+        }
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return false;
+        };
+        let Ok(parent_link) = std::fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if parent_link.file_type().is_symlink() || !parent_link.is_dir() {
+            return false;
+        }
+        let (Ok(canon_file), Ok(canon_parent)) =
+            (std::fs::canonicalize(path), std::fs::canonicalize(parent))
+        else {
+            return false;
+        };
+        let Ok(canon_meta) = std::fs::metadata(&canon_file) else {
+            return false;
+        };
+        if canon_meta.dev() != open_meta.dev() || canon_meta.ino() != open_meta.ino() {
+            return false;
+        }
+        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        is_readonly_mount_from_mountinfo(&canon_file, &mountinfo)
+            && is_readonly_mount_from_mountinfo(&canon_parent, &mountinfo)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, open_meta);
+        false
+    }
+}
+
+/// Parses Linux `/proc/self/mountinfo` and returns `true` iff the deepest
+/// (topmost stacked) mount covering `target` carries the `ro` flag in either
+/// its per-mount VFS options (e.g., `ReadOnly: true` container bind mounts) or
+/// its superblock options.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_readonly_mount_from_mountinfo(target: &Path, mountinfo: &str) -> bool {
+    let mut best_depth: usize = 0;
+    let mut best_is_ro = false;
+
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        // Fields before " - ": mount_id parent_id major:minor root mount_point vfs_opts...
+        let Some(raw_mount_point) = left_fields.nth(4) else {
+            continue;
+        };
+        let Some(vfs_opts) = left_fields.next() else {
+            continue;
+        };
+        // Fields after " - ": fstype mount_source super_opts
+        let super_opts = right.split_whitespace().nth(2).unwrap_or("");
+        let decoded = decode_mountinfo_path(raw_mount_point);
+        let mount_path = Path::new(&decoded);
+        if target.starts_with(mount_path) {
+            let depth = mount_path.components().count();
+            // Use `>=` so later stacked over-mounts at the same mount point win.
+            if depth >= best_depth {
+                best_depth = depth;
+                best_is_ro = has_ro_option(vfs_opts) || has_ro_option(super_opts);
+            }
+        }
+    }
+
+    best_depth > 0 && best_is_ro
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn has_ro_option(opts: &str) -> bool {
+    opts.split(',').any(|opt| opt == "ro")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decode_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(unix)]
@@ -277,4 +406,81 @@ fn current_euid() -> Option<u32> {
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_detects_ro_bind_mount_over_rw_superblock() {
+        let mountinfo = "\
+101 99 0:42 / / ro,relatime - overlay overlay rw,lowerdir=/a,upperdir=/b
+102 101 259:1 /ecs/vol/ca-cfg /etc/arkavo-ca ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p1 rw,errors=remount-ro
+103 101 259:1 /ecs/vol/ca-data /var/lib/arkavo-ca rw,nosuid,nodev,relatime - ext4 /dev/nvme0n1p1 rw,errors=remount-ro
+";
+        assert!(is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo-ca/config.toml"),
+            mountinfo
+        ));
+        assert!(is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo-ca"),
+            mountinfo
+        ));
+        assert!(!is_readonly_mount_from_mountinfo(
+            Path::new("/var/lib/arkavo-ca/config.toml"),
+            mountinfo
+        ));
+    }
+
+    #[test]
+    fn mountinfo_rejects_sibling_prefix_and_errors_remount_ro() {
+        let mountinfo = "\
+101 99 259:1 / / rw,relatime - ext4 /dev/root rw,errors=remount-ro
+102 101 259:1 /vol /etc/arkavo-ca ro,nosuid,nodev - ext4 /dev/nvme0n1p1 rw
+";
+        assert!(!is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo-ca-evil/config.toml"),
+            mountinfo
+        ));
+        assert!(!is_readonly_mount_from_mountinfo(
+            Path::new("/tmp/config.toml"),
+            mountinfo
+        ));
+    }
+
+    #[test]
+    fn mountinfo_stacked_overmount_last_entry_wins() {
+        let ro_then_rw = "\
+101 99 259:1 / / ro,relatime - ext4 /dev/root ro
+102 101 259:1 /a /etc/arkavo-ca ro,nosuid - ext4 /dev/nvme0n1p1 rw
+103 102 259:1 /b /etc/arkavo-ca rw,nosuid - ext4 /dev/nvme0n1p1 rw
+";
+        assert!(!is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo-ca/config.toml"),
+            ro_then_rw
+        ));
+
+        let rw_then_ro = "\
+101 99 259:1 / / rw,relatime - ext4 /dev/root rw
+102 101 259:1 /a /etc/arkavo-ca rw,nosuid - ext4 /dev/nvme0n1p1 rw
+103 102 259:1 /b /etc/arkavo-ca ro,nosuid - ext4 /dev/nvme0n1p1 rw
+";
+        assert!(is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo-ca/config.toml"),
+            rw_then_ro
+        ));
+    }
+
+    #[test]
+    fn mountinfo_decodes_octal_escapes() {
+        let mountinfo = "\
+101 99 259:1 / / rw,relatime - ext4 /dev/root rw
+102 101 259:1 /v /etc/arkavo\\040ca ro,relatime - ext4 /dev/nvme0n1p1 rw
+";
+        assert!(is_readonly_mount_from_mountinfo(
+            Path::new("/etc/arkavo ca/config.toml"),
+            mountinfo
+        ));
+    }
 }
