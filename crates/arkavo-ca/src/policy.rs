@@ -645,6 +645,11 @@ impl Issuer {
     /// Explicitly recovers a stale local log and SQLite index up to a verified
     /// `mirror_checkpoint` using verified entry bytes fetched from mirror tiles.
     ///
+    /// Also repairs any SQLite index gap (`sql_count < target_size`, including a
+    /// crash between committing the log tail and inserting recovered rows, or an
+    /// empty/stale SQLite DB paired with a verified log) using synthetic
+    /// [`RECOVERED_CLIENT_KID`] rows.
+    ///
     /// Requires a pre-existing non-zero external [`HighWaterMarkStore`] record
     /// proving no CA checkpoint exists beyond `mirror_checkpoint.size`. Every
     /// missing entry, SQLite row field, and the rebuilt Merkle root (at both
@@ -718,8 +723,8 @@ impl Issuer {
         }
 
         // Phase 2: claim the fencing lease, commit the verified log tail (if
-        // needed), and insert all missing recovered SQLite rows + mirror_state
-        // idempotently in ONE transaction.
+        // needed), and strictly insert all missing recovered SQLite rows
+        // (`sql_count..target_size`) + `mirror_state` in ONE transaction.
         issuer.log.attach_fenced_hwm_for_tail_recovery(
             hwm_store,
             &preflight_hwm,

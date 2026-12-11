@@ -2685,6 +2685,199 @@ fn tail_recovery_resumes_cleanly_after_crash_between_log_tail_and_sqlite_batch()
     assert_eq!(logged.index, 4);
 }
 
+#[derive(Debug)]
+struct CommitThenTimeoutHwmStore {
+    inner: InMemoryHighWaterMarkStore,
+    fail_next_advance: std::sync::atomic::AtomicBool,
+    fail_next_advance_landmark: std::sync::atomic::AtomicBool,
+}
+
+impl CommitThenTimeoutHwmStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryHighWaterMarkStore::new(),
+            fail_next_advance: std::sync::atomic::AtomicBool::new(false),
+            fail_next_advance_landmark: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl HighWaterMarkStore for CommitThenTimeoutHwmStore {
+    fn read(
+        &self,
+        log_origin: &str,
+        log_number: u16,
+    ) -> Result<Option<arkavo_ca::HighWaterMark>, HwmError> {
+        self.inner.read(log_origin, log_number)
+    }
+
+    fn acquire_fence(
+        &self,
+        log_origin: &str,
+        log_number: u16,
+    ) -> Result<arkavo_ca::HighWaterMark, HwmError> {
+        self.inner.acquire_fence(log_origin, log_number)
+    }
+
+    fn advance(
+        &self,
+        expected: &arkavo_ca::HighWaterMark,
+        next_size: u64,
+        next_root: [u8; 32],
+    ) -> Result<arkavo_ca::HighWaterMark, HwmError> {
+        let updated = self.inner.advance(expected, next_size, next_root)?;
+        if self
+            .fail_next_advance
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(HwmError::Backend(
+                "simulated helper timeout after commit".to_owned(),
+            ));
+        }
+        Ok(updated)
+    }
+
+    fn advance_landmark(
+        &self,
+        expected: &arkavo_ca::HighWaterMark,
+        next_landmark_number: u64,
+        next_landmark_tree_size: u64,
+    ) -> Result<arkavo_ca::HighWaterMark, HwmError> {
+        let updated =
+            self.inner
+                .advance_landmark(expected, next_landmark_number, next_landmark_tree_size)?;
+        if self
+            .fail_next_advance_landmark
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(HwmError::Backend(
+                "simulated landmark helper timeout after commit".to_owned(),
+            ));
+        }
+        Ok(updated)
+    }
+}
+
+#[test]
+fn hwm_post_commit_timeout_recovers_cleanly_on_checkpoint_and_landmark_retries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let flaky = Arc::new(CommitThenTimeoutHwmStore::new());
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::clone(&flaky) as Arc<dyn HighWaterMarkStore>;
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let now = now_secs();
+
+    {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open");
+
+        // 1. Checkpoint `advance` commits size=2 in HWM then times out (`Backend`).
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("to0", "to0.example.test", now),
+                now,
+            )
+            .expect("to0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("to1", "to1.example.test", now),
+                now,
+            )
+            .expect("to1");
+        flaky
+            .fail_next_advance
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let cp_err = issuer
+            .checkpoint(signer.as_ref())
+            .expect_err("simulated post-commit timeout");
+        assert!(cp_err.to_string().contains("timeout"));
+        assert_eq!(
+            flaky
+                .read(identity.log_origin(), identity.log_number())
+                .expect("read")
+                .expect("hwm")
+                .size,
+            2
+        );
+
+        // 2. Another issuance arrives so the next checkpoint targets size=3 > 2.
+        //    Own-fence conflict resync verifies local root at size=2 matches HWM and
+        //    advances cleanly to size=3 without poisoning!
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("to2", "to2.example.test", now),
+                now,
+            )
+            .expect("to2");
+        let cp3 = issuer
+            .checkpoint(signer.as_ref())
+            .expect("retry at larger size must resync own fence and succeed");
+        assert_eq!(cp3.size, 3);
+        assert!(!issuer.log().is_poisoned());
+
+        // 3. Landmark `advance_landmark` commits (1, 2) in HWM then times out (`Backend`).
+        issuer.record_mirror_cosigned_size(2).expect("cosigned 2");
+        flaky
+            .fail_next_advance_landmark
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let lm_err = issuer
+            .allocate_landmark(now + 10)
+            .expect_err("simulated landmark post-commit timeout");
+        assert!(lm_err.to_string().contains("timeout"));
+        assert!(log_dir.join("landmarks.intent").exists());
+
+        // 4. Before retry, mirror cosigned size grows from 2 to 3!
+        //    Retry MUST reuse the pending (1, 2) landmark verbatim instead of
+        //    overwriting `landmarks.intent` with (1, 3), resync own-fence conflict,
+        //    and persist landmark 1 at tree_size=2 cleanly!
+        issuer.record_mirror_cosigned_size(3).expect("cosigned 3");
+        let lm1 = issuer
+            .allocate_landmark(now + 20)
+            .expect("landmark retry after post-commit timeout must succeed")
+            .expect("lm1");
+        assert_eq!(lm1.number, 1);
+        assert_eq!(lm1.tree_size, 2);
+        assert!(!log_dir.join("landmarks.intent").exists());
+        assert!(!issuer.log().is_poisoned());
+
+        // 5. Subsequent landmark tick allocates landmark 2 at tree_size=3 cleanly!
+        let lm2 = issuer
+            .allocate_landmark(now + 30)
+            .expect("allocate lm2")
+            .expect("lm2");
+        assert_eq!(lm2.number, 2);
+        assert_eq!(lm2.tree_size, 3);
+        issuer.checkpoint_wal().expect("wal");
+    }
+
+    // 6. Restart against the same HWM store succeeds with both landmarks intact!
+    let reopened = Issuer::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        Some(hwm_store),
+    )
+    .expect("reopen after post-commit timeouts must succeed");
+    assert_eq!(reopened.log().landmarks().len(), 2);
+    assert_eq!(reopened.log().landmarks()[0].tree_size, 2);
+    assert_eq!(reopened.log().landmarks()[1].tree_size, 3);
+}
+
 // Keep unused imports check clean if needed.
 #[test]
 fn recovered_entry_type_smoke() {

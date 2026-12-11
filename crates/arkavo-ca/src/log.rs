@@ -682,6 +682,10 @@ impl IssuanceLog {
         if existing.landmark_number > 0 {
             let matches_lm = self.landmarks.iter().any(|lm| {
                 lm.number == existing.landmark_number && lm.tree_size == existing.landmark_tree_size
+            }) || self.pending_landmark.is_some_and(|pending| {
+                pending.number == existing.landmark_number
+                    && pending.tree_size == existing.landmark_tree_size
+                    && pending.tree_size <= self.checkpoint_size()
             });
             if !matches_lm {
                 return Err(LogError::RollbackDetected(
@@ -788,6 +792,18 @@ impl IssuanceLog {
             return Err(LogError::RollbackDetected(
                 "external high-water mark root conflicts with mirror checkpoint",
             ));
+        }
+        if let Some(pending) = self.pending_landmark.take() {
+            if leased.landmark_number == pending.number
+                && leased.landmark_tree_size == pending.tree_size
+            {
+                let mut next = self.landmarks.clone();
+                next.push(pending);
+                let encoded = encode_landmarks_journal(&next);
+                tiles::write_durably(&self.dir.join(LANDMARKS_FILE), &encoded)?;
+                self.landmarks = next;
+            }
+            clear_landmark_intent(&self.dir);
         }
         self.hwm = Some((store, leased));
         Ok(())
@@ -1396,56 +1412,68 @@ impl IssuanceLog {
             }
             None => (0, 0, 0),
         };
-        if target_tree_size < prev_tree_size {
-            return Err(LogError::Diverged);
-        }
-        if target_tree_size == prev_tree_size {
-            // PLANTS-09 §6.4.2 step 4.1: skip when idle so tree sizes stay strictly monotonic.
-            return Ok(None);
-        }
-        let active_count = self.landmarks.iter().filter(|lm| lm.expiry >= now).count();
-        if active_count >= max_active_landmarks {
-            return Err(LogError::LandmarkCapReached);
-        }
-        let window_start = now.saturating_sub(SEVEN_DAYS_SECS);
-        let rolling_7d = self
-            .landmarks
-            .iter()
-            .filter(|lm| lm.allocated_at > window_start)
-            .count();
-        if rolling_7d >= max_active_landmarks {
-            return Err(LogError::LandmarkCapReached);
-        }
-        let number = prev_number.checked_add(1).ok_or(LogError::Serial)?;
-        if number > MAX_LANDMARK_VALUE {
-            return Err(LogError::Serial);
-        }
-        let slice_max_not_after = self.max_not_after_in_range(prev_tree_size, target_tree_size)?;
-        let baseline = now
-            .checked_add(max_cert_lifetime)
-            .ok_or(LogError::Timestamp)?;
-        let expiry = baseline
-            .max(slice_max_not_after)
-            .max(extra_prefix_max_not_after)
-            .max(prev_expiry);
-        let allocated = AllocatedLandmark {
-            number,
-            tree_size: target_tree_size,
-            expiry,
-            allocated_at: now,
+        let allocated = if let Some(pending) = self.pending_landmark {
+            // A prior `advance_landmark` call returned an uncertain `Backend`
+            // error (e.g. helper timeout) after durably writing `landmarks.intent`.
+            // Reuse that exact pending landmark verbatim so we NEVER overwrite
+            // `landmarks.intent` with a larger tree size while the HWM may have
+            // committed `pending`.
+            pending
+        } else {
+            if target_tree_size < prev_tree_size {
+                return Err(LogError::Diverged);
+            }
+            if target_tree_size == prev_tree_size {
+                // PLANTS-09 §6.4.2 step 4.1: skip when idle so tree sizes stay strictly monotonic.
+                return Ok(None);
+            }
+            let active_count = self.landmarks.iter().filter(|lm| lm.expiry >= now).count();
+            if active_count >= max_active_landmarks {
+                return Err(LogError::LandmarkCapReached);
+            }
+            let window_start = now.saturating_sub(SEVEN_DAYS_SECS);
+            let rolling_7d = self
+                .landmarks
+                .iter()
+                .filter(|lm| lm.allocated_at > window_start)
+                .count();
+            if rolling_7d >= max_active_landmarks {
+                return Err(LogError::LandmarkCapReached);
+            }
+            let number = prev_number.checked_add(1).ok_or(LogError::Serial)?;
+            if number > MAX_LANDMARK_VALUE {
+                return Err(LogError::Serial);
+            }
+            let slice_max_not_after =
+                self.max_not_after_in_range(prev_tree_size, target_tree_size)?;
+            let baseline = now
+                .checked_add(max_cert_lifetime)
+                .ok_or(LogError::Timestamp)?;
+            let expiry = baseline
+                .max(slice_max_not_after)
+                .max(extra_prefix_max_not_after)
+                .max(prev_expiry);
+            let fresh = AllocatedLandmark {
+                number,
+                tree_size: target_tree_size,
+                expiry,
+                allocated_at: now,
+            };
+            // Write durable local `landmarks.intent` BEFORE advancing the external
+            // landmark HWM so a crash or timeout between HWM commit and `landmarks.log`
+            // replacement cleanly rolls forward on restart or retry, while a restored
+            // pre-landmark snapshot (lacking `landmarks.intent`) still fails closed.
+            if self.hwm.is_some() {
+                tiles::write_durably(
+                    &self.dir.join(LANDMARKS_INTENT_FILE),
+                    &encode_landmark_intent(fresh),
+                )?;
+                self.pending_landmark = Some(fresh);
+            }
+            fresh
         };
-        // Write durable local `landmarks.intent` BEFORE advancing the external
-        // landmark HWM so a crash or timeout between HWM commit and `landmarks.log`
-        // replacement cleanly rolls forward on restart, while a restored pre-landmark
-        // snapshot (lacking `landmarks.intent`) still fails closed as a rollback.
-        if self.hwm.is_some() {
-            tiles::write_durably(
-                &self.dir.join(LANDMARKS_INTENT_FILE),
-                &encode_landmark_intent(allocated),
-            )?;
-        }
         if let Some((store, current_hwm)) = &mut self.hwm {
-            match store.advance_landmark(current_hwm, number, target_tree_size) {
+            match store.advance_landmark(current_hwm, allocated.number, allocated.tree_size) {
                 Ok(updated) => *current_hwm = updated,
                 Err(HwmError::Conflict) => {
                     let fresh = store
@@ -1455,8 +1483,8 @@ impl IssuanceLog {
                     match fresh {
                         Some(fresh)
                             if fresh.fencing_token == current_hwm.fencing_token
-                                && fresh.landmark_number == number
-                                && fresh.landmark_tree_size == target_tree_size =>
+                                && fresh.landmark_number == allocated.number
+                                && fresh.landmark_tree_size == allocated.tree_size =>
                         {
                             *current_hwm = fresh;
                         }
@@ -1466,13 +1494,18 @@ impl IssuanceLog {
                                 && fresh.landmark_tree_size == prev_tree_size
                                 && fresh.size <= self.size =>
                         {
-                            match store.advance_landmark(&fresh, number, target_tree_size) {
+                            match store.advance_landmark(
+                                &fresh,
+                                allocated.number,
+                                allocated.tree_size,
+                            ) {
                                 Ok(updated) => *current_hwm = updated,
                                 Err(err) => {
-                                    if matches!(
-                                        err,
-                                        HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
-                                    ) {
+                                    if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                                        self.pending_landmark = None;
+                                        clear_landmark_intent(&self.dir);
+                                        self.poisoned = true;
+                                    } else if matches!(err, HwmError::Conflict) {
                                         self.poisoned = true;
                                     }
                                     return Err(LogError::HighWaterMark(err));
@@ -1487,6 +1520,7 @@ impl IssuanceLog {
                 }
                 Err(err) => {
                     if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                        self.pending_landmark = None;
                         clear_landmark_intent(&self.dir);
                         self.poisoned = true;
                     }
@@ -1501,6 +1535,7 @@ impl IssuanceLog {
             self.poisoned = true;
             return Err(err.into());
         }
+        self.pending_landmark = None;
         clear_landmark_intent(&self.dir);
         self.landmarks = next;
         Ok(Some(allocated))
