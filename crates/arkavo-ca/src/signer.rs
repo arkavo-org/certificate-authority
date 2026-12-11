@@ -57,9 +57,12 @@ pub enum SignerBackend {
     /// Raw `0600` PKCS#8 PEM file on disk ([`SoftwareSigner`]).
     #[default]
     Software,
-    /// PKCS#11 hardware/cloud HSM token ([`Pkcs11Signer`]).
+    /// PKCS#11 hardware/cloud HSM token ([`Pkcs11Signer`]) with non-exportable signing.
     Pkcs11,
-    /// Envelope-sealed PKCS#8 key unwrapped into zeroized memory ([`EnvelopeSealedSigner`]).
+    /// KMS-wrapped in-memory software signing ([`EnvelopeSealedSigner`]): the PKCS#8
+    /// key is encrypted at rest under a KMS/KEK/passphrase-protected DEK and unwrapped
+    /// into zeroized CA process memory at startup for local ML-DSA signing (this is
+    /// **not** remote HSM signing).
     KmsEnvelope,
 }
 
@@ -93,6 +96,11 @@ impl fmt::Display for SignerBackend {
 }
 
 /// Envelope-sealed signer configuration (`kms-envelope`).
+///
+/// Note: `kms-envelope` performs **KMS-wrapped in-memory software signing**, not
+/// remote HSM signing. The ML-DSA private key is decrypted into zeroized process
+/// memory at startup using a DEK unwrapped via `passphrase_file`, `kek_file`, or
+/// `kms_command`. For non-exportable hardware signing, use `pkcs11`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KmsEnvelopeConfig {
@@ -239,6 +247,10 @@ impl SignerRole {
 pub trait Signer: Send + Sync {
     /// The role fixed when this handle was built.
     fn role(&self) -> SignerRole;
+    /// The backend implementation backing this signer handle.
+    fn backend(&self) -> SignerBackend {
+        SignerBackend::Software
+    }
     /// The public key. Callers compare SPKIs. They do not get a seed.
     fn public_key(&self) -> &MlDsaPublicKey;
     /// Pure ML-DSA over `msg`, empty context, hedged.
@@ -282,6 +294,10 @@ impl SoftwareSigner {
 impl Signer for SoftwareSigner {
     fn role(&self) -> SignerRole {
         self.role
+    }
+
+    fn backend(&self) -> SignerBackend {
+        SignerBackend::Software
     }
 
     fn public_key(&self) -> &MlDsaPublicKey {

@@ -172,6 +172,39 @@ impl ReplayGuard {
         }
     }
 
+    /// Grace retention window past `exp` in seconds.
+    #[must_use]
+    pub const fn grace_secs(&self) -> u64 {
+        self.grace_secs
+    }
+
+    /// Seeds an already-persisted `(kid, jti, retain_until)` entry during startup
+    /// recovery without extending `retain_until` a second time.
+    ///
+    /// Expired entries (`retain_until < now`) are ignored and return `true`.
+    /// Returns `false` if the guard is full or poisoned (fail closed).
+    pub fn seed(&self, kid: &str, jti: &str, retain_until: u64, now: u64) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        state.max_now = state.max_now.max(now);
+        if retain_until < state.max_now {
+            return true;
+        }
+        let key = (kid.to_string(), jti.to_string());
+        if state.seen.contains_key(&key) {
+            return true;
+        }
+        let kid_count = state.per_kid.get(kid).copied().unwrap_or(0);
+        if kid_count >= self.max_entries_per_kid || state.seen.len() >= self.max_entries {
+            return false;
+        }
+        state.seen.insert(key.clone(), retain_until);
+        *state.per_kid.entry(kid.to_string()).or_insert(0) += 1;
+        state.expiry.push(Reverse((retain_until, key)));
+        true
+    }
+
     /// Records `(kid, jti)`; returns `false` if it was already present or the
     /// guard is full/poisoned (fail closed).
     pub fn check_and_insert(&self, kid: &str, jti: &str, exp: u64, now: u64) -> bool {

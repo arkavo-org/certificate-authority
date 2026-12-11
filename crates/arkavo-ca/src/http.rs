@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,15 +40,20 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::caa::{self, CaaResolver, CaaVerdict, CaaVerdicts};
+use crate::hwm::HighWaterMarkStore;
 use crate::identity::{CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, IdentityError};
 use crate::log::AllocatedLandmark;
 use crate::metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
-use crate::mirror::{MirrorClient, parse_https_base_url, sign_landmarks_document};
+use crate::mirror::{
+    MirrorClient, MirrorStartupCheck, parse_https_base_url, sign_landmarks_document,
+};
 use crate::policy::{
-    caa_lookup_names, validate_issuer_domain, validate_namespace_suffix_with_private,
+    RECOVERED_CLIENT_KID, caa_lookup_names, validate_issuer_domain,
+    validate_namespace_suffix_with_private,
 };
 use crate::{
-    Client, IssueError, Issuer, Signer, SignerRole, ValidationMethod, require_distinct_spkis,
+    Client, IssueError, Issuer, Signer, SignerBackend, SignerRole, ValidationMethod,
+    require_distinct_spkis,
 };
 
 /// Default log prefix URL for development/test documentation PEN when omitted.
@@ -152,6 +157,8 @@ pub struct CaHttpConfig {
     pub identity: CaIdentity,
     /// Explicit opt-in required to run with documentation PEN `32473` outside `.test`.
     pub allow_documentation_pen: bool,
+    /// Explicit opt-in required to run with [`SignerBackend::Software`] outside `.test`.
+    pub allow_software_signer_in_production: bool,
     /// CA cosigner. Signs log checkpoints and covering subtrees.
     pub signer: Arc<dyn Signer>,
     /// Mirror cosigner public key. Not wrapped in [`Signer`].
@@ -177,6 +184,32 @@ pub struct CaHttpConfig {
     pub caa: Option<CaaConfig>,
     /// Optional maximum allowed `log_size - mirror_cosigned_size` lag for `/readyz`.
     pub max_mirror_lag: Option<u64>,
+    /// Optional external fenced high-water mark store preventing CA equivocation on DR restore.
+    pub hwm_store: Option<Arc<dyn HighWaterMarkStore>>,
+    /// Explicit one-time migration opt-in allowing an empty/uninitialized HWM
+    /// store to be seeded from an already non-empty local log. Leave `false` in
+    /// normal operation so an unmounted or wiped HWM backend fails closed.
+    pub allow_hwm_bootstrap: bool,
+    /// Optional startup mirror reconciliation outcome (`NoCheckpointPublished` on
+    /// `404` or `Verified(MirrorCheckpoint)` on `200`). `None` means no mirror
+    /// monitoring URL was configured.
+    pub mirror_checkpoint: Option<MirrorStartupCheck>,
+}
+
+/// Signed and unsigned public trust and landmark artifacts exported from CA Core
+/// so relying-party serving can run completely outside the signing process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicTrustArtifacts {
+    /// `bundle.json` (version-1 MTC trust bundle).
+    pub bundle_json: Vec<u8>,
+    /// `bundle.cose` (ML-DSA-87 `COSE_Sign1` trust bundle when `LogOperator` is configured).
+    pub bundle_cose: Option<Vec<u8>>,
+    /// `mtc-ca.pem` (RFC 9925 unsigned MTC CA certificate PEM).
+    pub ca_pem: String,
+    /// `landmarks` (`c2sp.org/mtc-tlog@v0.2.0` UTF-8 landmarks document).
+    pub landmarks: String,
+    /// `landmarks.cose` (ML-DSA-87 `COSE_Sign1` landmarks document when `LogOperator` is configured).
+    pub landmarks_cose: Option<Vec<u8>>,
 }
 
 /// CAA checking for names outside `.test`.
@@ -221,6 +254,7 @@ struct Inner {
     clients: HashMap<String, RegisteredClient>,
     caa: Option<CaaState>,
     guard: ReplayGuard,
+    replay_store: Arc<std::sync::Mutex<crate::store::ReplayStore>>,
     origin: String,
     bundle_json: Vec<u8>,
     bundle_cose: Option<Vec<u8>>,
@@ -278,7 +312,7 @@ impl CaHttp {
             }
             let kid = match reg.kid {
                 Some(explicit) => {
-                    if !valid_client_kid(&explicit) {
+                    if !valid_client_kid(&explicit) || explicit == RECOVERED_CLIENT_KID {
                         return Err(CaHttpError::Config(
                             "RA client kid must be 1..=128 ASCII graphic characters",
                         ));
@@ -358,6 +392,20 @@ impl CaHttp {
             .identity
             .validate_pen_policy(issues_outside_test, config.allow_documentation_pen)?;
 
+        let uses_software_signer = config.signer.backend() == SignerBackend::Software
+            || config
+                .bundle_signer
+                .as_ref()
+                .is_some_and(|signer| signer.backend() == SignerBackend::Software);
+        if issues_outside_test
+            && uses_software_signer
+            && !config.allow_software_signer_in_production
+        {
+            return Err(CaHttpError::Config(
+                "software signer backend is refused outside .test without --allow-software-signer-in-production",
+            ));
+        }
+
         let log_prefix = match config.log_prefix_url.as_deref() {
             Some(url) => validate_log_prefix(url)?,
             None => {
@@ -398,16 +446,32 @@ impl CaHttp {
             &log_prefix,
             config.ca_validity,
         )?;
-        let mut issuer = Issuer::open_with_identity(
+        let mut issuer = Issuer::open_with_identity_and_startup(
             &config.log_dir,
             config.signer.as_ref(),
             &config.database,
             config.identity.clone(),
+            config.hwm_store,
+            config.allow_hwm_bootstrap,
+            config.mirror_checkpoint.as_ref(),
         )?;
         if let Some(max_active) = config.max_active_landmarks {
             issuer
                 .set_max_active_landmarks(max_active)
                 .map_err(|_| CaHttpError::Config("invalid max active landmarks"))?;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| CaHttpError::Config("system clock"))?;
+        let replay_store = crate::store::ReplayStore::open(&config.database)?;
+        let guard = ReplayGuard::default();
+        for (kid, jti, retain_until) in replay_store.load_active_replays(now_secs)? {
+            if !guard.seed(&kid, &jti, retain_until, now_secs) {
+                return Err(CaHttpError::Config(
+                    "replay guard capacity exceeded during startup recovery",
+                ));
+            }
         }
         let mut blocked = vec![signer_spki, mirror_spki];
         if let Some(spki) = bundle_spki {
@@ -432,7 +496,8 @@ impl CaHttp {
                 mirror: config.mirror,
                 clients,
                 caa,
-                guard: ReplayGuard::default(),
+                guard,
+                replay_store: Arc::new(std::sync::Mutex::new(replay_store)),
                 origin,
                 bundle_json: docs.bundle_json,
                 bundle_cose: docs.bundle_cose,
@@ -487,7 +552,7 @@ impl CaHttp {
         let _publish = self.inner.publish_lock.lock().await;
         let result = crate::mirror::publish_locked(
             &self.inner.issuer,
-            self.inner.signer.as_ref(),
+            Arc::clone(&self.inner.signer),
             &self.inner.mirror,
             mirror_url,
             mirror_root,
@@ -511,7 +576,7 @@ impl CaHttp {
         let _publish = self.inner.publish_lock.lock().await;
         let result = crate::mirror::publish_locked_with_client(
             &self.inner.issuer,
-            self.inner.signer.as_ref(),
+            Arc::clone(&self.inner.signer),
             &self.inner.mirror,
             client,
         )
@@ -566,8 +631,10 @@ impl CaHttp {
         &self,
         now: u64,
     ) -> Result<Option<AllocatedLandmark>, IssueError> {
-        let mut issuer = self.inner.issuer.lock().await;
-        let result = issuer.allocate_landmark(now);
+        let mut issuer = Arc::clone(&self.inner.issuer).lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || issuer.allocate_landmark(now))
+            .await
+            .map_err(|_| IssueError::Encoding)?;
         if let Ok(Some(allocated)) = result
             && let Ok(mut cache) = self.inner.landmarks_cache.write()
         {
@@ -623,6 +690,148 @@ impl CaHttp {
             self.inner.metrics.inc_mirror_rejected(&err.status_label());
         }
         result
+    }
+
+    /// Builds the full set of signed and unsigned public trust and landmark
+    /// artifacts at `now` (`bundle.json`, `bundle.cose`, `mtc-ca.pem`,
+    /// `landmarks`, `landmarks.cose`) without acquiring the issuance mutex.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the landmark snapshot cannot be encoded or signed.
+    pub fn public_trust_artifacts_at(&self, now: u64) -> Result<PublicTrustArtifacts, CaHttpError> {
+        let (encoded_landmarks, cached_cose) = {
+            let cache = self
+                .inner
+                .landmarks_cache
+                .read()
+                .map_err(|_| CaHttpError::Config("landmarks cache poisoned"))?;
+            let encoded = encode_cached_landmarks(&cache.history, now)
+                .ok_or(CaHttpError::Config("landmarks encode"))?;
+            let cached = cache
+                .signed
+                .as_ref()
+                .filter(|(text, _)| text == &encoded)
+                .map(|(_, cose)| cose.clone());
+            (encoded, cached)
+        };
+        let landmarks_cose = match (self.inner.log_operator.as_deref(), cached_cose) {
+            (Some(_), Some(cose)) => Some(cose),
+            (Some(operator), None) => {
+                let cose = sign_landmarks_document(
+                    operator,
+                    self.inner.identity.log_origin(),
+                    &encoded_landmarks,
+                )
+                .map_err(|_| CaHttpError::Config("landmarks sign"))?;
+                if let Ok(mut cache) = self.inner.landmarks_cache.write()
+                    && encode_cached_landmarks(&cache.history, now).as_deref()
+                        == Some(encoded_landmarks.as_str())
+                {
+                    cache.signed = Some((encoded_landmarks.clone(), cose.clone()));
+                }
+                Some(cose)
+            }
+            (None, _) => None,
+        };
+        Ok(PublicTrustArtifacts {
+            bundle_json: self.inner.bundle_json.clone(),
+            bundle_cose: self.inner.bundle_cose.clone(),
+            ca_pem: self.inner.ca_pem.clone(),
+            landmarks: encoded_landmarks,
+            landmarks_cose,
+        })
+    }
+
+    /// Atomically exports public trust and landmark artifacts (`bundle.json`,
+    /// `bundle.cose`, `mtc-ca.pem`, `landmarks`, `landmarks.cose`) to `dir`
+    /// using `O_NOFOLLOW` temp+fsync+rename writes so an external object-storage
+    /// or mirror pipeline can serve relying parties with zero CA Core ingress.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the system clock is unavailable, artifacts cannot be encoded or
+    /// signed, or atomic disk writes fail.
+    pub fn export_trust_artifacts(&self, dir: &Path) -> Result<PublicTrustArtifacts, io::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| io::Error::other("system clock unavailable"))?;
+        self.export_trust_artifacts_at(dir, now)
+    }
+
+    /// Same as [`Self::export_trust_artifacts`], with an explicit Unix timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Fails if artifacts cannot be encoded/signed or written durably to `dir`.
+    pub fn export_trust_artifacts_at(
+        &self,
+        dir: &Path,
+        now: u64,
+    ) -> Result<PublicTrustArtifacts, io::Error> {
+        let artifacts = self
+            .public_trust_artifacts_at(now)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        crate::tiles::create_dir_durably(dir)?;
+        crate::tiles::write_durably(&dir.join("bundle.json"), &artifacts.bundle_json)?;
+        if let Some(cose) = &artifacts.bundle_cose {
+            crate::tiles::write_durably(&dir.join("bundle.cose"), cose)?;
+        }
+        crate::tiles::write_durably(&dir.join("mtc-ca.pem"), artifacts.ca_pem.as_bytes())?;
+        crate::tiles::write_durably(&dir.join("landmarks"), artifacts.landmarks.as_bytes())?;
+        if let Some(cose) = &artifacts.landmarks_cose {
+            crate::tiles::write_durably(&dir.join("landmarks.cose"), cose)?;
+        }
+        Ok(artifacts)
+    }
+
+    /// Pushes all signed/public trust and landmark artifacts (`bundle.json`,
+    /// `bundle.cose`, `mtc-ca.pem`, `landmarks`, `landmarks.cose`) out of CA Core
+    /// over PQ-TLS to a downstream publishing endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Fails if artifacts cannot be built/signed or any upload fails.
+    pub async fn publish_trust_artifacts_with_client(
+        &self,
+        client: &MirrorClient,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .map_err(|_| crate::mirror::MirrorError::Protocol("clock".to_owned()))?;
+        let artifacts = self
+            .public_trust_artifacts_at(now)
+            .map_err(|err| crate::mirror::MirrorError::Protocol(err.to_string()))?;
+        client
+            .post_trust_artifact("bundle.json", "application/json", artifacts.bundle_json)
+            .await?;
+        if let Some(cose) = artifacts.bundle_cose {
+            client
+                .post_trust_artifact("bundle.cose", COSE_SIGN1_MEDIA_TYPE, cose)
+                .await?;
+        }
+        client
+            .post_trust_artifact(
+                "mtc-ca.pem",
+                "application/x-pem-file",
+                artifacts.ca_pem.into_bytes(),
+            )
+            .await?;
+        client
+            .post_trust_artifact(
+                "landmarks",
+                mtc::LANDMARKS_CONTENT_TYPE,
+                artifacts.landmarks.into_bytes(),
+            )
+            .await?;
+        if let Some(cose) = artifacts.landmarks_cose {
+            client
+                .post_trust_artifact("landmarks.cose", COSE_SIGN1_MEDIA_TYPE, cose)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -1329,7 +1538,7 @@ fn cose_landmarks_response(cose: Vec<u8>) -> axum::response::Response {
 
 impl CaHttp {
     async fn handle_issue(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
-        let verified = match self.verify(headers, body, Operation::Issue) {
+        let verified = match self.verify(headers, body, Operation::Issue).await {
             Ok(verified) => verified,
             Err(response) => return response,
         };
@@ -1468,7 +1677,7 @@ impl CaHttp {
     }
 
     async fn handle_status(&self, headers: &HeaderMap, body: &[u8]) -> axum::response::Response {
-        let verified = match self.verify(headers, body, Operation::IssueStatus) {
+        let verified = match self.verify(headers, body, Operation::IssueStatus).await {
             Ok(verified) => verified,
             Err(response) => return response,
         };
@@ -1537,7 +1746,7 @@ impl CaHttp {
         )
     }
 
-    fn verify(
+    async fn verify(
         &self,
         headers: &HeaderMap,
         body: &[u8],
@@ -1550,7 +1759,7 @@ impl CaHttp {
             return Err(problem(StatusCode::UNAUTHORIZED, UNAUTHORIZED, None));
         }
         let now = unix_now()?;
-        verify_request(
+        let verified = verify_request(
             body,
             |kid| {
                 self.inner
@@ -1563,7 +1772,39 @@ impl CaHttp {
             op,
             now,
         )
-        .map_err(|err| envelope_problem(op_name, &err, &self.inner.metrics))
+        .map_err(|err| envelope_problem(op_name, &err, &self.inner.metrics))?;
+
+        // Persist the active `(kid, jti)` replay entry durably via the dedicated
+        // WAL replay connection so replays survive restart without contending on
+        // the issuance/checkpoint mutex.
+        let kid = verified.kid.clone();
+        let jti = verified.claims.jti.clone();
+        let retain_until = verified
+            .claims
+            .exp
+            .saturating_add(self.inner.guard.grace_secs());
+        let replay_store = Arc::clone(&self.inner.replay_store);
+        let persisted = tokio::task::spawn_blocking(move || {
+            let mut guard = replay_store.lock().map_err(|_| IssueError::Encoding)?;
+            guard.record_replay(&kid, &jti, retain_until, now)
+        })
+        .await;
+        match persisted {
+            Ok(Ok(true)) => Ok(verified),
+            Ok(Ok(false)) => {
+                tracing::warn!(op = op_name, "auth.replay");
+                self.inner.metrics.inc_envelope_rejected("replay");
+                Err(problem(StatusCode::UNAUTHORIZED, REPLAY, Some("replay")))
+            }
+            Ok(Err(err)) => {
+                tracing::error!(op = op_name, error = %err, "auth.replay_persist_failed");
+                Err(problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None))
+            }
+            Err(_) => {
+                tracing::error!(op = op_name, "auth.replay_persist_panicked");
+                Err(problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -2104,6 +2345,7 @@ mod tests {
             database: dir.path().join("ca.db"),
             identity: CaIdentity::documentation_default(),
             allow_documentation_pen: true,
+            allow_software_signer_in_production: true,
             signer: Arc::new(signer),
             mirror,
             clients: vec![RaClientRegistration {
@@ -2122,6 +2364,9 @@ mod tests {
             max_active_landmarks: None,
             caa,
             max_mirror_lag: None,
+            hwm_store: None,
+            allow_hwm_bootstrap: false,
+            mirror_checkpoint: None,
         })?;
         assert!(dir.path().join("ca.db").is_file());
         Ok(Fixture {

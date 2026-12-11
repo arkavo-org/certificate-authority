@@ -13,11 +13,15 @@ use arkavo_ca::http::{
     MAX_RESTRICTED_CONNECTIONS, RaClientRegistration, admin_router, public_router,
     restricted_router, serve_http_until, serve_tls_until_with_drain,
 };
+use arkavo_ca::hwm::{
+    CommandHighWaterMarkStore, FileHighWaterMarkStore, HighWaterMarkStore, HwmCommandConfig,
+    HwmError,
+};
 use arkavo_ca::identity::{
     CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, DEFAULT_LOG_NUMBER, DEFAULT_MIRROR_TRUST_ANCHOR_ID,
     IdentityError,
 };
-use arkavo_ca::mirror::{MirrorClient, MirrorError};
+use arkavo_ca::mirror::{MirrorClient, MirrorError, MirrorStartupCheck};
 use arkavo_ca::policy::{
     namespace_bypasses_caa, namespace_is_test, validate_issuer_domain,
     validate_namespace_suffix_with_private,
@@ -59,6 +63,8 @@ enum StartupError {
     #[error(transparent)]
     Mirror(#[from] MirrorError),
     #[error(transparent)]
+    Hwm(#[from] HwmError),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Der(#[from] der::Error),
@@ -94,6 +100,9 @@ struct Args {
     /// Explicit opt-in required to run with documentation PEN `32473.*` outside `.test`.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     allow_documentation_pen: Option<bool>,
+    /// Explicit opt-in required to run with `SignerBackend::Software` outside `.test`.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_software_signer_in_production: Option<bool>,
 
     /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope`).
     #[arg(long)]
@@ -156,6 +165,24 @@ struct Args {
     /// Public listen address (default `127.0.0.1:8443`). Also the origin in trust URLs.
     #[arg(long)]
     public_listen: Option<SocketAddr>,
+    /// Disable the in-process public trust/landmarks TLS listener so CA Core requires
+    /// zero internet ingress (`--public-cert` and `--public-key` are not required).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    disable_public_listen: Option<bool>,
+    /// Optional HTTPS public trust origin URL used when `--disable-public-listen` is set.
+    #[arg(long)]
+    public_trust_origin: Option<String>,
+    /// Optional directory where signed/public trust artifacts (`bundle.json`, `bundle.cose`,
+    /// `mtc-ca.pem`, `landmarks`, `landmarks.cose`) are atomically exported on startup and
+    /// landmark updates for external object-storage / CDN / mirror pipelines.
+    #[arg(long)]
+    trust_export_dir: Option<PathBuf>,
+    /// Optional HTTPS base URL to push signed/public trust artifacts out of CA Core over PQ-TLS.
+    #[arg(long)]
+    trust_publish_url: Option<String>,
+    /// PEM trust root for `--trust-publish-url` (paired with `--trust-publish-url`).
+    #[arg(long)]
+    trust_publish_root: Option<PathBuf>,
     /// Optional loopback/admin plain HTTP listen address exposing `/healthz`, `/readyz`, `/metrics`.
     #[arg(long)]
     admin_listen: Option<SocketAddr>,
@@ -186,6 +213,25 @@ struct Args {
     /// PEM trust anchor for an https `--mirror-url`.
     #[arg(long)]
     mirror_root: Option<PathBuf>,
+    /// Optional HTTPS mirror monitoring prefix URL (`https://mirror/mtc/ca/<id>/<log>`)
+    /// queried on startup (`GET /checkpoint`) to fail closed on disk snapshot rollback.
+    #[arg(long)]
+    mirror_monitor_url: Option<String>,
+    /// Optional PEM trust anchor for `--mirror-monitor-url` (defaults to `--mirror-root`).
+    #[arg(long)]
+    mirror_monitor_root: Option<PathBuf>,
+    /// Optional external file-backed fenced high-water mark path (must reside outside `--log-dir`).
+    #[arg(long)]
+    hwm_file: Option<PathBuf>,
+    /// Explicit one-time CLI-only migration opt-in allowing an empty external HWM store
+    /// to be initialized from an already non-empty local log. Intentionally omitted from
+    /// TOML config so it cannot be left enabled permanently.
+    #[arg(long, default_value_t = false)]
+    allow_hwm_bootstrap: bool,
+    /// Explicitly recover missing local tail entries `[local_size..mirror_size)` from
+    /// `--mirror-monitor-url` verified against `--hwm-file` / `[hwm_command]`, then exit.
+    #[arg(long, default_value_t = false)]
+    recover_tail_from_mirror: bool,
     /// RA client namespace suffix; names must be strictly below it (default `.test`; repeatable).
     /// A public suffix outside `.test` needs at least two labels and `--caa-issuer-domain`.
     #[arg(long = "ra-namespace-suffix")]
@@ -209,7 +255,11 @@ struct ResolvedConfig {
     log_dir: PathBuf,
     sqlite: PathBuf,
     identity: CaIdentity,
+    issues_outside_test: bool,
     allow_documentation_pen: bool,
+    allow_software_signer_in_production: bool,
+    allow_hwm_bootstrap: bool,
+    recover_tail_from_mirror: bool,
     ca_signer: SignerConfig,
     bundle_signer: Option<SignerConfig>,
     mirror_spki: PathBuf,
@@ -219,17 +269,25 @@ struct ResolvedConfig {
     log_prefix: Option<String>,
     ca_validity: Option<(u64, u64)>,
     restricted_listen: SocketAddr,
-    public_listen: SocketAddr,
+    public_listen: Option<SocketAddr>,
+    public_origin: String,
+    trust_export_dir: Option<PathBuf>,
+    trust_publish_url: Option<String>,
+    trust_publish_root: Option<PathBuf>,
     admin_listen: Option<SocketAddr>,
     shutdown_timeout: Duration,
     max_mirror_lag: Option<u64>,
     restricted_cert: PathBuf,
     restricted_key: PathBuf,
-    public_cert: PathBuf,
-    public_key: PathBuf,
+    public_cert: Option<PathBuf>,
+    public_key: Option<PathBuf>,
     client_auth_root: PathBuf,
     mirror_url: Option<String>,
     mirror_root: Option<PathBuf>,
+    mirror_monitor_url: Option<String>,
+    mirror_monitor_root: Option<PathBuf>,
+    hwm_file: Option<PathBuf>,
+    hwm_command: Option<HwmCommandConfig>,
     caa: Option<(String, Vec<SocketAddr>)>,
 }
 
@@ -269,16 +327,27 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .clone()
         .or_else(|| file.restricted_key.clone())
         .ok_or(StartupError::Message("restricted-key is required"))?;
+    let disable_public_listen = args
+        .disable_public_listen
+        .or(file.disable_public_listen)
+        .unwrap_or(false);
     let public_cert = args
         .public_cert
         .clone()
-        .or_else(|| file.public_cert.clone())
-        .ok_or(StartupError::Message("public-cert is required"))?;
-    let public_key = args
-        .public_key
-        .clone()
-        .or_else(|| file.public_key.clone())
-        .ok_or(StartupError::Message("public-key is required"))?;
+        .or_else(|| file.public_cert.clone());
+    let public_key = args.public_key.clone().or_else(|| file.public_key.clone());
+    if !disable_public_listen {
+        if public_cert.is_none() {
+            return Err(StartupError::Message("public-cert is required"));
+        }
+        if public_key.is_none() {
+            return Err(StartupError::Message("public-key is required"));
+        }
+    } else if args.public_listen.is_some() || file.public_listen.is_some() {
+        return Err(StartupError::Message(
+            "cannot configure public-listen when disable-public-listen is true",
+        ));
+    }
     let client_auth_root = args
         .client_auth_root
         .clone()
@@ -304,6 +373,12 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .allow_documentation_pen
         .or(file.allow_documentation_pen)
         .unwrap_or(false);
+    let allow_software_signer_in_production = args
+        .allow_software_signer_in_production
+        .or(file.allow_software_signer_in_production)
+        .unwrap_or(false);
+    let allow_hwm_bootstrap = args.allow_hwm_bootstrap;
+    let recover_tail_from_mirror = args.recover_tail_from_mirror;
 
     let ca_signer = resolve_signer_config(
         true,
@@ -404,6 +479,13 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
             .any(|suffix| !namespace_is_test(suffix))
     });
     identity.validate_pen_policy(issues_outside_test, allow_documentation_pen)?;
+    let uses_software_signer = matches!(ca_signer, SignerConfig::Software { .. })
+        || matches!(bundle_signer, Some(SignerConfig::Software { .. }));
+    if issues_outside_test && uses_software_signer && !allow_software_signer_in_production {
+        return Err(StartupError::Message(
+            "software signer backend is refused outside .test without --allow-software-signer-in-production",
+        ));
+    }
 
     let mirror_url = args.mirror_url.clone().or_else(|| file.mirror_url.clone());
     let mirror_root = args
@@ -412,6 +494,65 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .or_else(|| file.mirror_root.clone());
     if mirror_url.is_some() != mirror_root.is_some() {
         return Err(StartupError::Message("mirror url and mirror root"));
+    }
+    let mirror_monitor_url = args
+        .mirror_monitor_url
+        .clone()
+        .or_else(|| file.mirror_monitor_url.clone());
+    let explicit_monitor_root = args
+        .mirror_monitor_root
+        .clone()
+        .or_else(|| file.mirror_monitor_root.clone());
+    if mirror_monitor_url.is_none() && explicit_monitor_root.is_some() {
+        return Err(StartupError::Message(
+            "mirror-monitor-root requires mirror-monitor-url",
+        ));
+    }
+    let mirror_monitor_root = if mirror_monitor_url.is_some() {
+        Some(
+            explicit_monitor_root
+                .or_else(|| mirror_root.clone())
+                .ok_or(StartupError::Message(
+                    "mirror-monitor-url requires mirror-monitor-root or mirror-root",
+                ))?,
+        )
+    } else {
+        None
+    };
+
+    let trust_export_dir = args
+        .trust_export_dir
+        .clone()
+        .or_else(|| file.trust_export_dir.clone());
+    let trust_publish_url = args
+        .trust_publish_url
+        .clone()
+        .or_else(|| file.trust_publish_url.clone());
+    let trust_publish_root = args
+        .trust_publish_root
+        .clone()
+        .or_else(|| file.trust_publish_root.clone());
+    if trust_publish_url.is_some() != trust_publish_root.is_some() {
+        return Err(StartupError::Message(
+            "trust-publish-url and trust-publish-root must be paired",
+        ));
+    }
+
+    let hwm_file = args.hwm_file.clone().or_else(|| file.hwm_file.clone());
+    let hwm_command = file.hwm_command.clone();
+    if hwm_file.is_some() && hwm_command.is_some() {
+        return Err(StartupError::Message(
+            "cannot configure both hwm_file and [hwm_command]",
+        ));
+    }
+    if let Some(ref path) = hwm_file {
+        let store = FileHighWaterMarkStore::new(path)?;
+        store.ensure_outside_dir(&log_dir)?;
+        if issues_outside_test && store.is_same_filesystem(&log_dir)? {
+            return Err(StartupError::Message(
+                "hwm-file must reside on a separate filesystem/volume from log-dir outside .test",
+            ));
+        }
     }
 
     let ca_not_before = args.ca_not_before.or(file.ca_not_before);
@@ -451,10 +592,15 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .restricted_listen
         .or(file.restricted_listen)
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8445)));
-    let public_listen = args
-        .public_listen
-        .or(file.public_listen)
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8443)));
+    let public_listen = if disable_public_listen {
+        None
+    } else {
+        Some(
+            args.public_listen
+                .or(file.public_listen)
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8443))),
+        )
+    };
     let admin_listen = args.admin_listen.or(file.admin_listen);
     let shutdown_timeout_secs = args
         .shutdown_timeout_secs
@@ -472,12 +618,26 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
             "log-prefix is required for non-documentation PEN or non-.test namespaces",
         ));
     }
+    let public_origin = args
+        .public_trust_origin
+        .clone()
+        .or_else(|| file.public_trust_origin.clone())
+        .unwrap_or_else(|| match public_listen {
+            Some(addr) => format!("https://{addr}"),
+            None => log_prefix
+                .clone()
+                .unwrap_or_else(|| identity.default_log_prefix()),
+        });
 
     Ok(ResolvedConfig {
         log_dir,
         sqlite,
         identity,
+        issues_outside_test,
         allow_documentation_pen,
+        allow_software_signer_in_production,
+        allow_hwm_bootstrap,
+        recover_tail_from_mirror,
         ca_signer,
         bundle_signer,
         mirror_spki,
@@ -488,6 +648,10 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         ca_validity,
         restricted_listen,
         public_listen,
+        public_origin,
+        trust_export_dir,
+        trust_publish_url,
+        trust_publish_root,
         admin_listen,
         shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
         max_mirror_lag,
@@ -498,6 +662,10 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         client_auth_root,
         mirror_url,
         mirror_root,
+        mirror_monitor_url,
+        mirror_monitor_root,
+        hwm_file,
+        hwm_command,
         caa,
     })
 }
@@ -817,12 +985,106 @@ async fn main() -> Result<(), StartupError> {
         _ => None,
     };
 
+    let mirror_monitor_config = match (cfg.mirror_monitor_url, cfg.mirror_monitor_root) {
+        (Some(url), Some(root)) => {
+            let pem = std::fs::read_to_string(&root)?;
+            let monitor_root_certs = pqtls::certs_from_pem(&pem)?;
+            let _ = pqtls::root_store(&monitor_root_certs)?;
+            let monitor_client = MirrorClient::new(&url, Some(&pem))?;
+            Some((monitor_client, monitor_root_certs))
+        }
+        _ => None,
+    };
+
+    let trust_publish_config = match (cfg.trust_publish_url, cfg.trust_publish_root) {
+        (Some(url), Some(root)) => {
+            let pem = std::fs::read_to_string(&root)?;
+            let publish_root_certs = pqtls::certs_from_pem(&pem)?;
+            let _ = pqtls::root_store(&publish_root_certs)?;
+            let publish_client = MirrorClient::new(&url, Some(&pem))?;
+            Some((publish_client, publish_root_certs))
+        }
+        _ => None,
+    };
+
+    let hwm_store: Option<Arc<dyn HighWaterMarkStore>> = if let Some(path) = cfg.hwm_file {
+        let store = FileHighWaterMarkStore::new(&path)?;
+        store.ensure_outside_dir(&cfg.log_dir)?;
+        if store.is_same_filesystem(&cfg.log_dir)? {
+            if cfg.issues_outside_test {
+                return Err(StartupError::Message(
+                    "hwm-file must reside on a separate filesystem/volume from log-dir outside .test",
+                ));
+            }
+            tracing::warn!(
+                hwm_file = %path.display(),
+                log_dir = %cfg.log_dir.display(),
+                "hwm-file shares a filesystem with log-dir; place hwm-file on an independent volume in production"
+            );
+        }
+        Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
+    } else if let Some(cmd_cfg) = cfg.hwm_command {
+        let store = CommandHighWaterMarkStore::new(&cmd_cfg)?;
+        Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
+    } else {
+        None
+    };
+
     let signer = open_signer(SignerRole::CaCosigner, &cfg.ca_signer)?;
     let bundle_signer = match &cfg.bundle_signer {
         Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
         None => None,
     };
     let mirror = load_public_key(&cfg.mirror_spki, MlDsaLevel::L44)?;
+
+    if cfg.recover_tail_from_mirror {
+        let Some((monitor_client, _)) = &mirror_monitor_config else {
+            return Err(StartupError::Message(
+                "--recover-tail-from-mirror requires --mirror-monitor-url",
+            ));
+        };
+        let Some(hwm) = hwm_store else {
+            return Err(StartupError::Message(
+                "--recover-tail-from-mirror requires --hwm-file or [hwm_command]",
+            ));
+        };
+        let issuer = arkavo_ca::mirror::recover_tail_from_mirror(
+            &cfg.log_dir,
+            signer.as_ref(),
+            &cfg.sqlite,
+            cfg.identity.clone(),
+            hwm,
+            monitor_client,
+            &mirror,
+        )
+        .await?;
+        issuer.checkpoint_wal()?;
+        tracing::info!(
+            log_size = issuer.log().size(),
+            checkpoint_size = issuer.log().checkpoint_size(),
+            "ca.dr.tail_recovered"
+        );
+        return Ok(());
+    }
+
+    let mirror_checkpoint = match &mirror_monitor_config {
+        Some((monitor_client, _)) => {
+            match monitor_client
+                .fetch_checkpoint(&cfg.identity, signer.public_key(), &mirror)
+                .await?
+            {
+                Some(verified) => {
+                    tracing::info!(
+                        mirror_checkpoint_size = verified.size,
+                        "ca.startup.mirror_checkpoint_verified"
+                    );
+                    Some(MirrorStartupCheck::Verified(verified))
+                }
+                None => Some(MirrorStartupCheck::NoCheckpointPublished),
+            }
+        }
+        None => None,
+    };
 
     let mut client_registrations = Vec::with_capacity(cfg.ra_clients.len());
     let mut client_spkis: Vec<(String, Vec<u8>)> = Vec::with_capacity(cfg.ra_clients.len());
@@ -844,13 +1106,22 @@ async fn main() -> Result<(), StartupError> {
     }
 
     let restricted_chain = pqtls::load_certs(&cfg.restricted_cert)?;
-    let public_chain = pqtls::load_certs(&cfg.public_cert)?;
+    let public_chain = match &cfg.public_cert {
+        Some(path) => Some(pqtls::load_certs(path)?),
+        None => None,
+    };
     let client_root_certs = pqtls::load_certs(&cfg.client_auth_root)?;
     let client_roots = pqtls::root_store(&client_root_certs)?;
     let restricted_leaf = certificate_spki(first_cert(&restricted_chain)?)?;
-    let public_leaf = certificate_spki(first_cert(&public_chain)?)?;
     let _ = MlDsaPublicKey::from_spki_der(&restricted_leaf)?;
-    let _ = MlDsaPublicKey::from_spki_der(&public_leaf)?;
+    let public_leaf = match &public_chain {
+        Some(chain) => {
+            let leaf = certificate_spki(first_cert(chain)?)?;
+            let _ = MlDsaPublicKey::from_spki_der(&leaf)?;
+            Some(leaf)
+        }
+        None => None,
+    };
     let client_root_spkis = chain_spkis(&client_root_certs)?;
     let mirror_root_spkis = match &mirror_config {
         Some((_, certs)) => chain_spkis(certs)?,
@@ -863,8 +1134,10 @@ async fn main() -> Result<(), StartupError> {
         ("ca-cosigner", cosigner_spki.as_slice()),
         ("mirror", mirror_spki.as_slice()),
         ("restricted-leaf", restricted_leaf.as_slice()),
-        ("public-leaf", public_leaf.as_slice()),
     ];
+    if let Some(leaf) = &public_leaf {
+        distinct.push(("public-leaf", leaf.as_slice()));
+    }
     for (label, spki) in &client_spkis {
         distinct.push((label.as_str(), spki.as_slice()));
     }
@@ -879,24 +1152,39 @@ async fn main() -> Result<(), StartupError> {
     }
     require_distinct_spkis(distinct)?;
 
-    let mut blocked_spkis = vec![restricted_leaf, public_leaf];
+    let mut blocked_spkis = vec![restricted_leaf];
+    if let Some(leaf) = public_leaf {
+        blocked_spkis.push(leaf);
+    }
     blocked_spkis.extend(client_root_spkis);
     blocked_spkis.extend(mirror_root_spkis);
     let restricted_key = pqtls::load_private_key(&cfg.restricted_key)?;
-    let public_key = pqtls::load_private_key(&cfg.public_key)?;
     let restricted_tls =
         pqtls::server_config(restricted_chain, restricted_key, Some(client_roots))?;
-    let public_tls = pqtls::server_config(public_chain, public_key, None)?;
+    let public_tls = match (public_chain, &cfg.public_key) {
+        (Some(chain), Some(key_path)) => {
+            let public_key = pqtls::load_private_key(key_path)?;
+            Some(Arc::new(pqtls::server_config(chain, public_key, None)?))
+        }
+        _ => None,
+    };
+
+    if cfg.allow_hwm_bootstrap {
+        tracing::warn!(
+            "--allow-hwm-bootstrap is enabled; use ONLY for one-time migration onto a brand-new external HWM store and remove it before steady-state operation"
+        );
+    }
 
     let state = CaHttp::open(CaHttpConfig {
         log_dir: cfg.log_dir,
         database: cfg.sqlite,
         identity: cfg.identity.clone(),
         allow_documentation_pen: cfg.allow_documentation_pen,
+        allow_software_signer_in_production: cfg.allow_software_signer_in_production,
         signer,
         mirror,
         clients: client_registrations,
-        public_origin: format!("https://{}", cfg.public_listen),
+        public_origin: cfg.public_origin,
         bundle_signer,
         log_prefix_url: cfg.log_prefix,
         ca_validity: cfg.ca_validity,
@@ -904,7 +1192,36 @@ async fn main() -> Result<(), StartupError> {
         max_active_landmarks: Some(cfg.max_active_landmarks),
         caa,
         max_mirror_lag: cfg.max_mirror_lag,
+        hwm_store,
+        allow_hwm_bootstrap: cfg.allow_hwm_bootstrap,
+        mirror_checkpoint,
     })?;
+
+    let initial_landmark = state.latest_landmark_number().await;
+    let initial_trust_exported = if let Some(ref export_dir) = cfg.trust_export_dir {
+        let _ = state.export_trust_artifacts(export_dir)?;
+        tracing::info!(dir = %export_dir.display(), "trust.artifacts.exported");
+        Some(initial_landmark)
+    } else {
+        None
+    };
+    let (trust_publish_client, initial_trust_pushed) = match trust_publish_config {
+        Some((client, _)) => match state.publish_trust_artifacts_with_client(&client).await {
+            Ok(()) => {
+                tracing::info!(url = %client.base_url(), "trust.artifacts.published");
+                (Some(client), Some(initial_landmark))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    url = %client.base_url(),
+                    error = %err,
+                    "initial trust artifact publish failed; will retry in background"
+                );
+                (Some(client), None)
+            }
+        },
+        None => (None, None),
+    };
 
     tracing::info!(
         ca_id = %cfg.identity.ca_id_dotted(),
@@ -912,7 +1229,7 @@ async fn main() -> Result<(), StartupError> {
         log_number = cfg.identity.log_number(),
         log_origin = %cfg.identity.log_origin(),
         restricted_listen = %cfg.restricted_listen,
-        public_listen = %cfg.public_listen,
+        public_listen = ?cfg.public_listen,
         admin_listen = ?cfg.admin_listen,
         "ca.started"
     );
@@ -920,9 +1237,10 @@ async fn main() -> Result<(), StartupError> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain_timeout = cfg.shutdown_timeout;
     let restricted_tls = Arc::new(restricted_tls);
-    let public_tls = Arc::new(public_tls);
     let landmark_interval =
         (cfg.landmark_interval_secs > 0).then(|| Duration::from_secs(cfg.landmark_interval_secs));
+    let export_dir_for_loop = cfg.trust_export_dir.clone();
+    let publish_client_for_loop = trust_publish_client.clone();
 
     let (mirror_thread, mirror_done_rx) = match mirror_config {
         Some((mirror_client, _)) => {
@@ -944,6 +1262,8 @@ async fn main() -> Result<(), StartupError> {
                 runtime.block_on(async move {
                     let mut last_landmark_check = tokio::time::Instant::now();
                     let mut last_published_landmark: Option<u64> = None;
+                    let mut last_exported_trust_landmark: Option<u64> = initial_trust_exported;
+                    let mut last_pushed_trust_landmark: Option<u64> = initial_trust_pushed;
                     loop {
                         if *mirror_shutdown.borrow() {
                             break;
@@ -1015,6 +1335,40 @@ async fn main() -> Result<(), StartupError> {
                                 }
                             }
                         }
+                        let latest_trust = publisher.latest_landmark_number().await;
+                        if let Some(ref dir) = export_dir_for_loop
+                            && last_exported_trust_landmark != Some(latest_trust)
+                        {
+                            match publisher.export_trust_artifacts(dir) {
+                                Ok(_) => {
+                                    last_exported_trust_landmark = Some(latest_trust);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("trust artifact export failed: {err}");
+                                }
+                            }
+                        }
+                        if let Some(ref client) = publish_client_for_loop
+                            && last_pushed_trust_landmark != Some(latest_trust)
+                        {
+                            tokio::select! {
+                                biased;
+                                () = wait_shutdown(&mut mirror_shutdown) => break,
+                                res = publisher.publish_trust_artifacts_with_client(client) => match res {
+                                    Ok(()) => {
+                                        last_pushed_trust_landmark = Some(latest_trust);
+                                        tracing::info!(
+                                            latest_landmark = latest_trust,
+                                            url = %client.base_url(),
+                                            "trust.artifacts.published"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("trust artifact publish failed: {err}");
+                                    }
+                                }
+                            }
+                        }
                         tokio::select! {
                             biased;
                             () = wait_shutdown(&mut mirror_shutdown) => break,
@@ -1030,33 +1384,86 @@ async fn main() -> Result<(), StartupError> {
         None => (None, None),
     };
 
+    // If `--trust-publish-url` is configured WITHOUT `--mirror-url` and the
+    // startup push failed, spawn a lightweight background retry task so the
+    // initial push is still retried until it succeeds or shutdown begins.
+    let trust_retry_handle = if mirror_thread.is_none()
+        && initial_trust_pushed.is_none()
+        && let Some(client) = trust_publish_client
+    {
+        let publisher = state.clone();
+        let mut retry_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut retry_shutdown) => break,
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if *retry_shutdown.borrow() {
+                    break;
+                }
+                match publisher.publish_trust_artifacts_with_client(&client).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            url = %client.base_url(),
+                            "trust.artifacts.published"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            url = %client.base_url(),
+                            error = %err,
+                            "trust artifact publish retry failed"
+                        );
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // Isolate the unauthenticated public listener onto its own bounded Tokio
-    // runtime so a connection flood on :8443 cannot starve restricted issuance.
-    let (public_tx, mut public_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
-    let public_listen = cfg.public_listen;
-    let public_state = state.clone();
-    let mut public_shutdown = shutdown_rx.clone();
-    let public_thread = std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .and_then(|runtime| {
-                runtime.block_on(async move {
-                    let listener = tokio::net::TcpListener::bind(public_listen).await?;
-                    serve_tls_until_with_drain(
-                        listener,
-                        public_tls,
-                        public_router(public_state),
-                        MAX_PUBLIC_CONNECTIONS,
-                        drain_timeout,
-                        wait_shutdown(&mut public_shutdown),
-                    )
-                    .await
-                })
+    // runtime when enabled. Operators running with `--disable-public-listen`
+    // avoid binding any unauthenticated listener inside CA Core entirely.
+    let (public_thread, mut public_rx) = match (cfg.public_listen, public_tls) {
+        (Some(public_listen), Some(public_tls)) => {
+            if !public_listen.ip().is_loopback() {
+                tracing::warn!(
+                    public_listen = %public_listen,
+                    "public listener is bound to a non-loopback address inside CA Core; prefer --disable-public-listen with --trust-export-dir or --trust-publish-url for zero internet ingress"
+                );
+            }
+            let (public_tx, public_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+            let public_state = state.clone();
+            let mut public_shutdown = shutdown_rx.clone();
+            let handle = std::thread::spawn(move || {
+                let result = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .and_then(|runtime| {
+                        runtime.block_on(async move {
+                            let listener = tokio::net::TcpListener::bind(public_listen).await?;
+                            serve_tls_until_with_drain(
+                                listener,
+                                public_tls,
+                                public_router(public_state),
+                                MAX_PUBLIC_CONNECTIONS,
+                                drain_timeout,
+                                wait_shutdown(&mut public_shutdown),
+                            )
+                            .await
+                        })
+                    });
+                let _ = public_tx.send(result);
             });
-        let _ = public_tx.send(result);
-    });
+            (Some(handle), Some(public_rx))
+        }
+        _ => (None, None),
+    };
 
     let mut admin_handle = match cfg.admin_listen {
         Some(addr) => {
@@ -1100,7 +1507,7 @@ async fn main() -> Result<(), StartupError> {
 
     let mut fatal_error: Option<StartupError> = None;
     let mut restricted_done = false;
-    let mut public_done = false;
+    let mut public_done = public_rx.is_none();
     let mut admin_done = admin_handle.is_none();
 
     tokio::select! {
@@ -1115,7 +1522,12 @@ async fn main() -> Result<(), StartupError> {
                 Err(err) => fatal_error = Some(err.into()),
             }
         }
-        result = &mut public_rx => {
+        result = async {
+            match public_rx.as_mut() {
+                Some(rx) => rx.await,
+                None => std::future::pending().await,
+            }
+        } => {
             public_done = true;
             match result {
                 Ok(Ok(())) => {}
@@ -1141,6 +1553,9 @@ async fn main() -> Result<(), StartupError> {
     // Signal all listeners and the mirror publisher to stop accepting new work and drain
     // concurrently against a single bounded deadline.
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = trust_retry_handle {
+        handle.abort();
+    }
     let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
 
     let restricted_drain = async {
@@ -1167,10 +1582,12 @@ async fn main() -> Result<(), StartupError> {
     let public_drain = async {
         if public_done {
             true
-        } else {
-            tokio::time::timeout_at(drain_deadline, &mut public_rx)
+        } else if let Some(mut rx) = public_rx {
+            tokio::time::timeout_at(drain_deadline, &mut rx)
                 .await
                 .is_ok()
+        } else {
+            true
         }
     };
     let mirror_drain = async {
@@ -1184,7 +1601,9 @@ async fn main() -> Result<(), StartupError> {
         tokio::join!(restricted_drain, admin_drain, public_drain, mirror_drain);
 
     if public_stopped {
-        let _ = public_thread.join();
+        if let Some(handle) = public_thread {
+            let _ = handle.join();
+        }
     } else {
         tracing::warn!("public listener drain timed out");
     }
@@ -1388,7 +1807,28 @@ mod tests {
             )
             .is_err()
         );
-        // With non-32473 PEN, explicit --log-prefix, and CAA issuer, succeeds.
+        // Software signer outside .test without --allow-software-signer-in-production fails closed (#25).
+        assert!(
+            resolve_config(
+                &parse(&[
+                    "--ca-trust-anchor-id",
+                    "54321.1001",
+                    "--mirror-trust-anchor-id",
+                    "54321.1002",
+                    "--log-number",
+                    "2",
+                    "--log-prefix",
+                    "https://ca.arkavo.net/mtc/ca/54321.1001",
+                    "--ra-namespace-suffix",
+                    "arkavo.net",
+                    "--caa-issuer-domain",
+                    "ca.arkavo.net",
+                ]),
+                &CaFileConfig::default(),
+            )
+            .is_err()
+        );
+        // With non-32473 PEN, explicit --log-prefix, CAA issuer, and software-signer opt-in, succeeds.
         let cfg = resolve_config(
             &parse(&[
                 "--ca-trust-anchor-id",
@@ -1399,6 +1839,7 @@ mod tests {
                 "2",
                 "--log-prefix",
                 "https://ca.arkavo.net/mtc/ca/54321.1001",
+                "--allow-software-signer-in-production",
                 "--ra-namespace-suffix",
                 "arkavo.net",
                 "--caa-issuer-domain",
@@ -1420,11 +1861,12 @@ mod tests {
             servers.iter().map(ToString::to_string).collect::<Vec<_>>(),
             ["127.0.0.1:53", "[::1]:5353"]
         );
-        // With explicit --allow-documentation-pen and --log-prefix, 32473 outside .test succeeds.
+        // With explicit --allow-documentation-pen, --allow-software-signer-in-production, and --log-prefix, 32473 outside .test succeeds.
         assert!(
             resolve_config(
                 &parse(&[
                     "--allow-documentation-pen",
+                    "--allow-software-signer-in-production",
                     "--log-prefix",
                     "https://ca.arkavo.net/mtc/ca/32473.1001",
                     "--ra-namespace-suffix",
@@ -1462,7 +1904,7 @@ mod tests {
             )
             .is_err()
         );
-        // With --allow-private-namespace and --log-prefix, .corp.internal succeeds without CAA.
+        // With --allow-private-namespace, --allow-software-signer-in-production, and --log-prefix, .corp.internal succeeds without CAA.
         let cfg = resolve_config(
             &parse(&[
                 "--ca-trust-anchor-id",
@@ -1472,6 +1914,7 @@ mod tests {
                 "--log-prefix",
                 "https://ca.corp.internal/mtc/ca/54321.1001",
                 "--allow-private-namespace",
+                "--allow-software-signer-in-production",
                 "--ra-namespace-suffix",
                 ".corp.internal",
             ]),
@@ -1563,6 +2006,7 @@ public_key = "/etc/ca/public.key"
 client_auth_root = "/etc/ca/client-root.pem"
 log_prefix = "https://ca.arkavo.net/mtc/ca/32473.1001"
 allow_documentation_pen = true
+allow_software_signer_in_production = true
 caa_issuer_domain = "ca.arkavo.net"
 
 [[ra_clients]]
@@ -1688,11 +2132,63 @@ passphrase_file = "/run/secrets/pass"
             ],
             &["--log-number", "0"],
             &["--log-number", "6"],
+            &[
+                "--disable-public-listen",
+                "--public-listen",
+                "127.0.0.1:8443",
+            ],
+            &["--hwm-file", "l/hwm.json"],
+            &["--trust-publish-url", "https://trust.example.net"],
+            &[
+                "--mirror-monitor-url",
+                "https://mirror.example.net/mtc/ca/32473.1001/1",
+            ],
         ] {
             assert!(
                 resolve_config(&parse(bad), &CaFileConfig::default()).is_err(),
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn disable_public_listen_does_not_require_public_tls_files() {
+        let args = Args::try_parse_from([
+            "arkavo-ca",
+            "--log-dir",
+            "l",
+            "--sqlite",
+            "s",
+            "--ca-cosigner",
+            "c",
+            "--mirror-spki",
+            "m",
+            "--ra-client-spki",
+            "r",
+            "--restricted-cert",
+            "rc",
+            "--restricted-key",
+            "rk",
+            "--client-auth-root",
+            "car",
+            "--disable-public-listen",
+            "--trust-export-dir",
+            "export",
+            "--hwm-file",
+            "external-hwm.json",
+        ])
+        .expect("args");
+        let cfg = resolve_config(&args, &CaFileConfig::default()).expect("config");
+        assert!(cfg.public_listen.is_none());
+        assert!(cfg.public_cert.is_none());
+        assert!(cfg.public_key.is_none());
+        assert_eq!(
+            cfg.trust_export_dir.as_deref(),
+            Some(std::path::Path::new("export"))
+        );
+        assert_eq!(
+            cfg.hwm_file.as_deref(),
+            Some(std::path::Path::new("external-hwm.json"))
+        );
     }
 }
