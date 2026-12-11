@@ -369,7 +369,7 @@ impl HashReader for SimulatedTailHashes<'_> {
 #[must_use]
 pub struct IssuanceLog {
     dir: PathBuf,
-    _lock: File,
+    _lock: WriterLock,
     identity: CaIdentity,
     public: MlDsaPublicKey,
     size: u64,
@@ -1886,10 +1886,29 @@ fn sign_checkpoint_note(
     Ok(note.to_bytes())
 }
 
-fn lock_dir(dir: &Path) -> Result<File, LogError> {
-    let file = File::create(dir.join(LOCK_FILE))?;
+/// Exclusive writer-lock guard that explicitly releases the `flock` on drop.
+///
+/// Relying on `close(2)` alone leaves the lock held if a sibling thread
+/// briefly duplicates the open file description during `fork(2)` before
+/// `execve(2)` closes `O_CLOEXEC` descriptors. Calling `File::unlock` on drop
+/// releases the open file description's lock immediately.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_dir(dir: &Path) -> Result<WriterLock, LogError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(WriterLock(file)),
         Err(TryLockError::WouldBlock) => Err(LogError::Locked),
         Err(TryLockError::Error(err)) => Err(LogError::Io(err)),
     }
@@ -2994,5 +3013,22 @@ mod tests {
         ));
         log.checkpoint_at(&signer, nb + 86_400)
             .expect("within 24h window");
+    }
+
+    #[test]
+    fn writer_lock_drop_unlocks_even_with_duplicated_open_file_description() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock = lock_dir(dir.path()).expect("initial lock");
+        assert!(matches!(lock_dir(dir.path()), Err(LogError::Locked)));
+
+        // Simulate a concurrent fork() holding a duplicate descriptor to the
+        // same open file description until execve() closes O_CLOEXEC handles.
+        let _dup = lock.0.try_clone().expect("clone lock fd");
+        drop(lock);
+
+        let relocked =
+            lock_dir(dir.path()).expect("WriterLock::drop must unlock before close even if dup'd");
+        assert!(matches!(lock_dir(dir.path()), Err(LogError::Locked)));
+        drop(relocked);
     }
 }
