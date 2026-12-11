@@ -52,6 +52,7 @@ const CHECKPOINT_FILE: &str = "checkpoint";
 const COVERAGE_JOURNAL: &str = "coverage.log";
 const LEGACY_COVERAGE_FILE: &str = "coverage";
 const LANDMARKS_FILE: &str = "landmarks.log";
+const LANDMARKS_INTENT_FILE: &str = "landmarks.intent";
 const LOCK_FILE: &str = "writer.lock";
 const COVERAGE_HEADER: &[u8] = b"v1\n";
 const LANDMARKS_HEADER: &[u8] = b"v1\n";
@@ -377,6 +378,7 @@ pub struct IssuanceLog {
     recent_intervals: VecDeque<Interval>,
     coverage_len: u64,
     landmarks: Vec<AllocatedLandmark>,
+    pending_landmark: Option<AllocatedLandmark>,
     note: Vec<u8>,
     timestamp: Option<u64>,
     hwm: Option<(Arc<dyn HighWaterMarkStore>, HighWaterMark)>,
@@ -453,6 +455,8 @@ impl IssuanceLog {
         if let Some(store) = hwm_store {
             let _ = log.preflight_hwm_read(store.as_ref(), allow_hwm_bootstrap)?;
             log.attach_fenced_hwm(store, allow_hwm_bootstrap)?;
+        } else {
+            log.discard_uncommitted_landmark_intent();
         }
         Ok(log)
     }
@@ -482,6 +486,7 @@ impl IssuanceLog {
         verify_tiles_streaming(&dir, size)?;
         let loaded = load_checkpoint(&dir, signer.public_key(), &identity, size)?;
         let landmarks = load_landmarks(&dir, size)?;
+        let pending_landmark = load_landmark_intent(&dir, &landmarks, size)?;
         Ok(Self {
             dir,
             _lock: lock,
@@ -493,6 +498,7 @@ impl IssuanceLog {
             recent_intervals: loaded.recent_intervals,
             coverage_len: loaded.coverage_len,
             landmarks,
+            pending_landmark,
             note: loaded.note,
             timestamp: loaded.timestamp,
             hwm: None,
@@ -557,8 +563,29 @@ impl IssuanceLog {
                 leased = store.advance_landmark(&leased, latest_lm.number, latest_lm.tree_size)?;
             }
         }
+        // Reconcile any write-ahead `landmarks.intent` left by a crash around
+        // `store.advance_landmark`: roll forward `landmarks.log` if the HWM
+        // durably committed that exact landmark, otherwise discard the stale intent.
+        if let Some(pending) = self.pending_landmark.take() {
+            if leased.landmark_number == pending.number
+                && leased.landmark_tree_size == pending.tree_size
+            {
+                let mut next = self.landmarks.clone();
+                next.push(pending);
+                let encoded = encode_landmarks_journal(&next);
+                tiles::write_durably(&self.dir.join(LANDMARKS_FILE), &encoded)?;
+                self.landmarks = next;
+            }
+            clear_landmark_intent(&self.dir);
+        }
         self.hwm = Some((store, leased));
         Ok(())
+    }
+
+    pub(crate) fn discard_uncommitted_landmark_intent(&mut self) {
+        if self.pending_landmark.take().is_some() {
+            clear_landmark_intent(&self.dir);
+        }
     }
 
     fn validate_against_hwm(&self, hwm: &HighWaterMark) -> Result<(), LogError> {
@@ -586,18 +613,27 @@ impl IssuanceLog {
             ));
         }
         if hwm.landmark_number > 0 {
-            let Some(local_lm) = self
+            if let Some(local_lm) = self
                 .landmarks
                 .iter()
                 .find(|lm| lm.number == hwm.landmark_number)
-            else {
+            {
+                if local_lm.tree_size != hwm.landmark_tree_size {
+                    return Err(LogError::RollbackDetected(
+                        "local landmark tree size diverges from external high-water mark",
+                    ));
+                }
+            } else if let Some(pending) = self.pending_landmark
+                && pending.number == hwm.landmark_number
+                && pending.tree_size == hwm.landmark_tree_size
+                && pending.tree_size <= checkpoint_size
+            {
+                // Crash occurred after `advance_landmark` committed to the external
+                // HWM and before `landmarks.log` was atomically replaced. Phase 2
+                // will roll forward `landmarks.log` from `landmarks.intent`.
+            } else {
                 return Err(LogError::RollbackDetected(
                     "local landmark history is behind external high-water mark",
-                ));
-            };
-            if local_lm.tree_size != hwm.landmark_tree_size {
-                return Err(LogError::RollbackDetected(
-                    "local landmark tree size diverges from external high-water mark",
                 ));
             }
         }
@@ -1090,23 +1126,59 @@ impl IssuanceLog {
         // Durably advance the external fenced high-water mark BEFORE emitting any
         // CA subtree or checkpoint signature; fail closed if fencing or CAS fails.
         if let Some((store, current_hwm)) = &mut self.hwm {
-            match store.advance(current_hwm, size, root.0) {
+            let advance_result = store.advance(current_hwm, size, root.0);
+            match advance_result {
                 Ok(updated) => *current_hwm = updated,
                 Err(HwmError::Conflict) => {
                     // Recover cleanly if a previous helper call timed out after
-                    // committing this exact (size, root) under OUR fencing token.
-                    if let Ok(Some(fresh)) =
-                        store.read(self.identity.log_origin(), self.identity.log_number())
-                        && fresh.fencing_token == current_hwm.fencing_token
-                        && fresh.size == size
-                        && fresh.root == root.0
-                        && fresh.landmark_number == current_hwm.landmark_number
-                        && fresh.landmark_tree_size == current_hwm.landmark_tree_size
-                    {
-                        *current_hwm = fresh;
-                    } else {
-                        self.poisoned = true;
-                        return Err(LogError::HighWaterMark(HwmError::Conflict));
+                    // committing under OUR fencing token (either this exact size
+                    // or an earlier prefix whose Merkle root matches our local log).
+                    let fresh = store
+                        .read(self.identity.log_origin(), self.identity.log_number())
+                        .ok()
+                        .flatten();
+                    match fresh {
+                        Some(fresh)
+                            if fresh.fencing_token == current_hwm.fencing_token
+                                && fresh.size == size
+                                && fresh.root == root.0
+                                && fresh.landmark_number == current_hwm.landmark_number
+                                && fresh.landmark_tree_size == current_hwm.landmark_tree_size =>
+                        {
+                            *current_hwm = fresh;
+                        }
+                        Some(fresh)
+                            if fresh.fencing_token == current_hwm.fencing_token
+                                && fresh.size < size
+                                && fresh.landmark_number == current_hwm.landmark_number
+                                && fresh.landmark_tree_size == current_hwm.landmark_tree_size
+                                && (fresh.size == 0
+                                    || tree_hash(
+                                        fresh.size,
+                                        &DiskHashes {
+                                            dir: &self.dir,
+                                            size: self.size,
+                                        },
+                                    )
+                                    .is_ok_and(|h| h.0 == fresh.root)) =>
+                        {
+                            match store.advance(&fresh, size, root.0) {
+                                Ok(updated) => *current_hwm = updated,
+                                Err(err) => {
+                                    if matches!(
+                                        err,
+                                        HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
+                                    ) {
+                                        self.poisoned = true;
+                                    }
+                                    return Err(LogError::HighWaterMark(err));
+                                }
+                            }
+                        }
+                        _ => {
+                            self.poisoned = true;
+                            return Err(LogError::HighWaterMark(HwmError::Conflict));
+                        }
                     }
                 }
                 Err(err) => {
@@ -1362,26 +1434,60 @@ impl IssuanceLog {
             expiry,
             allocated_at: now,
         };
-        // Durably advance external landmark HWM BEFORE persisting landmarks.log
-        // so a restored snapshot can never re-allocate `number` at an older size.
+        // Write durable local `landmarks.intent` BEFORE advancing the external
+        // landmark HWM so a crash or timeout between HWM commit and `landmarks.log`
+        // replacement cleanly rolls forward on restart, while a restored pre-landmark
+        // snapshot (lacking `landmarks.intent`) still fails closed as a rollback.
+        if self.hwm.is_some() {
+            tiles::write_durably(
+                &self.dir.join(LANDMARKS_INTENT_FILE),
+                &encode_landmark_intent(allocated),
+            )?;
+        }
         if let Some((store, current_hwm)) = &mut self.hwm {
             match store.advance_landmark(current_hwm, number, target_tree_size) {
                 Ok(updated) => *current_hwm = updated,
                 Err(HwmError::Conflict) => {
-                    if let Ok(Some(fresh)) =
-                        store.read(self.identity.log_origin(), self.identity.log_number())
-                        && fresh.fencing_token == current_hwm.fencing_token
-                        && fresh.landmark_number == number
-                        && fresh.landmark_tree_size == target_tree_size
-                    {
-                        *current_hwm = fresh;
-                    } else {
-                        self.poisoned = true;
-                        return Err(LogError::HighWaterMark(HwmError::Conflict));
+                    let fresh = store
+                        .read(self.identity.log_origin(), self.identity.log_number())
+                        .ok()
+                        .flatten();
+                    match fresh {
+                        Some(fresh)
+                            if fresh.fencing_token == current_hwm.fencing_token
+                                && fresh.landmark_number == number
+                                && fresh.landmark_tree_size == target_tree_size =>
+                        {
+                            *current_hwm = fresh;
+                        }
+                        Some(fresh)
+                            if fresh.fencing_token == current_hwm.fencing_token
+                                && fresh.landmark_number == prev_number
+                                && fresh.landmark_tree_size == prev_tree_size
+                                && fresh.size <= self.size =>
+                        {
+                            match store.advance_landmark(&fresh, number, target_tree_size) {
+                                Ok(updated) => *current_hwm = updated,
+                                Err(err) => {
+                                    if matches!(
+                                        err,
+                                        HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
+                                    ) {
+                                        self.poisoned = true;
+                                    }
+                                    return Err(LogError::HighWaterMark(err));
+                                }
+                            }
+                        }
+                        _ => {
+                            self.poisoned = true;
+                            return Err(LogError::HighWaterMark(HwmError::Conflict));
+                        }
                     }
                 }
                 Err(err) => {
                     if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                        clear_landmark_intent(&self.dir);
                         self.poisoned = true;
                     }
                     return Err(LogError::HighWaterMark(err));
@@ -1395,6 +1501,7 @@ impl IssuanceLog {
             self.poisoned = true;
             return Err(err.into());
         }
+        clear_landmark_intent(&self.dir);
         self.landmarks = next;
         Ok(Some(allocated))
     }
@@ -2273,6 +2380,85 @@ fn encode_landmarks_journal(landmarks: &[AllocatedLandmark]) -> Vec<u8> {
         );
     }
     out.into_bytes()
+}
+
+fn encode_landmark_intent(lm: AllocatedLandmark) -> Vec<u8> {
+    format!(
+        "v1\n{} {} {} {}\n",
+        lm.number, lm.tree_size, lm.expiry, lm.allocated_at
+    )
+    .into_bytes()
+}
+
+fn clear_landmark_intent(dir: &Path) {
+    let _ = fs::remove_file(dir.join(LANDMARKS_INTENT_FILE));
+}
+
+fn load_landmark_intent(
+    dir: &Path,
+    existing: &[AllocatedLandmark],
+    tree_size: u64,
+) -> Result<Option<AllocatedLandmark>, LogError> {
+    let bytes = match fs::read(dir.join(LANDMARKS_INTENT_FILE)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| LogError::Diverged)?;
+    if !text.ends_with('\n') || text.contains('\r') {
+        return Err(LogError::Diverged);
+    }
+    let Some(rest) =
+        text.strip_prefix(std::str::from_utf8(LANDMARKS_HEADER).map_err(|_| LogError::Diverged)?)
+    else {
+        return Err(LogError::Diverged);
+    };
+    let mut lines = rest.split_terminator('\n');
+    let Some(line) = lines.next() else {
+        return Err(LogError::Diverged);
+    };
+    if lines.next().is_some() {
+        return Err(LogError::Diverged);
+    }
+    let mut parts = line.split(' ');
+    let number = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+    let lm_size = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+    let expiry = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+    let allocated_at = parse_u64(parts.next().ok_or(LogError::Diverged)?)?;
+    if parts.next().is_some() {
+        return Err(LogError::Diverged);
+    }
+    let intent = AllocatedLandmark {
+        number,
+        tree_size: lm_size,
+        expiry,
+        allocated_at,
+    };
+    // If `landmarks.log` already persisted this exact landmark (crash happened
+    // between replacing `landmarks.log` and deleting `landmarks.intent`), clean up.
+    if existing.last().copied() == Some(intent) {
+        clear_landmark_intent(dir);
+        return Ok(None);
+    }
+    let (prev_number, prev_size, prev_expiry, prev_allocated_at) =
+        existing.last().map_or((0, 0, 0, 0), |lm| {
+            (lm.number, lm.tree_size, lm.expiry, lm.allocated_at)
+        });
+    let expected_number = prev_number.checked_add(1).ok_or(LogError::Diverged)?;
+    if number != expected_number
+        || number > MAX_LANDMARK_VALUE
+        || lm_size == 0
+        || lm_size > MAX_LANDMARK_VALUE
+        || lm_size > tree_size
+        || lm_size <= prev_size
+        || expiry == 0
+        || expiry < prev_expiry
+        || allocated_at == 0
+        || allocated_at < prev_allocated_at
+    {
+        return Err(LogError::Diverged);
+    }
+    Ok(Some(intent))
 }
 
 fn load_landmarks(dir: &Path, tree_size: u64) -> Result<Vec<AllocatedLandmark>, LogError> {

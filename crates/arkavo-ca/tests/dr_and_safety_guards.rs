@@ -2414,7 +2414,8 @@ fn strict_fs_guard_rejects_self_owned_and_group_writable_parents() {
         FileGuardError::ParentGroupOrWorldWritable
     ));
 
-    // Root-owned system binary passes strict production policy cleanly!
+    // Root-owned system binary passes strict production policy cleanly
+    // (including merged-/usr hosts where `/bin` is a root-owned symlink to `usr/bin`)!
     assert!(
         check_hardened_file_with_policy(
             Path::new("/bin/echo"),
@@ -2422,6 +2423,266 @@ fn strict_fs_guard_rejects_self_owned_and_group_writable_parents() {
         )
         .is_ok()
     );
+
+    // Self-owned symlink pointing to `/usr/bin` MUST still be rejected under strict policy!
+    let evil_bin = dir.path().join("evil-bin");
+    std::os::unix::fs::symlink("/usr/bin", &evil_bin).expect("symlink parent");
+    if let Ok(out) = std::process::Command::new("/usr/bin/id").arg("-u").output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() != "0"
+    {
+        let sym_err = check_hardened_file_with_policy(
+            &evil_bin.join("env"),
+            FileGuardPolicy::strict_executable(),
+        )
+        .expect_err("self-owned symlink parent must fail closed");
+        assert!(matches!(sym_err, FileGuardError::ParentOwnedByCurrentUser));
+    }
+}
+
+#[test]
+fn landmark_intent_rolls_forward_after_crash_between_hwm_and_landmarks_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let now = now_secs();
+
+    // 1. Issue 2 certs, checkpoint, cosign, and allocate landmark 1.
+    let lm1 = {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("li0", "li0.example.test", now),
+                now,
+            )
+            .expect("li0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("li1", "li1.example.test", now),
+                now,
+            )
+            .expect("li1");
+        issuer.checkpoint(signer.as_ref()).expect("cp 2");
+        issuer.record_mirror_cosigned_size(2).expect("cosigned 2");
+        let lm1 = issuer
+            .allocate_landmark(now + 10)
+            .expect("allocate lm1")
+            .expect("lm1");
+        issuer.checkpoint_wal().expect("wal");
+        lm1
+    };
+    assert!(!log_dir.join("landmarks.intent").exists());
+
+    // 2. Simulate crash right AFTER `store.advance_landmark` committed landmark 1
+    //    and BEFORE `landmarks.log` was atomically replaced: `landmarks.log` is absent,
+    //    `landmarks.intent` carries the durable pending landmark 1 record.
+    std::fs::remove_file(log_dir.join("landmarks.log")).expect("remove landmarks.log");
+    std::fs::write(
+        log_dir.join("landmarks.intent"),
+        format!(
+            "v1\n{} {} {} {}\n",
+            lm1.number, lm1.tree_size, lm1.expiry, lm1.allocated_at
+        ),
+    )
+    .expect("write intent");
+
+    {
+        let recovered = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("crash between HWM advance_landmark and landmarks.log must roll forward");
+        assert_eq!(recovered.log().landmarks(), &[lm1]);
+        assert!(
+            !log_dir.join("landmarks.intent").exists(),
+            "intent file must be cleaned up after roll-forward"
+        );
+        recovered.checkpoint_wal().expect("wal");
+    }
+
+    // 3. Simulate crash BEFORE `store.advance_landmark` committed landmark 2:
+    //    stale `landmarks.intent` for landmark 2 while HWM is still at landmark 1
+    //    must be discarded cleanly on restart.
+    {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open 3");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("li2", "li2.example.test", now),
+                now,
+            )
+            .expect("li2");
+        issuer.checkpoint(signer.as_ref()).expect("cp 3");
+        issuer.checkpoint_wal().expect("wal");
+    }
+    std::fs::write(
+        log_dir.join("landmarks.intent"),
+        format!("v1\n2 3 {} {}\n", lm1.expiry + 100, lm1.allocated_at + 100),
+    )
+    .expect("write uncommitted intent 2");
+    let reopened = Issuer::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        Some(hwm_store),
+    )
+    .expect("uncommitted intent before HWM advance must be discarded cleanly");
+    assert_eq!(reopened.log().landmarks(), &[lm1]);
+    assert!(!log_dir.join("landmarks.intent").exists());
+}
+
+#[test]
+fn tail_recovery_resumes_cleanly_after_crash_between_log_tail_and_sqlite_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::new(InMemoryHighWaterMarkStore::new());
+    let log_dir = dir.path().join("log");
+    let db_path = dir.path().join("ca.db");
+    let snap2_db = dir.path().join("snap2.db");
+    let now = now_secs();
+
+    let cp4 = {
+        let mut issuer = Issuer::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("cr0", "cr0.example.test", now),
+                now,
+            )
+            .expect("cr0");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("cr1", "cr1.example.test", now),
+                now,
+            )
+            .expect("cr1");
+        issuer.checkpoint(signer.as_ref()).expect("cp 2");
+        issuer.record_mirror_cosigned_size(2).expect("cosigned 2");
+        issuer.checkpoint_wal().expect("wal");
+        std::fs::copy(&db_path, &snap2_db).expect("snap2 db");
+
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("cr2", "cr2.example.test", now),
+                now,
+            )
+            .expect("cr2");
+        issuer
+            .issue(
+                &Client::v0(),
+                "ra-1",
+                &issue_req("cr3", "cr3.example.test", now),
+                now,
+            )
+            .expect("cr3");
+        let cp4 = issuer.checkpoint(signer.as_ref()).expect("cp 4");
+        issuer.checkpoint_wal().expect("wal");
+        cp4
+    };
+    let mirror_cp = arkavo_ca::MirrorCheckpoint {
+        size: cp4.size,
+        hash: cp4.hash,
+        ca_timestamp: cp4.timestamp,
+        ca_note: cp4.note.clone(),
+    };
+
+    // Simulate a crash right AFTER committing the recovered log tail (size 4)
+    // and BEFORE `insert_recovered_batch` wrote rows 2..4 to SQLite (still at size 2).
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = db_path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+    std::fs::copy(&snap2_db, &db_path).expect("restore stale sqlite only");
+
+    // 1. Normal startup MUST still fail closed with Diverged (never silently accept missing rows).
+    let normal_err = Issuer::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity.clone(),
+        Some(Arc::clone(&hwm_store)),
+    );
+    assert!(
+        matches!(normal_err, Err(IssueError::Log(LogError::Diverged))),
+        "normal startup must fail closed when SQLite rows are behind log"
+    );
+
+    // 2. Re-running `recover_tail_from_mirror_entries` (with empty missing_entries since
+    //    local_size == mirror_cp.size == 4) cleanly repairs SQLite rows [2..4) and mirror_state!
+    {
+        let recovered = Issuer::recover_tail_from_mirror_entries(
+            &log_dir,
+            signer.as_ref(),
+            &db_path,
+            identity.clone(),
+            Arc::clone(&hwm_store),
+            &mirror_cp,
+            &[],
+        )
+        .expect("re-running tail recovery must repair unindexed SQLite rows");
+        assert_eq!(recovered.log().size(), 4);
+        assert_eq!(recovered.mirror_cosigned_size().expect("cosigned"), 4);
+        recovered.checkpoint_wal().expect("wal");
+    }
+
+    // 3. Normal startup now succeeds and can issue entry 4!
+    let mut reopened = Issuer::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        &db_path,
+        identity,
+        Some(hwm_store),
+    )
+    .expect("normal startup succeeds after resumable tail recovery");
+    let logged = reopened
+        .issue(
+            &Client::v0(),
+            "ra-1",
+            &issue_req("cr4", "cr4.example.test", now),
+            now,
+        )
+        .expect("issue entry 4");
+    assert_eq!(logged.index, 4);
 }
 
 // Keep unused imports check clean if needed.

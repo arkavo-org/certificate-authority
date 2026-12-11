@@ -150,10 +150,31 @@ pub fn check_parent_directory(
     forbid_owner_control: bool,
     allow_self_owned: bool,
 ) -> Result<(), FileGuardError> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Err(FileGuardError::InvalidParentDir);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return Err(FileGuardError::InvalidParentDir),
     };
-    let meta = std::fs::symlink_metadata(parent).map_err(|_| FileGuardError::InvalidParentDir)?;
+    let link_meta =
+        std::fs::symlink_metadata(parent).map_err(|_| FileGuardError::InvalidParentDir)?;
+    let meta = if link_meta.file_type().is_symlink() {
+        // Allow OS-managed symlinked directories (e.g. merged-/usr `/bin -> usr/bin`)
+        // only when the symlink itself is NOT owned by the unprivileged CA user, and
+        // validate the resolved target directory below.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if forbid_owner_control {
+                let euid = current_euid().ok_or(FileGuardError::CannotVerifyOwnership)?;
+                if euid != 0 && link_meta.uid() == euid && !allow_self_owned {
+                    return Err(FileGuardError::ParentOwnedByCurrentUser);
+                }
+            }
+        }
+        std::fs::metadata(parent).map_err(|_| FileGuardError::InvalidParentDir)?
+    } else {
+        link_meta
+    };
     if !meta.is_dir() {
         return Err(FileGuardError::InvalidParentDir);
     }

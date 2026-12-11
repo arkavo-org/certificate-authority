@@ -235,11 +235,6 @@ pub struct CaFileConfig {
     /// leases, or etcd transactions).
     #[serde(default)]
     pub hwm_command: Option<HwmCommandConfig>,
-    /// Explicit one-time opt-in allowing a brand-new (absent) external high-water mark
-    /// store to be bootstrapped from an existing local log that already has a signed
-    /// checkpoint. Never enable this during DR restores!
-    #[serde(default)]
-    pub allow_hwm_bootstrap: Option<bool>,
 
     // --- CAA ---
     /// Issuer domain accepted in RFC 8659 CAA `issue` properties.

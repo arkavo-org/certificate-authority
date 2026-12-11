@@ -223,10 +223,11 @@ struct Args {
     /// Optional external file-backed fenced high-water mark path (must reside outside `--log-dir`).
     #[arg(long)]
     hwm_file: Option<PathBuf>,
-    /// Explicit one-time migration opt-in allowing an empty external HWM store to be
-    /// initialized from an already non-empty local log. Leave unset/false in steady state.
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    allow_hwm_bootstrap: Option<bool>,
+    /// Explicit one-time CLI-only migration opt-in allowing an empty external HWM store
+    /// to be initialized from an already non-empty local log. Intentionally omitted from
+    /// TOML config so it cannot be left enabled permanently.
+    #[arg(long, default_value_t = false)]
+    allow_hwm_bootstrap: bool,
     /// Explicitly recover missing local tail entries `[local_size..mirror_size)` from
     /// `--mirror-monitor-url` verified against `--hwm-file` / `[hwm_command]`, then exit.
     #[arg(long, default_value_t = false)]
@@ -376,10 +377,7 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         .allow_software_signer_in_production
         .or(file.allow_software_signer_in_production)
         .unwrap_or(false);
-    let allow_hwm_bootstrap = args
-        .allow_hwm_bootstrap
-        .or(file.allow_hwm_bootstrap)
-        .unwrap_or(false);
+    let allow_hwm_bootstrap = args.allow_hwm_bootstrap;
     let recover_tail_from_mirror = args.recover_tail_from_mirror;
 
     let ca_signer = resolve_signer_config(
@@ -1171,6 +1169,12 @@ async fn main() -> Result<(), StartupError> {
         _ => None,
     };
 
+    if cfg.allow_hwm_bootstrap {
+        tracing::warn!(
+            "--allow-hwm-bootstrap is enabled; use ONLY for one-time migration onto a brand-new external HWM store and remove it before steady-state operation"
+        );
+    }
+
     let state = CaHttp::open(CaHttpConfig {
         log_dir: cfg.log_dir,
         database: cfg.sqlite,
@@ -1380,6 +1384,47 @@ async fn main() -> Result<(), StartupError> {
         None => (None, None),
     };
 
+    // If `--trust-publish-url` is configured WITHOUT `--mirror-url` and the
+    // startup push failed, spawn a lightweight background retry task so the
+    // initial push is still retried until it succeeds or shutdown begins.
+    let trust_retry_handle = if mirror_thread.is_none()
+        && initial_trust_pushed.is_none()
+        && let Some(client) = trust_publish_client
+    {
+        let publisher = state.clone();
+        let mut retry_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut retry_shutdown) => break,
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if *retry_shutdown.borrow() {
+                    break;
+                }
+                match publisher.publish_trust_artifacts_with_client(&client).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            url = %client.base_url(),
+                            "trust.artifacts.published"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            url = %client.base_url(),
+                            error = %err,
+                            "trust artifact publish retry failed"
+                        );
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // Isolate the unauthenticated public listener onto its own bounded Tokio
     // runtime when enabled. Operators running with `--disable-public-listen`
     // avoid binding any unauthenticated listener inside CA Core entirely.
@@ -1508,6 +1553,9 @@ async fn main() -> Result<(), StartupError> {
     // Signal all listeners and the mirror publisher to stop accepting new work and drain
     // concurrently against a single bounded deadline.
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = trust_retry_handle {
+        handle.abort();
+    }
     let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);
 
     let restricted_drain = async {

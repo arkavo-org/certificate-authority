@@ -405,7 +405,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO issuances (
+                "INSERT OR IGNORE INTO issuances (
                     issuance_id, client_kid, request_id, body_sha256, profile, state,
                     serial, log_number, log_index, csr_der, identifiers_json,
                     not_before, not_after, certificate_pem, created_at, entry_sha256,

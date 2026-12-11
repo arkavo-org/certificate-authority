@@ -363,6 +363,68 @@ struct PreparedRecoveredRow {
     not_after: i64,
 }
 
+fn prepare_recovered_row(
+    log_number: u16,
+    index: u64,
+    raw: &[u8],
+    decoded: &MtcLogEntry,
+    issuer_dn: &Name,
+) -> Result<PreparedRecoveredRow, IssueError> {
+    let MtcLogEntryBody::Tbs(tbs) = &decoded.body else {
+        return Err(LogError::Diverged.into());
+    };
+    if tbs.issuer != *issuer_dn {
+        return Err(LogError::Diverged.into());
+    }
+    let not_before = tbs.validity.not_before.to_unix_duration().as_secs();
+    let not_after = tbs.validity.not_after.to_unix_duration().as_secs();
+    let san_ext = tbs
+        .extensions
+        .as_deref()
+        .and_then(|exts| {
+            exts.iter()
+                .find(|ext| ext.extn_id == ID_CE_SUBJECT_ALT_NAME)
+        })
+        .ok_or(LogError::Diverged)?;
+    let san =
+        SubjectAltName::from_der(san_ext.extn_value.as_bytes()).map_err(|_| LogError::Diverged)?;
+    let mut identifiers = Vec::with_capacity(san.0.len());
+    for name in &san.0 {
+        let GeneralName::DnsName(dns) = name else {
+            return Err(LogError::Diverged.into());
+        };
+        identifiers.push(Identifier {
+            kind: "dns".to_owned(),
+            value: dns.as_str().to_owned(),
+            validation: Validation {
+                method: "recovered".to_owned(),
+                validated_at: not_before,
+            },
+        });
+    }
+    let identifiers_json = serde_json::to_string(&identifiers).map_err(|_| IssueError::Encoding)?;
+    let entry_digest = digest(&SHA256, raw);
+    let mut digest_bytes = [0u8; 32];
+    digest_bytes.copy_from_slice(entry_digest.as_ref());
+    let serial = format_serial(mtc::pack_serial(log_number, index).map_err(|_| LogError::Serial)?);
+    let issuance_id = format!("recovered-{log_number}-{index}");
+    let request_id = format!("recovered-{log_number}-{index}");
+    let log_index_i64 = i64::try_from(index).map_err(|_| IssueError::Encoding)?;
+    let not_before_i64 = i64::try_from(not_before).map_err(|_| IssueError::Encoding)?;
+    let not_after_i64 = i64::try_from(not_after).map_err(|_| IssueError::Encoding)?;
+    Ok(PreparedRecoveredRow {
+        issuance_id,
+        request_id,
+        digest_bytes,
+        serial,
+        log_number: i64::from(log_number),
+        log_index: log_index_i64,
+        identifiers_json,
+        not_before: not_before_i64,
+        not_after: not_after_i64,
+    })
+}
+
 impl Issuer {
     /// Opens the log (with default documentation-PEN test identity) and SQLite index
     /// (WAL, mode `0600`).
@@ -479,6 +541,8 @@ impl Issuer {
                 }
                 None => {}
             }
+        } else {
+            issuer.log.discard_uncommitted_landmark_intent();
         }
         Ok(issuer)
     }
@@ -488,6 +552,16 @@ impl Issuer {
         signer: &dyn Signer,
         db_path: &Path,
     ) -> Result<Self, IssueError> {
+        let (issuer, _) = Self::finish_open_with_mode(log, signer, db_path, false)?;
+        Ok(issuer)
+    }
+
+    fn finish_open_with_mode(
+        log: IssuanceLog,
+        signer: &dyn Signer,
+        db_path: &Path,
+        allow_missing_sqlite_tail: bool,
+    ) -> Result<(Self, u64), IssueError> {
         let store = Store::open(db_path)?;
         let mut issuer = Self {
             log,
@@ -521,13 +595,17 @@ impl Issuer {
             }
             issuer.recover_append()?;
         }
-        if count != issuer.log.size() {
+        if allow_missing_sqlite_tail {
+            if count > issuer.log.size() {
+                return Err(LogError::Diverged.into());
+            }
+        } else if count != issuer.log.size() {
             return Err(LogError::Diverged.into());
         }
         if issuer.store.mirror_cosigned_size()? > issuer.log.checkpoint_size() {
             return Err(LogError::Diverged.into());
         }
-        Ok(issuer)
+        Ok((issuer, count))
     }
 
     /// Verifies on startup that the local log has not rolled back behind a
@@ -585,138 +663,102 @@ impl Issuer {
         mirror_checkpoint: &MirrorCheckpoint,
         missing_entries: &[Vec<u8>],
     ) -> Result<Self, IssueError> {
-        // Phase 1: open local state and validate HWM + entries strictly in memory
-        // without acquiring the fencing lease or writing any bytes to disk.
+        // Phase 1: open local state (allowing an unindexed log tail left by a
+        // crash between committing the log tail and inserting the SQLite batch)
+        // and validate HWM + entries strictly in memory without acquiring the
+        // fencing lease or writing any bytes to disk.
         let log = IssuanceLog::open_local_unattached(log_dir, signer, identity)?;
-        let mut issuer = Self::finish_open(log, signer, db_path)?;
+        let (mut issuer, sql_count) = Self::finish_open_with_mode(log, signer, db_path, true)?;
         let preflight_hwm = issuer.log.preflight_tail_recovery(
             hwm_store.as_ref(),
             mirror_checkpoint.size,
             mirror_checkpoint.hash,
         )?;
         let start_size = issuer.log.size();
-        if mirror_checkpoint.size <= start_size {
-            issuer.verify_against_mirror_checkpoint(mirror_checkpoint)?;
-            issuer.log.attach_fenced_hwm_for_tail_recovery(
-                hwm_store,
-                &preflight_hwm,
+        let decoded_tail = if start_size < mirror_checkpoint.size {
+            issuer.log.verify_recovered_tail_in_memory(
+                signer,
+                missing_entries,
                 mirror_checkpoint.size,
                 mirror_checkpoint.hash,
-            )?;
-            return Ok(issuer);
-        }
-
-        let decoded_entries = issuer.log.verify_recovered_tail_in_memory(
-            signer,
-            missing_entries,
-            mirror_checkpoint.size,
-            mirror_checkpoint.hash,
-            &mirror_checkpoint.ca_note,
-            &preflight_hwm,
-        )?;
+                &mirror_checkpoint.ca_note,
+                &preflight_hwm,
+            )?
+        } else {
+            issuer.verify_against_mirror_checkpoint(mirror_checkpoint)?;
+            Vec::new()
+        };
 
         let log_number = issuer.log.identity().log_number();
         let ca_id = issuer.log.identity().ca_trust_anchor_id().clone();
         let issuer_dn = ca_id.distinguished_name().map_err(|_| LogError::Diverged)?;
-        let mut prepared = Vec::with_capacity(decoded_entries.len());
-        for (offset, (raw, decoded)) in missing_entries.iter().zip(&decoded_entries).enumerate() {
+        let target_size = start_size.max(mirror_checkpoint.size);
+        let missing_sql_count = usize::try_from(target_size.saturating_sub(sql_count))
+            .map_err(|_| IssueError::Encoding)?;
+        let mut prepared = Vec::with_capacity(missing_sql_count);
+
+        // First reconstruct any rows already committed to the log but missing
+        // from SQLite (e.g. crash between `adopt_recovered_mirror_tail` and
+        // `insert_recovered_batch`).
+        for index in sql_count..start_size {
+            let raw = issuer.log.entry(index)?;
+            let decoded = MtcLogEntry::decode(&raw).map_err(|_| LogError::Diverged)?;
+            prepared.push(prepare_recovered_row(
+                log_number, index, &raw, &decoded, &issuer_dn,
+            )?);
+        }
+        // Then prepare rows for the newly fetched mirror tail entries.
+        for (offset, (raw, decoded)) in missing_entries.iter().zip(&decoded_tail).enumerate() {
             let index = start_size
                 .checked_add(offset as u64)
                 .ok_or(IssueError::Encoding)?;
-            let MtcLogEntryBody::Tbs(tbs) = &decoded.body else {
-                return Err(LogError::Diverged.into());
-            };
-            if tbs.issuer != issuer_dn {
-                return Err(LogError::Diverged.into());
-            }
-            let not_before = tbs.validity.not_before.to_unix_duration().as_secs();
-            let not_after = tbs.validity.not_after.to_unix_duration().as_secs();
-            let san_ext = tbs
-                .extensions
-                .as_deref()
-                .and_then(|exts| {
-                    exts.iter()
-                        .find(|ext| ext.extn_id == ID_CE_SUBJECT_ALT_NAME)
-                })
-                .ok_or(LogError::Diverged)?;
-            let san = SubjectAltName::from_der(san_ext.extn_value.as_bytes())
-                .map_err(|_| LogError::Diverged)?;
-            let mut identifiers = Vec::with_capacity(san.0.len());
-            for name in &san.0 {
-                let GeneralName::DnsName(dns) = name else {
-                    return Err(LogError::Diverged.into());
-                };
-                identifiers.push(Identifier {
-                    kind: "dns".to_owned(),
-                    value: dns.as_str().to_owned(),
-                    validation: Validation {
-                        method: "recovered".to_owned(),
-                        validated_at: not_before,
-                    },
-                });
-            }
-            let identifiers_json =
-                serde_json::to_string(&identifiers).map_err(|_| IssueError::Encoding)?;
-            let entry_digest = digest(&SHA256, raw);
-            let mut digest_bytes = [0u8; 32];
-            digest_bytes.copy_from_slice(entry_digest.as_ref());
-            let serial =
-                format_serial(mtc::pack_serial(log_number, index).map_err(|_| LogError::Serial)?);
-            let issuance_id = format!("recovered-{log_number}-{index}");
-            let request_id = format!("recovered-{log_number}-{index}");
-            let log_index_i64 = i64::try_from(index).map_err(|_| IssueError::Encoding)?;
-            let not_before_i64 = i64::try_from(not_before).map_err(|_| IssueError::Encoding)?;
-            let not_after_i64 = i64::try_from(not_after).map_err(|_| IssueError::Encoding)?;
-            prepared.push(PreparedRecoveredRow {
-                issuance_id,
-                request_id,
-                digest_bytes,
-                serial,
-                log_number: i64::from(log_number),
-                log_index: log_index_i64,
-                identifiers_json,
-                not_before: not_before_i64,
-                not_after: not_after_i64,
-            });
+            prepared.push(prepare_recovered_row(
+                log_number, index, raw, decoded, &issuer_dn,
+            )?);
         }
 
-        // Phase 2: claim the fencing lease, commit the verified log tail, and
-        // insert all recovered SQLite rows + mirror_state in ONE transaction.
+        // Phase 2: claim the fencing lease, commit the verified log tail (if
+        // needed), and insert all missing recovered SQLite rows + mirror_state
+        // idempotently in ONE transaction.
         issuer.log.attach_fenced_hwm_for_tail_recovery(
             hwm_store,
             &preflight_hwm,
             mirror_checkpoint.size,
             mirror_checkpoint.hash,
         )?;
-        issuer.log.adopt_recovered_mirror_tail(
-            signer,
-            missing_entries,
-            mirror_checkpoint.size,
-            mirror_checkpoint.hash,
-            &mirror_checkpoint.ca_note,
-        )?;
-        let rows: Vec<NewIssuance<'_>> = prepared
-            .iter()
-            .map(|row| NewIssuance {
-                issuance_id: &row.issuance_id,
-                client_kid: RECOVERED_CLIENT_KID,
-                request_id: &row.request_id,
-                body_sha256: &row.digest_bytes,
-                profile: Profile::MtcTlsServer.as_str(),
-                serial: &row.serial,
-                log_number: row.log_number,
-                log_index: row.log_index,
-                csr_der: &[],
-                identifiers_json: &row.identifiers_json,
-                not_before: row.not_before,
-                not_after: row.not_after,
-                created_at: row.not_before,
-                entry_sha256: &row.digest_bytes,
-            })
-            .collect();
-        issuer
-            .store
-            .insert_recovered_batch(&rows, mirror_checkpoint.size)?;
+        if start_size < mirror_checkpoint.size {
+            issuer.log.adopt_recovered_mirror_tail(
+                signer,
+                missing_entries,
+                mirror_checkpoint.size,
+                mirror_checkpoint.hash,
+                &mirror_checkpoint.ca_note,
+            )?;
+        }
+        if !prepared.is_empty() || issuer.store.mirror_cosigned_size()? < mirror_checkpoint.size {
+            let rows: Vec<NewIssuance<'_>> = prepared
+                .iter()
+                .map(|row| NewIssuance {
+                    issuance_id: &row.issuance_id,
+                    client_kid: RECOVERED_CLIENT_KID,
+                    request_id: &row.request_id,
+                    body_sha256: &row.digest_bytes,
+                    profile: Profile::MtcTlsServer.as_str(),
+                    serial: &row.serial,
+                    log_number: row.log_number,
+                    log_index: row.log_index,
+                    csr_der: &[],
+                    identifiers_json: &row.identifiers_json,
+                    not_before: row.not_before,
+                    not_after: row.not_after,
+                    created_at: row.not_before,
+                    entry_sha256: &row.digest_bytes,
+                })
+                .collect();
+            issuer
+                .store
+                .insert_recovered_batch(&rows, mirror_checkpoint.size)?;
+        }
         Ok(issuer)
     }
 
