@@ -16,6 +16,7 @@ arkavo-aws.workspace = true
 arkavo-ca.workspace = true
 arkavo-ca-api.workspace = true
 aws-lc-rs.workspace = true
+base64.workspace = true
 clap.workspace = true
 der.workspace = true
 rcgen.workspace = true
@@ -30,7 +31,6 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 mtc.workspace = true
 mtc-rustls.workspace = true
 rustls.workspace = true

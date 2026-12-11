@@ -8,7 +8,7 @@ use arkavo_ca::SignerRole;
 use arkavo_mtc_ctl::{
     AwsKmsCeremonyArgs, CtlError, KeygenRole, KmsWrapCommandConfig, ServiceCertRole,
     VerifyWiringArgs, aws_kms_ceremony, init_internal_pki, issue_service_cert, keygen,
-    seal_key_with_kms, stage_keys, verify_wiring,
+    seal_key_with_kms, stage_keys, stage_keys_from_env_json, verify_wiring,
 };
 use clap::{Parser, Subcommand};
 
@@ -168,15 +168,25 @@ enum Command {
         #[arg(long = "service-key")]
         service_key: Vec<PathBuf>,
     },
-    /// Copy mounted Secret files into an in-memory tmpfs directory as exact 0600 non-symlink files.
+    /// Copy mounted Secret files or ECS Secrets Manager JSON bundles into exact 0600 non-symlink files.
     StageKeys {
-        /// Source directory containing mounted Kubernetes Secret files.
-        #[arg(long)]
-        src: PathBuf,
-        /// Destination directory (typically an in-memory emptyDir tmpfs mount).
+        /// Source directory containing mounted Kubernetes Secret files (mutually exclusive with `--from-env-json`).
+        #[arg(
+            long,
+            conflicts_with = "from_env_json",
+            required_unless_present = "from_env_json"
+        )]
+        src: Option<PathBuf>,
+        /// Environment variable containing a JSON secret bundle (ECS Fargate Secrets Manager mode).
+        #[arg(long, conflicts_with = "src", required_unless_present = "src")]
+        from_env_json: Option<String>,
+        /// Destination directory for staged key files (tmpfs emptyDir on K8s or ephemeral volume on Fargate).
         #[arg(long)]
         dst: PathBuf,
-        /// Require `--dst` to reside on a Linux `tmpfs`/`ramfs` mount (`/proc/self/mountinfo`).
+        /// Optional destination directory for staged config files (`config` section of `--from-env-json`).
+        #[arg(long, requires = "from_env_json")]
+        config_dst: Option<PathBuf>,
+        /// Require `--dst` (and `--config-dst`) to reside on a Linux `tmpfs`/`ramfs` mount (`/proc/self/mountinfo`).
         #[arg(long, default_value_t = false)]
         require_tmpfs: bool,
         /// Permit replacing existing regular destination files (still refuses symlinks).
@@ -390,11 +400,27 @@ fn run(cli: Cli) -> Result<String, CtlError> {
         }
         Command::StageKeys {
             src,
+            from_env_json,
             dst,
+            config_dst,
             require_tmpfs,
             force,
         } => {
-            let out = stage_keys(&src, &dst, require_tmpfs, force)?;
+            let out = match (src, from_env_json) {
+                (Some(src_dir), None) => stage_keys(&src_dir, &dst, require_tmpfs, force)?,
+                (None, Some(env_var)) => stage_keys_from_env_json(
+                    &env_var,
+                    &dst,
+                    config_dst.as_deref(),
+                    require_tmpfs,
+                    force,
+                )?,
+                _ => {
+                    return Err(CtlError::Validation(
+                        "stage-keys requires exactly one of --src or --from-env-json".to_owned(),
+                    ));
+                }
+            };
             to_json(&out)
         }
         Command::Ceremony {
