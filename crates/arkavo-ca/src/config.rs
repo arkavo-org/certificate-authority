@@ -229,6 +229,14 @@ pub struct CaFileConfig {
     /// PEM trust root for `mirror_url` (paired with `mirror_url`).
     #[serde(default)]
     pub mirror_root: Option<PathBuf>,
+    /// Optional ML-DSA client certificate chain PEM presented for PQ-mTLS to `mirror_url`
+    /// (paired with `mirror_client_key`; must be issued by a dedicated mirror client-auth root,
+    /// distinct from `client_auth_root` and `mirror_root`).
+    #[serde(default)]
+    pub mirror_client_cert: Option<PathBuf>,
+    /// Optional ML-DSA client private key PEM (mode `0600`) paired with `mirror_client_cert`.
+    #[serde(default)]
+    pub mirror_client_key: Option<PathBuf>,
     /// Optional HTTPS mirror monitoring/public prefix URL (e.g., `https://mirror/mtc/ca/<id>/<log>`)
     /// checked on startup to detect disk rollback against `GET <url>/checkpoint`.
     #[serde(default)]

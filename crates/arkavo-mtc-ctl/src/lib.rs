@@ -665,6 +665,8 @@ pub struct VerifyWiringArgs {
     pub server_root: Option<PathBuf>,
     /// Internal client-auth root CA certificate PEM (ML-DSA-87, CA:TRUE).
     pub client_auth_root: Option<PathBuf>,
+    /// Dedicated CA-to-mirror client-auth root CA certificate PEM (ML-DSA-87, CA:TRUE).
+    pub mirror_client_auth_root: Option<PathBuf>,
     /// Service TLS leaf certificate PEMs (ML-DSA, CA:FALSE).
     pub service_certs: Vec<PathBuf>,
     /// Service TLS private key PEMs (`0600`, ML-DSA).
@@ -683,8 +685,10 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
     let mut entries: Vec<(String, MlDsaPublicKey, PathBuf)> = Vec::new();
     let mut kms_pins: Vec<(String, String, String, String)> = Vec::new();
 
+    let mut ca_mirror_client_cert_path: Option<PathBuf> = None;
     if let Some(cfg_path) = &args.ca_config {
         let cfg = CaFileConfig::load(cfg_path)?;
+        ca_mirror_client_cert_path.clone_from(&cfg.mirror_client_cert);
         collect_from_ca_config(&cfg, &mut entries, &mut kms_pins)?;
     }
 
@@ -753,9 +757,42 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
             "--client-auth-root",
         )?;
     }
+    if let Some(p) = &args.mirror_client_auth_root {
+        let pem = fs::read_to_string(p)?;
+        let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
+        record_role_identity(
+            &mut entries,
+            "mirror-client-auth-root",
+            pub_key,
+            p,
+            "--mirror-client-auth-root",
+        )?;
+    }
+    if let Some(cert_path) = &ca_mirror_client_cert_path {
+        let pem = fs::read_to_string(cert_path)?;
+        verify_pem_chain_not_signed_by_root_files(
+            &pem,
+            &[
+                args.client_auth_root.as_deref(),
+                args.server_root.as_deref(),
+            ],
+            "mirror_client_cert must be issued by a dedicated mirror client-auth root, not client_auth_root or server_root",
+        )?;
+        if let Some(mirror_root_path) = &args.mirror_client_auth_root {
+            verify_pem_chain_signed_by_root_file(
+                &pem,
+                mirror_root_path,
+                "mirror_client_cert does not chain to --mirror-client-auth-root",
+            )?;
+        }
+    }
     let mut service_cert_spkis: Vec<Vec<u8>> = entries
         .iter()
-        .filter(|(role, _, _)| role == "ca-restricted-leaf" || role == "ca-public-leaf")
+        .filter(|(role, _, _)| {
+            role == "ca-restricted-leaf"
+                || role == "ca-public-leaf"
+                || role == "ca-mirror-client-leaf"
+        })
         .map(|(_, key, _)| key.spki_der())
         .collect();
     for (idx, p) in args.service_certs.iter().enumerate() {
@@ -1067,6 +1104,39 @@ fn collect_from_ca_config(
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
         entries.push(("mirror-root".to_owned(), pub_key, p.clone()));
+    }
+    if cfg.mirror_client_cert.is_some() != cfg.mirror_client_key.is_some() {
+        return Err(CtlError::Validation(
+            "mirror_client_cert and mirror_client_key must be paired".to_owned(),
+        ));
+    }
+    if cfg.mirror_client_cert.is_some() && cfg.mirror_url.is_none() {
+        return Err(CtlError::Validation(
+            "mirror_client_cert and mirror_client_key require mirror_url".to_owned(),
+        ));
+    }
+    if let Some(p) = &cfg.mirror_client_cert {
+        let pem = fs::read_to_string(p)?;
+        let pub_key = load_cert_public_key_from_pem(&pem, None, Some(false))?;
+        validate_client_auth_eku_from_pem(&pem)?;
+        verify_pem_chain_not_signed_by_root_files(
+            &pem,
+            &[cfg.client_auth_root.as_deref(), cfg.mirror_root.as_deref()],
+            "mirror_client_cert must be issued by a dedicated mirror client-auth root, not client_auth_root or mirror_root",
+        )?;
+        entries.push(("ca-mirror-client-leaf".to_owned(), pub_key, p.clone()));
+    }
+    if let Some(p) = &cfg.mirror_client_key {
+        let key = MlDsaKey::load_pem_file(p)?;
+        if let Some(cert_path) = &cfg.mirror_client_cert {
+            let pem = fs::read_to_string(cert_path)?;
+            let cert_pub = load_cert_public_key_from_pem(&pem, None, Some(false))?;
+            if cert_pub != *key.public_key() {
+                return Err(CtlError::Validation(
+                    "mirror_client_key does not match mirror_client_cert".to_owned(),
+                ));
+            }
+        }
     }
     if let Some(hwm_cmd) = &cfg.hwm_command {
         arkavo_ca::check_hardened_file(&hwm_cmd.program, true).map_err(|err| {
@@ -1395,6 +1465,99 @@ fn load_cert_public_key_from_pem(
     Ok(pub_key)
 }
 
+fn validate_client_auth_eku_from_pem(pem: &str) -> Result<(), CtlError> {
+    let der_bytes = pem_decode(pem, "CERTIFICATE")?;
+    let cert = x509_cert::Certificate::from_der(&der_bytes)?;
+    let eku_oid = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.37");
+    let client_auth_oid = der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2");
+    for ext in cert.tbs_certificate().extensions().into_iter().flatten() {
+        if ext.extn_id == eku_oid {
+            let eku = x509_cert::ext::pkix::ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())?;
+            if !eku.0.contains(&client_auth_oid) {
+                return Err(CtlError::Validation(
+                    "mirror_client_cert ExtendedKeyUsage must include clientAuth".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_pem_chain_not_signed_by_root_files(
+    chain_pem: &str,
+    root_paths: &[Option<&Path>],
+    err_msg: &str,
+) -> Result<(), CtlError> {
+    let mut root_keys = Vec::new();
+    for path in root_paths.iter().flatten() {
+        let root_pem = fs::read_to_string(path)?;
+        for der_bytes in arkavo_ca_api::keys::pem_decode_all(&root_pem, "CERTIFICATE")? {
+            let cert = x509_cert::Certificate::from_der(&der_bytes)?;
+            let spki_der = cert.tbs_certificate().subject_public_key_info().to_der()?;
+            if let Ok(pub_key) = MlDsaPublicKey::from_spki_der(&spki_der) {
+                root_keys.push(pub_key);
+            }
+        }
+    }
+    for der_bytes in arkavo_ca_api::keys::pem_decode_all(chain_pem, "CERTIFICATE")? {
+        let cert = x509_cert::Certificate::from_der(&der_bytes)?;
+        let tbs = cert.tbs_certificate().to_der()?;
+        let sig = cert.signature().raw_bytes();
+        for root_key in &root_keys {
+            if root_key.verify(&tbs, sig).is_ok() {
+                return Err(CtlError::Validation(err_msg.to_owned()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_pem_chain_signed_by_root_file(
+    chain_pem: &str,
+    root_path: &Path,
+    err_msg: &str,
+) -> Result<(), CtlError> {
+    let root_pem = fs::read_to_string(root_path)?;
+    let mut root_keys = Vec::new();
+    for der_bytes in arkavo_ca_api::keys::pem_decode_all(&root_pem, "CERTIFICATE")? {
+        let cert = x509_cert::Certificate::from_der(&der_bytes)?;
+        let spki_der = cert.tbs_certificate().subject_public_key_info().to_der()?;
+        if let Ok(pub_key) = MlDsaPublicKey::from_spki_der(&spki_der) {
+            root_keys.push(pub_key);
+        }
+    }
+    let chain_ders = arkavo_ca_api::keys::pem_decode_all(chain_pem, "CERTIFICATE")?;
+    if chain_ders.is_empty() {
+        return Err(CtlError::Validation(err_msg.to_owned()));
+    }
+    let mut parsed_chain = Vec::with_capacity(chain_ders.len());
+    for der_bytes in &chain_ders {
+        let cert = x509_cert::Certificate::from_der(der_bytes)?;
+        let tbs = cert.tbs_certificate().to_der()?;
+        let sig = cert.signature().raw_bytes().to_vec();
+        let spki_der = cert.tbs_certificate().subject_public_key_info().to_der()?;
+        let pub_key = MlDsaPublicKey::from_spki_der(&spki_der)?;
+        parsed_chain.push((tbs, sig, pub_key));
+    }
+    for pair in parsed_chain.windows(2) {
+        let (child_tbs, child_sig, _) = &pair[0];
+        let (_, _, issuer_pub) = &pair[1];
+        if issuer_pub.verify(child_tbs, child_sig).is_err() {
+            return Err(CtlError::Validation(err_msg.to_owned()));
+        }
+    }
+    let Some((top_tbs, top_sig, _)) = parsed_chain.last() else {
+        return Err(CtlError::Validation(err_msg.to_owned()));
+    };
+    if root_keys
+        .iter()
+        .any(|root_key| root_key.verify(top_tbs, top_sig).is_ok())
+    {
+        return Ok(());
+    }
+    Err(CtlError::Validation(err_msg.to_owned()))
+}
+
 /// Extracts the 32-byte RFC 9881 ML-DSA seed from a PKCS#8 v1 `PrivateKeyInfo` DER buffer.
 fn extract_mldsa_seed_from_pkcs8(pkcs8_der: &[u8]) -> Result<Zeroizing<[u8; 32]>, CtlError> {
     use der::{Reader as _, SliceReader};
@@ -1599,6 +1762,7 @@ pinned_spki_sha256 = "{distinct_pin_b}"
             ra_client_spkis: Vec::new(),
             server_root: None,
             client_auth_root: None,
+            mirror_client_auth_root: None,
             service_certs: Vec::new(),
             service_keys: Vec::new(),
         })
@@ -1643,6 +1807,7 @@ pinned_spki_sha256 = "{distinct_pin_a}"
                 ra_client_spkis: Vec::new(),
                 server_root: None,
                 client_auth_root: None,
+                mirror_client_auth_root: None,
                 service_certs: Vec::new(),
                 service_keys: Vec::new(),
             })
@@ -1682,6 +1847,7 @@ pinned_spki_sha256 = "{mirror_pin}"
                 ra_client_spkis: Vec::new(),
                 server_root: None,
                 client_auth_root: None,
+                mirror_client_auth_root: None,
                 service_certs: Vec::new(),
                 service_keys: Vec::new(),
             })

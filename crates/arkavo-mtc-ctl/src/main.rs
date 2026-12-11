@@ -161,6 +161,9 @@ enum Command {
         /// Internal client-auth root CA certificate PEM (ML-DSA-87).
         #[arg(long)]
         client_auth_root: Option<PathBuf>,
+        /// Dedicated CA-to-mirror client-auth root CA certificate PEM (ML-DSA-87).
+        #[arg(long)]
+        mirror_client_auth_root: Option<PathBuf>,
         /// Service TLS leaf certificate PEM (repeatable).
         #[arg(long = "service-cert")]
         service_cert: Vec<PathBuf>,
@@ -379,6 +382,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
             ra_client_spki,
             server_root,
             client_auth_root,
+            mirror_client_auth_root,
             service_cert,
             service_key,
         } => {
@@ -393,6 +397,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                 ra_client_spkis: ra_client_spki,
                 server_root,
                 client_auth_root,
+                mirror_client_auth_root,
                 service_certs: service_cert,
                 service_keys: service_key,
             })?;

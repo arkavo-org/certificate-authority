@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -11,21 +11,21 @@ license = "Apache-2.0"
 repository = "https://github.com/arkavo-org/certificate-authority"
 
 [workspace.dependencies]
-# arkavo-org fork of cloudflare/azul, same rev as activity, WITHOUT the `sha384`
+# arkavo-org fork of cloudflare/azul, same tag as activity, WITHOUT the `sha384`
 # feature: draft-ietf-plants-merkle-tree-certs-09 + c2sp.org/mtc-tlog use SHA-256.
-tlog_core = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-tlog_tiles = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-signed_note = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-tlog_cosignature = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-tlog_witness = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
-tlog_mirror = { git = "https://github.com/arkavo-org/azul", rev = "6e38b1cff99c4efd94cf325b8b35a2c76c2c8acd", version = "0.4.0" }
+tlog_core = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+tlog_tiles = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+tlog_checkpoint = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+signed_note = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+tlog_cosignature = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+tlog_witness = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
+tlog_mirror = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
 
-mtc = { path = "crates/mtc", version = "0.1.2" }
-mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.2" }
-arkavo-aws = { path = "crates/arkavo-aws", version = "0.1.2" }
-arkavo-ca-api = { path = "crates/ca-api", version = "0.1.2" }
-arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.2" }
+mtc = { path = "crates/mtc", version = "0.1.3" }
+mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.3" }
+arkavo-aws = { path = "crates/arkavo-aws", version = "0.1.3" }
+arkavo-ca-api = { path = "crates/ca-api", version = "0.1.3" }
+arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.3" }
 
 aws-lc-rs = "1.19"
 axum = { version = "0.8", default-features = false }

@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use mtc::{Cosignature, MtcProof, SubscriberCertificate, TrustAnchorId};
 use rustls::ClientConfig;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use signed_note::{
     KeyName, Note, NoteSignature, NoteVerifier, SignatureType, VerifierList, compute_key_id,
 };
@@ -356,6 +356,7 @@ pub struct MirrorCheckpoint {
 pub struct MirrorClient {
     url: ValidatedUrl,
     tls: Option<Arc<ClientConfig>>,
+    has_client_auth: bool,
     pool: Arc<tokio::sync::Mutex<Option<PooledConnection>>>,
     idle_timeout: Duration,
 }
@@ -370,13 +371,47 @@ impl MirrorClient {
     ///
     /// Fails if the URL, trust root PEM, or PQ-TLS client configuration is invalid.
     pub fn new(mirror_url: &str, mirror_root: Option<&str>) -> Result<Self, MirrorError> {
-        http_client(mirror_url, mirror_root)
+        Self::with_client_auth(mirror_url, mirror_root, None)
+    }
+
+    /// Validates `mirror_url` and builds a reusable PQ-TLS client, optionally
+    /// presenting an ML-DSA client certificate chain and private key for mutual TLS.
+    ///
+    /// Fails closed if `client_auth` is supplied for a non-`https://` URL, or if
+    /// the trust root, client certificate chain, or private key is invalid.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the URL, trust root PEM, client identity, or PQ-TLS client configuration is invalid.
+    pub fn with_client_auth(
+        mirror_url: &str,
+        mirror_root: Option<&str>,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    ) -> Result<Self, MirrorError> {
+        http_client(mirror_url, mirror_root, client_auth)
     }
 
     /// Normalized mirror base URL without a trailing slash.
     #[must_use]
     pub fn base_url(&self) -> &str {
         self.url.as_str()
+    }
+
+    /// Returns `true` when the target host is loopback (`localhost`, `127.0.0.0/8`, or `::1`).
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.url.connect_host == "localhost"
+            || self
+                .url
+                .connect_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Returns `true` when mutual TLS client authentication is configured.
+    #[must_use]
+    pub fn has_client_auth(&self) -> bool {
+        self.has_client_auth
     }
 
     /// Fetches `GET <base>/checkpoint` from the mirror monitoring prefix and
@@ -921,19 +956,28 @@ fn verifier_for(name: &str, public: &MlDsaPublicKey) -> Result<SubtreeV1NoteVeri
     Ok(SubtreeV1NoteVerifier::new_from_encoded_key(&encoded)?)
 }
 
-fn http_client(mirror_url: &str, mirror_root: Option<&str>) -> Result<MirrorClient, MirrorError> {
+fn http_client(
+    mirror_url: &str,
+    mirror_root: Option<&str>,
+    client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<MirrorClient, MirrorError> {
     let url = validate_mirror_url(mirror_url, mirror_root)?;
+    let has_client_auth = client_auth.is_some();
     let tls = if url.is_https {
         let pem = mirror_root.ok_or_else(|| protocol("mirror root"))?;
         let roots = arkavo_ca_api::pqtls::root_store(&arkavo_ca_api::pqtls::certs_from_pem(pem)?)?;
-        let config = arkavo_ca_api::pqtls::client_config(roots, None)?;
+        let config = arkavo_ca_api::pqtls::client_config(roots, client_auth)?;
         Some(Arc::new(config))
     } else {
+        if has_client_auth {
+            return Err(protocol("mirror client auth requires https"));
+        }
         None
     };
     Ok(MirrorClient {
         url,
         tls,
+        has_client_auth,
         pool: Arc::new(tokio::sync::Mutex::new(None)),
         idle_timeout: MIRROR_IDLE_TIMEOUT,
     })
@@ -2089,7 +2133,7 @@ mod tests {
         // Test URL validation directly (independent of trust-root PEM parsing).
         assert!(super::validate_mirror_url("https://127.0.0.1:8701", Some("pem")).is_ok());
         assert!(matches!(
-            super::http_client("https://127.0.0.1:8701", Some("pem")),
+            super::http_client("https://127.0.0.1:8701", Some("pem"), None),
             Err(super::MirrorError::Tls(_))
         ));
 

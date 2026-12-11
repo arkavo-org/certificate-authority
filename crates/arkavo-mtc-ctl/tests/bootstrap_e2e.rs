@@ -789,3 +789,234 @@ private_namespace = true
     let status = ca.wait().expect("wait");
     assert!(status.success(), "arkavo-ca should exit 0 on SIGTERM");
 }
+
+#[test]
+fn verify_wiring_checks_dedicated_mirror_client_auth_root_and_client_cert() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keys_dir = dir.path().join("keys");
+    let pki_dir = dir.path().join("pki");
+    let mirror_pki_dir = dir.path().join("mirror-pki");
+    let certs_dir = dir.path().join("certs");
+    std::fs::create_dir_all(&keys_dir).expect("mkdir");
+    std::fs::create_dir_all(&certs_dir).expect("mkdir");
+
+    assert_ok(&[
+        "keygen",
+        "--role",
+        "ca-cosigner",
+        "--private-out",
+        keys_dir.join("ca-cosigner.pem").to_str().expect("str"),
+        "--public-out",
+        keys_dir.join("ca-cosigner.pub.pem").to_str().expect("str"),
+    ]);
+    assert_ok(&[
+        "keygen",
+        "--role",
+        "mirror-cosigner",
+        "--private-out",
+        keys_dir.join("mirror.pem").to_str().expect("str"),
+        "--public-out",
+        keys_dir.join("mirror.pub.pem").to_str().expect("str"),
+    ]);
+    assert_ok(&[
+        "keygen",
+        "--role",
+        "ra-cose",
+        "--private-out",
+        keys_dir.join("ra-cose.pem").to_str().expect("str"),
+        "--public-out",
+        keys_dir.join("ra-cose.pub.pem").to_str().expect("str"),
+    ]);
+    assert_ok(&[
+        "init-internal-pki",
+        "--out-dir",
+        pki_dir.to_str().expect("str"),
+    ]);
+    assert_ok(&[
+        "init-internal-pki",
+        "--out-dir",
+        mirror_pki_dir.to_str().expect("str"),
+        "--client-cn",
+        "arkavo-mtc-mirror-client-auth-root",
+    ]);
+
+    assert_ok(&[
+        "issue-service-cert",
+        "--ca-cert",
+        pki_dir.join("server-root.pem").to_str().expect("str"),
+        "--ca-key",
+        pki_dir.join("server-root.key").to_str().expect("str"),
+        "--role",
+        "server",
+        "--cn",
+        "ca-restricted",
+        "--san-ip",
+        "127.0.0.1",
+        "--cert-out",
+        certs_dir.join("ca-restricted.pem").to_str().expect("str"),
+        "--key-out",
+        certs_dir.join("ca-restricted.key").to_str().expect("str"),
+    ]);
+    assert_ok(&[
+        "issue-service-cert",
+        "--ca-cert",
+        mirror_pki_dir
+            .join("client-auth-root.pem")
+            .to_str()
+            .expect("str"),
+        "--ca-key",
+        mirror_pki_dir
+            .join("client-auth-root.key")
+            .to_str()
+            .expect("str"),
+        "--role",
+        "client",
+        "--cn",
+        "ca-mirror-submit-client",
+        "--cert-out",
+        certs_dir
+            .join("ca-mirror-client.pem")
+            .to_str()
+            .expect("str"),
+        "--key-out",
+        certs_dir
+            .join("ca-mirror-client.key")
+            .to_str()
+            .expect("str"),
+    ]);
+    // Also issue a client cert from RA->CA client-auth-root (wrong root for mirror submit!).
+    assert_ok(&[
+        "issue-service-cert",
+        "--ca-cert",
+        pki_dir.join("client-auth-root.pem").to_str().expect("str"),
+        "--ca-key",
+        pki_dir.join("client-auth-root.key").to_str().expect("str"),
+        "--role",
+        "client",
+        "--cn",
+        "ra-ca-client",
+        "--cert-out",
+        certs_dir.join("ra-client.pem").to_str().expect("str"),
+        "--key-out",
+        certs_dir.join("ra-client.key").to_str().expect("str"),
+    ]);
+
+    let write_cfg = |name: &str, m_cert: &Path, m_key: &Path| {
+        let p = dir.path().join(name);
+        std::fs::write(
+            &p,
+            format!(
+                r#"
+log_dir = "{log}"
+sqlite = "{db}"
+ca_cosigner = "{ca}"
+mirror_spki = "{mirror}"
+ra_client_spki = "{ra}"
+restricted_cert = "{rc}"
+restricted_key = "{rk}"
+disable_public_listen = true
+client_auth_root = "{car}"
+mirror_url = "https://127.0.0.1:8701"
+mirror_root = "{sr}"
+mirror_client_cert = "{mc}"
+mirror_client_key = "{mk}"
+"#,
+                log = dir.path().join("log").display(),
+                db = dir.path().join("index.sqlite").display(),
+                ca = keys_dir.join("ca-cosigner.pem").display(),
+                mirror = keys_dir.join("mirror.pub.pem").display(),
+                ra = keys_dir.join("ra-cose.pub.pem").display(),
+                rc = certs_dir.join("ca-restricted.pem").display(),
+                rk = certs_dir.join("ca-restricted.key").display(),
+                car = pki_dir.join("client-auth-root.pem").display(),
+                sr = pki_dir.join("server-root.pem").display(),
+                mc = m_cert.display(),
+                mk = m_key.display(),
+            ),
+        )
+        .expect("write cfg");
+        p
+    };
+
+    let good_cfg = write_cfg(
+        "good-ca.toml",
+        &certs_dir.join("ca-mirror-client.pem"),
+        &certs_dir.join("ca-mirror-client.key"),
+    );
+
+    // 1. Valid dedicated mirror-client-auth-root passes verify-wiring.
+    let report = assert_ok(&[
+        "verify-wiring",
+        "--ca-config",
+        good_cfg.to_str().expect("str"),
+        "--mirror-client-auth-root",
+        mirror_pki_dir
+            .join("client-auth-root.pem")
+            .to_str()
+            .expect("str"),
+    ]);
+    assert_eq!(report["ok"], true);
+    let roles: Vec<&str> = report["identities"]
+        .as_array()
+        .expect("identities")
+        .iter()
+        .filter_map(|v| v["role"].as_str())
+        .collect();
+    assert!(roles.contains(&"ca-mirror-client-leaf"), "{roles:?}");
+    assert!(roles.contains(&"mirror-client-auth-root"), "{roles:?}");
+
+    // 2. Passing RA client-auth-root as --mirror-client-auth-root fails closed (duplicate root SPKI).
+    let dup_root = run_ctl(&[
+        "verify-wiring",
+        "--ca-config",
+        good_cfg.to_str().expect("str"),
+        "--mirror-client-auth-root",
+        pki_dir.join("client-auth-root.pem").to_str().expect("str"),
+    ]);
+    assert!(!dup_root.status.success());
+
+    // 3. Passing an unrelated mirror-client-auth-root fails chain verification.
+    let other_pki_dir = dir.path().join("other-pki");
+    assert_ok(&[
+        "init-internal-pki",
+        "--out-dir",
+        other_pki_dir.to_str().expect("str"),
+    ]);
+    let wrong_root = run_ctl(&[
+        "verify-wiring",
+        "--ca-config",
+        good_cfg.to_str().expect("str"),
+        "--mirror-client-auth-root",
+        other_pki_dir
+            .join("client-auth-root.pem")
+            .to_str()
+            .expect("str"),
+    ]);
+    assert!(!wrong_root.status.success());
+
+    // 4. mirror_client_cert issued by RA->CA client_auth_root fails closed.
+    let bad_issuer_cfg = write_cfg(
+        "bad-issuer-ca.toml",
+        &certs_dir.join("ra-client.pem"),
+        &certs_dir.join("ra-client.key"),
+    );
+    let bad_issuer = run_ctl(&[
+        "verify-wiring",
+        "--ca-config",
+        bad_issuer_cfg.to_str().expect("str"),
+    ]);
+    assert!(!bad_issuer.status.success());
+
+    // 5. Mismatched mirror_client_key fails closed.
+    let bad_key_cfg = write_cfg(
+        "bad-key-ca.toml",
+        &certs_dir.join("ca-mirror-client.pem"),
+        &certs_dir.join("ra-client.key"),
+    );
+    let bad_key = run_ctl(&[
+        "verify-wiring",
+        "--ca-config",
+        bad_key_cfg.to_str().expect("str"),
+    ]);
+    assert!(!bad_key.status.success());
+}

@@ -33,10 +33,10 @@ use arkavo_ca::{AwsKmsConfig, DynamoDbHwmConfig, DynamoDbHwmStore};
 use arkavo_ca::{IssueError, SignerError, SignerRole, ValidationMethod};
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
-use arkavo_ca_api::{KeyError, MlDsaLevel, MlDsaPublicKey, Profile};
+use arkavo_ca_api::{KeyError, MlDsaKey, MlDsaLevel, MlDsaPublicKey, Profile};
 use clap::Parser;
 use der::{Decode, Encode};
-use rustls_pki_types::CertificateDer;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Rolling landmark window (7 days, CQRP §2.6.2).
 const LANDMARK_WINDOW_SECS: u64 = 604_800;
@@ -214,6 +214,13 @@ struct Args {
     /// PEM trust anchor for an https `--mirror-url`.
     #[arg(long)]
     mirror_root: Option<PathBuf>,
+    /// Optional ML-DSA client certificate chain PEM for PQ-mTLS to `--mirror-url`
+    /// (paired with `--mirror-client-key`; issued by a dedicated mirror client-auth root).
+    #[arg(long)]
+    mirror_client_cert: Option<PathBuf>,
+    /// Optional ML-DSA client private key PEM (mode 0600) paired with `--mirror-client-cert`.
+    #[arg(long)]
+    mirror_client_key: Option<PathBuf>,
     /// Optional HTTPS mirror monitoring prefix URL (`https://mirror/mtc/ca/<id>/<log>`)
     /// queried on startup (`GET /checkpoint`) to fail closed on disk snapshot rollback.
     #[arg(long)]
@@ -285,6 +292,8 @@ struct ResolvedConfig {
     client_auth_root: PathBuf,
     mirror_url: Option<String>,
     mirror_root: Option<PathBuf>,
+    mirror_client_cert: Option<PathBuf>,
+    mirror_client_key: Option<PathBuf>,
     mirror_monitor_url: Option<String>,
     mirror_monitor_root: Option<PathBuf>,
     hwm_file: Option<PathBuf>,
@@ -514,6 +523,24 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
     if mirror_url.is_some() != mirror_root.is_some() {
         return Err(StartupError::Message("mirror url and mirror root"));
     }
+    let mirror_client_cert = args
+        .mirror_client_cert
+        .clone()
+        .or_else(|| file.mirror_client_cert.clone());
+    let mirror_client_key = args
+        .mirror_client_key
+        .clone()
+        .or_else(|| file.mirror_client_key.clone());
+    if mirror_client_cert.is_some() != mirror_client_key.is_some() {
+        return Err(StartupError::Message(
+            "mirror-client-cert and mirror-client-key must be paired",
+        ));
+    }
+    if mirror_client_cert.is_some() && mirror_url.is_none() {
+        return Err(StartupError::Message(
+            "mirror-client-cert and mirror-client-key require mirror-url",
+        ));
+    }
     let mirror_monitor_url = args
         .mirror_monitor_url
         .clone()
@@ -685,6 +712,8 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         client_auth_root,
         mirror_url,
         mirror_root,
+        mirror_client_cert,
+        mirror_client_key,
         mirror_monitor_url,
         mirror_monitor_root,
         hwm_file,
@@ -1025,13 +1054,13 @@ async fn main() -> Result<(), StartupError> {
         None => None,
     };
 
-    let mirror_config = match (cfg.mirror_url, cfg.mirror_root) {
+    let mirror_target = match (cfg.mirror_url, cfg.mirror_root) {
         (Some(url), Some(root)) => {
             let pem = std::fs::read_to_string(&root)?;
             let mirror_root_certs = pqtls::certs_from_pem(&pem)?;
             let _ = pqtls::root_store(&mirror_root_certs)?;
-            let mirror_client = MirrorClient::new(&url, Some(&pem))?;
-            Some((mirror_client, mirror_root_certs))
+            let _ = arkavo_ca::mirror::validate_mirror_url(&url, Some(&pem))?;
+            Some((url, pem, mirror_root_certs))
         }
         _ => None,
     };
@@ -1186,9 +1215,45 @@ async fn main() -> Result<(), StartupError> {
         None => None,
     };
     let client_root_spkis = chain_spkis(&client_root_certs)?;
-    let mirror_root_spkis = match &mirror_config {
-        Some((_, certs)) => chain_spkis(certs)?,
+    let mirror_root_spkis = match &mirror_target {
+        Some((_, _, certs)) => chain_spkis(certs)?,
         None => Vec::new(),
+    };
+    let mirror_client_loaded = match (&cfg.mirror_client_cert, &cfg.mirror_client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let chain = pqtls::load_certs(cert_path)?;
+            let leaf_cert = first_cert(&chain)?;
+            validate_client_auth_leaf_cert(leaf_cert)?;
+            let leaf_spki = certificate_spki(leaf_cert)?;
+            let _ = MlDsaPublicKey::from_spki_der(&leaf_spki)?;
+            verify_chain_not_signed_by_roots(
+                &chain,
+                &client_root_certs,
+                "mirror-client-cert must be issued by a dedicated mirror client-auth root, not client-auth-root",
+            )?;
+            if let Some((_, _, mirror_root_certs)) = &mirror_target {
+                verify_chain_not_signed_by_roots(
+                    &chain,
+                    mirror_root_certs,
+                    "mirror-client-cert must be issued by a dedicated mirror client-auth root, not mirror-root",
+                )?;
+            }
+            let extra_spkis = chain_spkis(&chain[1..])?;
+            let key = pqtls::load_private_key(key_path)?;
+            let PrivateKeyDer::Pkcs8(ref pkcs8) = key else {
+                return Err(StartupError::Message(
+                    "mirror-client-key must be a PKCS#8 ML-DSA private key",
+                ));
+            };
+            let parsed_key = MlDsaKey::from_pkcs8_der_any(pkcs8.secret_pkcs8_der())?;
+            if parsed_key.public_key().spki_der() != leaf_spki {
+                return Err(StartupError::Message(
+                    "mirror-client-key does not match mirror-client-cert",
+                ));
+            }
+            Some((chain, key, leaf_spki, extra_spkis))
+        }
+        _ => None,
     };
     let cosigner_spki = signer.public_key().spki_der();
     let mirror_spki = mirror.spki_der();
@@ -1213,6 +1278,12 @@ async fn main() -> Result<(), StartupError> {
     for spki in &mirror_root_spkis {
         distinct.push(("mirror-root", spki.as_slice()));
     }
+    if let Some((_, _, leaf_spki, extra_spkis)) = &mirror_client_loaded {
+        distinct.push(("mirror-client-leaf", leaf_spki.as_slice()));
+        for spki in extra_spkis {
+            distinct.push(("mirror-client-chain", spki.as_slice()));
+        }
+    }
     require_distinct_spkis(distinct)?;
 
     let mut blocked_spkis = vec![restricted_leaf];
@@ -1221,6 +1292,31 @@ async fn main() -> Result<(), StartupError> {
     }
     blocked_spkis.extend(client_root_spkis);
     blocked_spkis.extend(mirror_root_spkis);
+    let mirror_client_auth = match mirror_client_loaded {
+        Some((chain, key, leaf_spki, extra_spkis)) => {
+            blocked_spkis.push(leaf_spki);
+            blocked_spkis.extend(extra_spkis);
+            Some((chain, key))
+        }
+        None => None,
+    };
+    let mirror_client = match mirror_target {
+        Some((url, root_pem, _)) => Some(MirrorClient::with_client_auth(
+            &url,
+            Some(&root_pem),
+            mirror_client_auth,
+        )?),
+        None => None,
+    };
+    if let Some(ref client) = mirror_client
+        && !client.is_loopback()
+        && !client.has_client_auth()
+    {
+        tracing::warn!(
+            mirror_url = %client.base_url(),
+            "mirror submission targets a non-loopback host without --mirror-client-cert/--mirror-client-key mTLS"
+        );
+    }
     let restricted_key = pqtls::load_private_key(&cfg.restricted_key)?;
     let restricted_tls =
         pqtls::server_config(restricted_chain, restricted_key, Some(client_roots))?;
@@ -1294,6 +1390,7 @@ async fn main() -> Result<(), StartupError> {
         restricted_listen = %cfg.restricted_listen,
         public_listen = ?cfg.public_listen,
         admin_listen = ?cfg.admin_listen,
+        mirror_mtls = mirror_client.as_ref().is_some_and(MirrorClient::has_client_auth),
         "ca.started"
     );
 
@@ -1305,8 +1402,8 @@ async fn main() -> Result<(), StartupError> {
     let export_dir_for_loop = cfg.trust_export_dir.clone();
     let publish_client_for_loop = trust_publish_client.clone();
 
-    let (mirror_thread, mirror_done_rx) = match mirror_config {
-        Some((mirror_client, _)) => {
+    let (mirror_thread, mirror_done_rx) = match mirror_client {
+        Some(mirror_client) => {
             let publisher = state.clone();
             let mut mirror_shutdown = shutdown_rx.clone();
             let (mirror_done_tx, mirror_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1775,6 +1872,57 @@ fn certificate_spki(cert: &CertificateDer<'_>) -> Result<Vec<u8>, StartupError> 
 
 fn chain_spkis(chain: &[CertificateDer<'static>]) -> Result<Vec<Vec<u8>>, StartupError> {
     chain.iter().map(certificate_spki).collect()
+}
+
+fn validate_client_auth_leaf_cert(cert: &CertificateDer<'_>) -> Result<(), StartupError> {
+    let parsed = x509_cert::Certificate::from_der(cert.as_ref())?;
+    let bc_oid = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.19");
+    let eku_oid = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.37");
+    let client_auth_oid = der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2");
+    for ext in parsed.tbs_certificate().extensions().into_iter().flatten() {
+        if ext.extn_id == bc_oid {
+            let bc = x509_cert::ext::pkix::BasicConstraints::from_der(ext.extn_value.as_bytes())?;
+            if bc.ca {
+                return Err(StartupError::Message(
+                    "mirror-client-cert leaf must not be a CA certificate",
+                ));
+            }
+        }
+        if ext.extn_id == eku_oid {
+            let eku = x509_cert::ext::pkix::ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())?;
+            if !eku.0.contains(&client_auth_oid) {
+                return Err(StartupError::Message(
+                    "mirror-client-cert ExtendedKeyUsage must include clientAuth",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_chain_not_signed_by_roots(
+    chain: &[CertificateDer<'_>],
+    roots: &[CertificateDer<'_>],
+    err_msg: &'static str,
+) -> Result<(), StartupError> {
+    let mut root_keys = Vec::with_capacity(roots.len());
+    for root in roots {
+        let spki = certificate_spki(root)?;
+        if let Ok(pub_key) = MlDsaPublicKey::from_spki_der(&spki) {
+            root_keys.push(pub_key);
+        }
+    }
+    for cert in chain {
+        let parsed = x509_cert::Certificate::from_der(cert.as_ref())?;
+        let tbs = parsed.tbs_certificate().to_der()?;
+        let sig = parsed.signature().raw_bytes();
+        for root_key in &root_keys {
+            if root_key.verify(&tbs, sig).is_ok() {
+                return Err(StartupError::Message(err_msg));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2252,6 +2400,57 @@ passphrase_file = "/run/secrets/pass"
         assert_eq!(
             cfg.hwm_file.as_deref(),
             Some(std::path::Path::new("external-hwm.json"))
+        );
+    }
+
+    #[test]
+    fn mirror_client_auth_requires_pairing_and_mirror_url() {
+        for bad in [
+            &[
+                "--mirror-url",
+                "https://127.0.0.1:8701",
+                "--mirror-root",
+                "mr",
+                "--mirror-client-cert",
+                "mcc",
+            ][..],
+            &[
+                "--mirror-url",
+                "https://127.0.0.1:8701",
+                "--mirror-root",
+                "mr",
+                "--mirror-client-key",
+                "mck",
+            ][..],
+            &["--mirror-client-cert", "mcc", "--mirror-client-key", "mck"][..],
+        ] {
+            assert!(
+                resolve_config(&parse(bad), &CaFileConfig::default()).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        let cfg = resolve_config(
+            &parse(&[
+                "--mirror-url",
+                "https://127.0.0.1:8701",
+                "--mirror-root",
+                "mr",
+                "--mirror-client-cert",
+                "mcc",
+                "--mirror-client-key",
+                "mck",
+            ]),
+            &CaFileConfig::default(),
+        )
+        .expect("paired mirror client auth");
+        assert_eq!(
+            cfg.mirror_client_cert.as_deref(),
+            Some(std::path::Path::new("mcc"))
+        );
+        assert_eq!(
+            cfg.mirror_client_key.as_deref(),
+            Some(std::path::Path::new("mck"))
         );
     }
 }

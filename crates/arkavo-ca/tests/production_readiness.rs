@@ -1215,8 +1215,11 @@ fn pkcs11_and_envelope_signers_enforce_roles_errors_and_distinct_spkis() {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.path().join("mock-kms.sh");
         let dek_b64 = STANDARD.encode(dek);
-        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\necho '{dek_b64}'\n"))
-            .expect("write sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat >/dev/null\necho '{dek_b64}'\n"),
+        )
+        .expect("write sh");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o500)).expect("chmod");
         let cmd_unwrapper =
             CommandKmsUnwrapper::new(script, Vec::new(), true).with_allow_self_owned_for_tests();
@@ -1773,5 +1776,381 @@ private_namespace = true
     if wal_path.exists() {
         assert_eq!(std::fs::metadata(&wal_path).expect("meta").len(), 0);
     }
+    mirror_task.abort();
+}
+
+fn self_signed_tls_client(cn: &str) -> (String, String, String) {
+    let root_key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("client root key");
+    let mut root_params = CertificateParams::default();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    root_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, format!("{cn}-root"));
+    let root_cert = root_params.self_signed(&root_key).expect("root cert");
+    let root_issuer = RcgenIssuer::new(root_params, root_key);
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ML_DSA_65).expect("client leaf key");
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.is_ca = IsCa::NoCa;
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    leaf_params.distinguished_name.push(DnType::CommonName, cn);
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &root_issuer)
+        .expect("client leaf cert");
+    (root_cert.pem(), leaf_cert.pem(), leaf_key.serialize_pem())
+}
+
+#[tokio::test]
+async fn ca_to_mirror_mtls_enforces_dedicated_client_auth_root_and_rejects_wrong_roots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mirror_root_pem, mirror_leaf_pem, mirror_leaf_key_pem) = self_signed_tls_server();
+    let (_, restricted_leaf_pem, restricted_leaf_key_pem) = self_signed_tls_server();
+    let (ra_client_root_pem, ra_client_leaf_pem, ra_client_leaf_key_pem) =
+        self_signed_tls_client("ra-client");
+    let (mirror_client_root_pem, mirror_client_leaf_pem, mirror_client_leaf_key_pem) =
+        self_signed_tls_client("ca-mirror-client");
+
+    // Start a PQ-mTLS mirror server that accepts ONLY clients signed by mirror_client_root_pem.
+    let mirror_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mirror_addr = mirror_listener.local_addr().expect("addr");
+    let mirror_chain = pqtls::certs_from_pem(&mirror_leaf_pem).expect("mirror cert");
+    let mirror_key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pem_decode(&mirror_leaf_key_pem, "PRIVATE KEY").expect("mirror key"),
+        ));
+    let mirror_client_roots = pqtls::root_store(
+        &pqtls::certs_from_pem(&mirror_client_root_pem).expect("mirror client root"),
+    )
+    .expect("mirror client root store");
+    let mirror_tls = Arc::new(
+        pqtls::server_config(mirror_chain, mirror_key, Some(mirror_client_roots))
+            .expect("mirror mTLS server config"),
+    );
+
+    let landmarks_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let landmarks_hit = Arc::new(tokio::sync::Notify::new());
+    let landmarks_received_srv = Arc::clone(&landmarks_received);
+    let landmarks_hit_srv = Arc::clone(&landmarks_hit);
+
+    let mirror_task = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(mirror_tls);
+        loop {
+            let Ok((tcp, _)) = mirror_listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let received = Arc::clone(&landmarks_received_srv);
+            let notify = Arc::clone(&landmarks_hit_srv);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = tls.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /mtc/mirror/landmarks") {
+                    received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    notify.notify_waiters();
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let mirror_url = format!("https://{mirror_addr}");
+    let identity = CaIdentity::new("54321.1001", "54321.1002", 1).expect("identity");
+    let ca_cosigner_key = MlDsaKey::generate(MlDsaLevel::L44).expect("ca cosigner");
+    let mirror_cosigner_key = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror cosigner");
+
+    // 1. MirrorClient without client cert fails mTLS handshake.
+    let no_mtls = MirrorClient::new(&mirror_url, Some(&mirror_root_pem)).expect("client");
+    assert!(!no_mtls.has_client_auth());
+    assert!(no_mtls.is_loopback());
+    assert!(
+        no_mtls
+            .fetch_checkpoint(
+                &identity,
+                ca_cosigner_key.public_key(),
+                mirror_cosigner_key.public_key(),
+            )
+            .await
+            .is_err(),
+        "mirror mTLS must reject client without client certificate"
+    );
+
+    // 2. MirrorClient with a client cert from the WRONG root (RA->CA client-auth-root) fails mTLS handshake.
+    let wrong_client_chain = pqtls::certs_from_pem(&ra_client_leaf_pem).expect("ra leaf");
+    let wrong_client_key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pem_decode(&ra_client_leaf_key_pem, "PRIVATE KEY").expect("ra leaf key"),
+        ));
+    let wrong_mtls = MirrorClient::with_client_auth(
+        &mirror_url,
+        Some(&mirror_root_pem),
+        Some((wrong_client_chain, wrong_client_key)),
+    )
+    .expect("wrong root client");
+    assert!(wrong_mtls.has_client_auth());
+    assert!(
+        wrong_mtls
+            .fetch_checkpoint(
+                &identity,
+                ca_cosigner_key.public_key(),
+                mirror_cosigner_key.public_key(),
+            )
+            .await
+            .is_err(),
+        "mirror mTLS must reject client certificate signed by RA client-auth-root"
+    );
+
+    // 3. MirrorClient with dedicated mirror-client-auth-root cert succeeds end-to-end!
+    let good_client_chain = pqtls::certs_from_pem(&mirror_client_leaf_pem).expect("ca mirror leaf");
+    let good_client_key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            pem_decode(&mirror_client_leaf_key_pem, "PRIVATE KEY").expect("ca mirror leaf key"),
+        ));
+    let good_mtls = MirrorClient::with_client_auth(
+        &mirror_url,
+        Some(&mirror_root_pem),
+        Some((good_client_chain, good_client_key)),
+    )
+    .expect("dedicated mirror mTLS client");
+    assert!(good_mtls.has_client_auth());
+    let cp = good_mtls
+        .fetch_checkpoint(
+            &identity,
+            ca_cosigner_key.public_key(),
+            mirror_cosigner_key.public_key(),
+        )
+        .await
+        .expect("dedicated mirror mTLS must succeed (404 -> None)");
+    assert!(cp.is_none());
+
+    // 4. Exercise real arkavo-ca binary startup checks + live PQ-mTLS landmarks publish.
+    let log_op_key = MlDsaKey::generate(MlDsaLevel::L87).expect("log op");
+    let ra_cose_key = MlDsaKey::generate(MlDsaLevel::L87).expect("ra cose");
+
+    let cosigner_path = dir.path().join("ca-cosigner.pem");
+    let log_op_path = dir.path().join("log-op.pem");
+    let mirror_spki_path = dir.path().join("mirror.spki.pem");
+    let ra_spki_path = dir.path().join("ra.spki.pem");
+    let restricted_cert = dir.path().join("restricted.pem");
+    let restricted_key = dir.path().join("restricted.key");
+    let ra_client_root = dir.path().join("ra-client-root.pem");
+    let ra_client_cert = dir.path().join("ra-client.pem");
+    let ra_client_key = dir.path().join("ra-client.key");
+    let mirror_root = dir.path().join("mirror-root.pem");
+    let mirror_client_cert = dir.path().join("ca-mirror-client.pem");
+    let mirror_client_key = dir.path().join("ca-mirror-client.key");
+    let mirror_server_cert = dir.path().join("mirror-server-leaf.pem");
+    let mirror_server_key = dir.path().join("mirror-server-leaf.key");
+
+    write_private_file(
+        &cosigner_path,
+        ca_cosigner_key.to_pkcs8_pem().expect("pem").as_bytes(),
+    )
+    .expect("write");
+    write_private_file(
+        &log_op_path,
+        log_op_key.to_pkcs8_pem().expect("pem").as_bytes(),
+    )
+    .expect("write");
+    std::fs::write(
+        &mirror_spki_path,
+        arkavo_ca_api::keys::pem_encode("PUBLIC KEY", &mirror_cosigner_key.public_key().spki_der()),
+    )
+    .expect("write");
+    std::fs::write(
+        &ra_spki_path,
+        arkavo_ca_api::keys::pem_encode("PUBLIC KEY", &ra_cose_key.public_key().spki_der()),
+    )
+    .expect("write");
+    std::fs::write(&restricted_cert, &restricted_leaf_pem).expect("write");
+    write_private_file(&restricted_key, restricted_leaf_key_pem.as_bytes()).expect("write");
+    std::fs::write(&ra_client_root, &ra_client_root_pem).expect("write");
+    std::fs::write(&ra_client_cert, &ra_client_leaf_pem).expect("write");
+    write_private_file(&ra_client_key, ra_client_leaf_key_pem.as_bytes()).expect("write");
+    std::fs::write(&mirror_root, &mirror_root_pem).expect("write");
+    std::fs::write(&mirror_client_cert, &mirror_client_leaf_pem).expect("write");
+    write_private_file(&mirror_client_key, mirror_client_leaf_key_pem.as_bytes()).expect("write");
+    std::fs::write(&mirror_server_cert, &mirror_leaf_pem).expect("write");
+    write_private_file(&mirror_server_key, mirror_leaf_key_pem.as_bytes()).expect("write");
+
+    let pick_port = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    };
+
+    let write_ca_cfg = |name: &str, m_cert: &std::path::Path, m_key: &std::path::Path| {
+        let cfg_path = dir.path().join(name);
+        let log_dir = dir.path().join(format!("log-{name}"));
+        let sqlite = dir.path().join(format!("idx-{name}.sqlite"));
+        let r_port = pick_port();
+        let a_port = pick_port();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+log_dir = "{log_dir}"
+sqlite = "{sqlite}"
+ca_trust_anchor_id = "54321.1001"
+mirror_trust_anchor_id = "54321.1002"
+log_number = 1
+log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001/1"
+allow_software_signer_in_production = true
+ca_cosigner = "{cosigner}"
+bundle_signer = "{log_op}"
+mirror_spki = "{mirror_spki}"
+mirror_url = "{mirror_url}"
+mirror_root = "{mirror_root}"
+mirror_client_cert = "{m_cert}"
+mirror_client_key = "{m_key}"
+disable_public_listen = true
+restricted_listen = "127.0.0.1:{r_port}"
+admin_listen = "127.0.0.1:{a_port}"
+restricted_cert = "{restricted_cert}"
+restricted_key = "{restricted_key}"
+client_auth_root = "{ra_client_root}"
+shutdown_timeout_secs = 3
+
+[[ra_clients]]
+spki = "{ra_spki}"
+namespace_suffixes = [".corp.internal"]
+private_namespace = true
+"#,
+                log_dir = log_dir.display(),
+                sqlite = sqlite.display(),
+                cosigner = cosigner_path.display(),
+                log_op = log_op_path.display(),
+                mirror_spki = mirror_spki_path.display(),
+                mirror_root = mirror_root.display(),
+                m_cert = m_cert.display(),
+                m_key = m_key.display(),
+                restricted_cert = restricted_cert.display(),
+                restricted_key = restricted_key.display(),
+                ra_client_root = ra_client_root.display(),
+                ra_spki = ra_spki_path.display(),
+            ),
+        )
+        .expect("write cfg");
+        (cfg_path, a_port)
+    };
+
+    // Negative 4a: mirror_client_cert signed by RA client_auth_root MUST fail closed.
+    let (bad_ra_root_cfg, _) = write_ca_cfg("bad-ra-root.toml", &ra_client_cert, &ra_client_key);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"))
+        .args(["--config", bad_ra_root_cfg.to_str().unwrap()])
+        .output()
+        .expect("run");
+    assert!(
+        !out.status.success(),
+        "must reject mirror_client_cert signed by client_auth_root"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("dedicated mirror client-auth root"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // Negative 4b: mirror_client_cert with serverAuth EKU / signed by mirror_root MUST fail closed.
+    let (bad_srv_root_cfg, _) =
+        write_ca_cfg("bad-srv-root.toml", &mirror_server_cert, &mirror_server_key);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"))
+        .args(["--config", bad_srv_root_cfg.to_str().unwrap()])
+        .output()
+        .expect("run");
+    assert!(
+        !out.status.success(),
+        "must reject serverAuth cert as mirror_client_cert"
+    );
+
+    // Negative 4c: mismatched mirror_client_key MUST fail closed.
+    let (bad_key_cfg, _) = write_ca_cfg("bad-key.toml", &mirror_client_cert, &ra_client_key);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"))
+        .args(["--config", bad_key_cfg.to_str().unwrap()])
+        .output()
+        .expect("run");
+    assert!(
+        !out.status.success(),
+        "must reject mismatched mirror_client_key"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("mirror-client-key does not match mirror-client-cert"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // Positive 4d: valid dedicated mirror-client-auth-root cert + key publishes landmarks over PQ-mTLS!
+    let (good_cfg, admin_port) =
+        write_ca_cfg("good-mtls.toml", &mirror_client_cert, &mirror_client_key);
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"))
+        .args(["--config", good_cfg.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn arkavo-ca");
+
+    // Wait for admin /healthz AND for the mirror mTLS server to receive POST /mtc/mirror/landmarks.
+    let admin_addr = format!("127.0.0.1:{admin_port}");
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Ok(mut stream) = tokio::net::TcpStream::connect(&admin_addr).await {
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.expect("read");
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "arkavo-ca admin listener did not become healthy");
+
+    if landmarks_received.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(10), landmarks_hit.notified())
+            .await
+            .expect("arkavo-ca must publish landmarks over PQ-mTLS to the mirror");
+    }
+    assert!(
+        landmarks_received.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "mirror mTLS server must receive authenticated landmarks POST from arkavo-ca"
+    );
+
+    let pid = child.id().to_string();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .expect("join")
+        .expect("wait");
+    assert!(output.status.success(), "arkavo-ca must exit 0 on SIGTERM");
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        logs.contains("mirror_mtls=true"),
+        "expected mirror_mtls=true in startup log: {logs}"
+    );
     mirror_task.abort();
 }
