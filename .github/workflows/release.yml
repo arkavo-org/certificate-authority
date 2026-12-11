@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   release:
-    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@f3c0d4c515de44d0a20c0fc9a51a71fb45e17c9e
+    uses: arkavo-org/release-workflows/.github/workflows/rust-release.yml@8164e70c0ae86a35b087d36e58657ff8c0ee6bc5
     with:
       release_name: arkavo-ca
       workspace_dir: "."
