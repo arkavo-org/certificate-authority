@@ -3,7 +3,8 @@
 //!
 //! Deliberately avoids the full `aws-sdk-*` dependency tree and supports only:
 //! - SigV4 (`AWS4-HMAC-SHA256`) signing via `aws-lc-rs`,
-//! - EKS Pod Identity credential acquisition with zeroized caching and **no IMDS fallback**,
+//! - EKS Pod Identity and Amazon ECS/Fargate Task IAM Role credential
+//!   acquisition with zeroized caching and **no IMDS fallback**,
 //! - Amazon Trust Services root CA pinning (embedded Amazon Root CA 1–4),
 //! - AWS KMS ML-DSA `GetPublicKey` and `Sign` (`MessageType = "EXTERNAL_MU"`,
 //!   `SigningAlgorithm = "ML_DSA_SHAKE_256"`), with pure-Rust FIPS 202 SHAKE256,
@@ -20,8 +21,8 @@ pub mod shake256;
 pub mod sigv4;
 
 pub use creds::{
-    AwsCredentials, CredentialProvider, PodIdentityCredentialProvider, StaticCredentialProvider,
-    default_credential_provider,
+    AwsCredentials, CredentialProvider, EcsTaskCredentialProvider, PodIdentityCredentialProvider,
+    StaticCredentialProvider, default_credential_provider,
 };
 pub use dynamodb::{
     DynamoDbClient, DynamoItem, DynamoUpdateOutcome, DynamoUpdateRequest, dynamo_str, dynamo_u64,

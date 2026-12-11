@@ -106,6 +106,40 @@ impl HttpEndpoint {
         Ok(ep)
     }
 
+    /// Builds an Amazon ECS Task IAM Role credential endpoint strictly pinned to
+    /// the ECS link-local metadata IP (`http://169.254.170.2<relative_uri>`).
+    ///
+    /// Never connects to EC2 IMDS (`169.254.169.254`) or any arbitrary host.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `relative_uri` does not start with a single `/`, or
+    /// contains whitespace, fragments, `@`, backslashes, or control characters.
+    pub fn parse_ecs_task_credentials(relative_uri: &str) -> Result<Self, AwsError> {
+        if !relative_uri.starts_with('/') || relative_uri.starts_with("//") {
+            return Err(AwsError::Credentials(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with a single '/'".to_owned(),
+            ));
+        }
+        if relative_uri.contains('#')
+            || relative_uri.contains('@')
+            || relative_uri.contains('\\')
+            || !relative_uri.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err(AwsError::Credentials(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI contains forbidden characters".to_owned(),
+            ));
+        }
+        let full = format!("http://169.254.170.2{relative_uri}");
+        let ep = Self::parse_raw(&full)?;
+        if ep.https || ep.host != "169.254.170.2" || ep.port != 80 {
+            return Err(AwsError::Credentials(
+                "ECS task credentials endpoint must target http://169.254.170.2:80".to_owned(),
+            ));
+        }
+        Ok(ep)
+    }
+
     fn parse_raw(url: &str) -> Result<Self, AwsError> {
         let trimmed = url.trim();
         if trimmed.contains('#')
@@ -560,36 +594,51 @@ fn sleep_backoff(attempt: usize) {
     std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
 }
 
-/// Fetches credentials JSON from the local EKS Pod Identity agent (`GET` with
-/// `Authorization: <token>`) inside a single end-to-end deadline, returning a
-/// zeroized response buffer.
-pub(crate) fn fetch_pod_identity_json(
+fn build_container_credentials_request(
     endpoint: &HttpEndpoint,
-    auth_token: &str,
+    auth_token: Option<&str>,
+) -> Zeroizing<String> {
+    match auth_token {
+        Some(token) => Zeroizing::new(format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            endpoint.request_target(),
+            endpoint.host_header()
+        )),
+        None => Zeroizing::new(format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            endpoint.request_target(),
+            endpoint.host_header()
+        )),
+    }
+}
+
+/// Fetches credentials JSON from a local container credentials endpoint
+/// (EKS Pod Identity with `Authorization: <token>`, or ECS Task IAM Role on
+/// `169.254.170.2` without an Authorization header) inside a single end-to-end
+/// deadline, returning a zeroized response buffer.
+pub(crate) fn fetch_container_credentials_json(
+    endpoint: &HttpEndpoint,
+    auth_token: Option<&str>,
     timeout: Duration,
 ) -> Result<Zeroizing<Vec<u8>>, AwsError> {
     if endpoint.https {
         return Err(AwsError::Credentials(
-            "HTTPS Pod Identity agent URI is not supported without CA configuration".to_owned(),
+            "HTTPS container credentials URI is not supported without CA configuration".to_owned(),
         ));
     }
     let deadline = Instant::now() + timeout;
     let stream = connect_tcp(endpoint, deadline)?;
     let mut reader = BufReader::new(stream);
-    let req = Zeroizing::new(format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth_token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        endpoint.request_target(),
-        endpoint.host_header()
-    ));
+    let req = build_container_credentials_request(endpoint, auth_token);
     let (resp, _) = exchange_plain_http(&mut reader, req.as_bytes(), deadline)
         .map_err(ExchangeFailure::into_aws_error)
         .map_err(|err| {
-            AwsError::Credentials(format!("Pod Identity agent request failed: {err}"))
+            AwsError::Credentials(format!("container credentials request failed: {err}"))
         })?;
     let body = Zeroizing::new(resp.body);
     if !(200..300).contains(&resp.status) {
         return Err(AwsError::Credentials(format!(
-            "Pod Identity agent returned HTTP {}",
+            "container credentials endpoint returned HTTP {}",
             resp.status
         )));
     }
@@ -1294,5 +1343,22 @@ mod tests {
         assert_eq!(body, br#"{"ok":true}"#);
         assert_eq!(t.calls.load(Ordering::SeqCst), 2);
         assert_eq!(t.invalidated.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn container_credentials_request_handles_eks_token_and_ecs_tokenless_modes() {
+        let eks = HttpEndpoint::parse_pod_identity("http://169.254.170.23/v1/credentials", false)
+            .expect("eks");
+        let eks_req = build_container_credentials_request(&eks, Some("Bearer-or-raw-token"));
+        assert!(eks_req.starts_with("GET /v1/credentials HTTP/1.1\r\nHost: 169.254.170.23\r\n"));
+        assert!(eks_req.contains("Authorization: Bearer-or-raw-token\r\n"));
+
+        let ecs =
+            HttpEndpoint::parse_ecs_task_credentials("/v2/credentials/uuid-123").expect("ecs");
+        let ecs_req = build_container_credentials_request(&ecs, None);
+        assert!(
+            ecs_req.starts_with("GET /v2/credentials/uuid-123 HTTP/1.1\r\nHost: 169.254.170.2\r\n")
+        );
+        assert!(!ecs_req.contains("Authorization:"));
     }
 }
