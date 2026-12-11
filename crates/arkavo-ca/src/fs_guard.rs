@@ -217,6 +217,12 @@ pub fn check_hardened_file_with_policy(
     path: &Path,
     policy: FileGuardPolicy,
 ) -> Result<(), FileGuardError> {
+    let parent_res = check_parent_directory(path, true, policy.allow_self_owned);
+    if let Err(err) = parent_res
+        && (policy.require_executable || !matches!(err, FileGuardError::ParentOwnedByCurrentUser))
+    {
+        return Err(err);
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -227,7 +233,9 @@ pub fn check_hardened_file_with_policy(
     let file = opts.open(path).map_err(|_| FileGuardError::Open)?;
     let meta = file.metadata().map_err(|_| FileGuardError::Open)?;
     let readonly_mount = !policy.require_executable && is_file_on_readonly_mount(path, &meta);
-    check_parent_directory(path, true, policy.allow_self_owned || readonly_mount)?;
+    if !readonly_mount {
+        parent_res?;
+    }
     check_open_file_metadata(
         &meta,
         policy.require_executable,
