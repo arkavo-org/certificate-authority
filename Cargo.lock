@@ -54,7 +54,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "arkavo-aws"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "arkavo-ca"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arkavo-aws",
  "arkavo-ca-api",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "arkavo-ca-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "arkavo-mtc-ctl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arkavo-aws",
  "arkavo-ca",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "mtc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "const-oid",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-rustls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-testbed"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arkavo-ca-api",
  "aws-lc-rs",
