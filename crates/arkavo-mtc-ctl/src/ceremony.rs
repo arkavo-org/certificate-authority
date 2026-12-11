@@ -3,11 +3,16 @@
 //! Validates pre-ceremony identity parameters *inside the binary* (not merely in
 //! CloudFormation or Helm), fetches public keys from AWS KMS (`GetPublicKey`),
 //! enforces exact ML-DSA parameter sets and pairwise SPKI distinctness,
-//! optionally performs a live `EXTERNAL_MU` signing self-test verified locally,
-//! and writes SPKI PEMs plus `ceremony-pins.json` containing the exact
-//! `pinned_spki_sha256` values required by `arkavo-ca` and `activity-mtcd`.
+//! executes a live `EXTERNAL_MU` signing + local verification self-test by
+//! default (`verify_sign = true`), and atomically writes SPKI PEMs plus
+//! `ceremony-pins.json` containing the exact `pinned_spki_sha256` values
+//! required by `arkavo-ca` and `activity-mtcd`.
+//!
+//! Security note: when using a custom `--kms-ca-bundle`, cross-check the emitted
+//! `pinned_spki_sha256` values out-of-band (e.g., `aws kms get-public-key` from
+//! a separate trusted workstation) before committing them to production configs.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -33,7 +38,8 @@ pub struct AwsKmsCeremonyArgs {
     pub mirror_trust_anchor_id: String,
     /// Issuance log number (`1..=5`).
     pub log_number: u16,
-    /// Explicit opt-in permitting documentation PEN `32473.*` for eval/dev tests only.
+    /// Explicit opt-in permitting documentation PEN `32473.*` and RFC 2606/6761
+    /// documentation/test FQDNs for eval/dev tests only.
     pub allow_documentation_pen: bool,
     /// AWS region (e.g., `"us-east-1"`).
     pub aws_region: String,
@@ -51,8 +57,8 @@ pub struct AwsKmsCeremonyArgs {
     pub timeout_secs: Option<u64>,
     /// Allow static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars when Pod Identity is absent.
     pub allow_static_env_credentials: bool,
-    /// When `true`, signs a domain-separated self-test message via `EXTERNAL_MU`
-    /// and verifies each returned signature locally via `aws-lc-rs`.
+    /// When `true` (default in CLI), signs a domain-separated self-test message via
+    /// `EXTERNAL_MU` and verifies each returned signature locally via `aws-lc-rs`.
     pub verify_sign: bool,
     /// Output directory where SPKI PEMs, raw pubkeys, and `ceremony-pins.json` are written.
     pub out_dir: PathBuf,
@@ -107,15 +113,28 @@ pub struct CeremonyOutput {
 
 /// Validates `public_mirror_fqdn` strictly before key ceremony.
 ///
-/// Rejects ephemeral AWS/cloud LB hostnames (`*.elb.amazonaws.com`, `*.amazonaws.com`),
-/// local/test suffixes (`*.local`, `*.localhost`), IP literals, wildcards,
-/// URLs with schemes/ports/paths, uppercase letters, and single-label names.
+/// Rejects:
+/// - Ephemeral cloud/LB domains (exact or subdomain match): `elb.amazonaws.com`,
+///   `amazonaws.com`, `amazonaws.com.cn`, `cloudfront.net`, `on.aws`,
+///   `awsglobalaccelerator.com`, `cloudapp.azure.com`, `googleusercontent.com`,
+///   `localhost`, `local`.
+/// - RFC 2606 / RFC 6761 documentation & special-use domains (`example.com`,
+///   `example.net`, `example.org`, `example`, `test`, `invalid`, `internal`,
+///   `home.arpa`, `arpa`) unless `allow_documentation_domains` is `true`.
+/// - IP literals, all-numeric top-level labels (e.g., `127.1`, `1.2.3`),
+///   multiple trailing dots (`host..`), uppercase letters, schemes, ports,
+///   paths, wildcards, and single-label names.
 ///
 /// # Errors
 ///
 /// Fails closed if `raw` is not a valid customer-owned public FQDN.
-pub fn validate_public_mirror_fqdn(raw: &str) -> Result<String, CtlError> {
-    let fqdn = raw.trim().trim_end_matches('.');
+pub fn validate_public_mirror_fqdn(
+    raw: &str,
+    allow_documentation_domains: bool,
+) -> Result<String, CtlError> {
+    let trimmed = raw.trim();
+    // Strip at most ONE trailing DNS root dot so `host..` is rejected.
+    let fqdn = trimmed.strip_suffix('.').unwrap_or(trimmed);
     if fqdn.is_empty() || fqdn.len() > 253 {
         return Err(CtlError::Validation(
             "public_mirror_fqdn must be 1..=253 ASCII characters".to_owned(),
@@ -157,22 +176,64 @@ pub fn validate_public_mirror_fqdn(raw: &str) -> Result<String, CtlError> {
             )));
         }
     }
-    const FORBIDDEN_SUFFIXES: [&str; 6] = [
-        ".elb.amazonaws.com",
-        ".amazonaws.com",
-        ".cloudapp.azure.com",
-        ".googleusercontent.com",
-        ".localhost",
-        ".local",
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(CtlError::Validation(
+            "public_mirror_fqdn top-level label must not be all-numeric".to_owned(),
+        ));
+    }
+
+    const FORBIDDEN_DOMAINS: [&str; 10] = [
+        "elb.amazonaws.com",
+        "amazonaws.com",
+        "amazonaws.com.cn",
+        "cloudfront.net",
+        "on.aws",
+        "awsglobalaccelerator.com",
+        "cloudapp.azure.com",
+        "googleusercontent.com",
+        "localhost",
+        "local",
     ];
-    for suffix in FORBIDDEN_SUFFIXES {
-        if fqdn.ends_with(suffix) {
+    for domain in FORBIDDEN_DOMAINS {
+        if domain_matches(fqdn, domain) {
             return Err(CtlError::Validation(format!(
-                "public_mirror_fqdn '{fqdn}' must be a customer-owned domain, not '{suffix}'"
+                "public_mirror_fqdn '{fqdn}' must be a customer-owned domain, not '{domain}'"
             )));
         }
     }
+
+    if !allow_documentation_domains {
+        const DOC_AND_SPECIAL_DOMAINS: [&str; 9] = [
+            "example.com",
+            "example.net",
+            "example.org",
+            "example",
+            "test",
+            "invalid",
+            "internal",
+            "home.arpa",
+            "arpa",
+        ];
+        for domain in DOC_AND_SPECIAL_DOMAINS {
+            if domain_matches(fqdn, domain) {
+                return Err(CtlError::Validation(format!(
+                    "public_mirror_fqdn '{fqdn}' uses reserved/documentation domain '{domain}' (pass --allow-documentation-pen for eval/dev only)"
+                )));
+            }
+        }
+    }
+
     Ok(fqdn.to_owned())
+}
+
+fn domain_matches(fqdn: &str, domain: &str) -> bool {
+    fqdn == domain
+        || fqdn
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 /// Runs the AWS KMS key ceremony using EKS Pod Identity (or opt-in static env credentials).
@@ -183,6 +244,11 @@ pub fn validate_public_mirror_fqdn(raw: &str) -> Result<String, CtlError> {
 /// without opt-in, KMS errors, wrong ML-DSA parameter sets, duplicate SPKIs,
 /// or failed local self-test verification.
 pub fn aws_kms_ceremony(args: &AwsKmsCeremonyArgs) -> Result<CeremonyOutput, CtlError> {
+    if args.allow_static_env_credentials {
+        eprintln!(
+            "warning: ceremony running with --allow-static-env-credentials; prefer EKS Pod Identity or short-lived SSO credentials"
+        );
+    }
     let creds = default_credential_provider(args.allow_static_env_credentials)
         .map_err(|err| CtlError::Validation(err.to_string()))?;
     aws_kms_ceremony_with_clients(args, |key_id| {
@@ -220,7 +286,7 @@ pub fn aws_kms_ceremony_with_clients<F>(
 where
     F: FnMut(&str) -> Result<KmsClient, CtlError>,
 {
-    let fqdn = validate_public_mirror_fqdn(&args.public_mirror_fqdn)?;
+    let fqdn = validate_public_mirror_fqdn(&args.public_mirror_fqdn, args.allow_documentation_pen)?;
     let identity = CaIdentity::new(
         &args.ca_trust_anchor_id,
         &args.mirror_trust_anchor_id,
@@ -321,15 +387,18 @@ where
             .map(|r| (r.role.as_str(), r.spki_der.as_slice())),
     )?;
 
+    // Pre-build all planned output files and validate no pre-existing destinations
+    // collide before writing anything (prevents partial directory state on error).
+    let mut planned_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut roles = Vec::with_capacity(fetched.len());
     for item in fetched {
         let spki_path = args.out_dir.join(format!("{}.pub.pem", item.role));
         let pem = pem_encode("PUBLIC KEY", &item.spki_der);
-        write_public_file(&spki_path, pem.as_bytes(), args.force)?;
+        planned_files.push((spki_path.clone(), pem.into_bytes()));
 
         let raw_public_path = if item.write_raw {
             let raw_path = args.out_dir.join(format!("{}.pub.raw", item.role));
-            write_public_file(&raw_path, item.pubkey.raw(), args.force)?;
+            planned_files.push((raw_path.clone(), item.pubkey.raw().to_vec()));
             Some(raw_path.display().to_string())
         } else {
             None
@@ -361,17 +430,68 @@ where
     };
     let json = serde_json::to_string_pretty(&output)
         .map_err(|_| CtlError::Validation("failed to serialize ceremony-pins.json".to_owned()))?;
-    write_public_file(&pins_path, json.as_bytes(), args.force)?;
+    planned_files.push((pins_path, json.into_bytes()));
+
+    for (dst, _) in &planned_files {
+        check_destination_writable(dst, args.force)?;
+    }
+
+    // Write every file via temp file + sync + atomic rename, then fsync `out_dir`.
+    let pid = std::process::id();
+    let mut staged_temps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned_files.len());
+    for (idx, (dst, bytes)) in planned_files.into_iter().enumerate() {
+        let tmp_name = format!(
+            ".{}.tmp.{pid}.{idx}",
+            dst.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ceremony")
+        );
+        let tmp_path = args.out_dir.join(tmp_name);
+        if let Err(err) = write_new_file(&tmp_path, &bytes) {
+            for (t, _) in &staged_temps {
+                let _ = fs::remove_file(t);
+            }
+            return Err(err);
+        }
+        staged_temps.push((tmp_path, dst));
+    }
+
+    for (tmp_path, dst) in staged_temps {
+        if let Err(err) = fs::rename(&tmp_path, &dst) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CtlError::Io(err));
+        }
+    }
+    File::open(&args.out_dir)?.sync_all()?;
     Ok(output)
 }
 
-fn write_public_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), CtlError> {
-    if path.exists() {
-        if !force {
-            return Err(CtlError::Exists(path.display().to_string()));
+fn check_destination_writable(path: &Path, force: bool) -> Result<(), CtlError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CtlError::Validation(format!(
+                    "ceremony refused symlink destination {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(CtlError::Validation(format!(
+                    "ceremony refused non-regular destination {}",
+                    path.display()
+                )));
+            }
+            if !force {
+                return Err(CtlError::Exists(path.display().to_string()));
+            }
+            Ok(())
         }
-        fs::remove_file(path)?;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CtlError::Io(err)),
     }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), CtlError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -449,24 +569,48 @@ mod tests {
     }
 
     #[test]
-    fn fqdn_validator_rejects_elb_and_accepts_customer_domain() {
+    fn fqdn_validator_rejects_cloud_doc_numeric_and_accepts_customer_domain() {
         assert_eq!(
-            validate_public_mirror_fqdn("mirror.pki.example.com").expect("valid"),
+            validate_public_mirror_fqdn("mirror.pki.acme.net", false).expect("valid"),
+            "mirror.pki.acme.net"
+        );
+        assert_eq!(
+            validate_public_mirror_fqdn("mirror.pki.acme.net.", false).expect("single dot"),
+            "mirror.pki.acme.net"
+        );
+        // Documentation domains allowed only with allow_documentation_domains=true
+        assert!(validate_public_mirror_fqdn("mirror.pki.example.com", false).is_err());
+        assert_eq!(
+            validate_public_mirror_fqdn("mirror.pki.example.com", true).expect("doc opt-in"),
             "mirror.pki.example.com"
         );
+
         for bad in [
             "a12345.us-east-1.elb.amazonaws.com",
+            "amazonaws.com",
             "foo.amazonaws.com",
-            "https://mirror.pki.example.com",
-            "mirror.pki.example.com:443",
-            "*.pki.example.com",
+            "foo.amazonaws.com.cn",
+            "d1234.cloudfront.net",
+            "abc.lambda-url.us-east-1.on.aws",
+            "a123.awsglobalaccelerator.com",
+            "mirror.pki.acme.net..",
+            "127.1",
+            "0x7f.1",
+            "1.2.3",
+            "https://mirror.pki.acme.net",
+            "mirror.pki.acme.net:443",
+            "*.pki.acme.net",
             "192.0.2.1",
-            "MIRROR.example.com",
+            "MIRROR.acme.net",
             "localhost",
             "ca.local",
+            "ca.internal",
+            "ca.test",
+            "ca.invalid",
+            "ca.home.arpa",
         ] {
             assert!(
-                validate_public_mirror_fqdn(bad).is_err(),
+                validate_public_mirror_fqdn(bad, false).is_err(),
                 "{bad} must be rejected"
             );
         }
@@ -484,7 +628,7 @@ mod tests {
         let mir_pin = sha256_hex(&mir_key.public_key().spki_der());
 
         let args = AwsKmsCeremonyArgs {
-            public_mirror_fqdn: "mirror.pki.example.com".to_owned(),
+            public_mirror_fqdn: "mirror.pki.acme.net".to_owned(),
             ca_trust_anchor_id: "55555.1001".to_owned(),
             mirror_trust_anchor_id: "55555.1002".to_owned(),
             log_number: 1,
@@ -506,21 +650,21 @@ mod tests {
             arn: args.ca_cosigner_kms_key.clone(),
             key: ca_key,
             expected_msg:
-                "arkavo-mtc-ceremony-selftest-v1:ca-cosigner:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.example.com"
+                "arkavo-mtc-ceremony-selftest-v1:ca-cosigner:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.acme.net"
                     .to_owned(),
         });
         let op_mock = Arc::new(CeremonyMockKms {
             arn: args.log_operator_kms_key.clone().expect("op"),
             key: op_key,
             expected_msg:
-                "arkavo-mtc-ceremony-selftest-v1:log-operator:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.example.com"
+                "arkavo-mtc-ceremony-selftest-v1:log-operator:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.acme.net"
                     .to_owned(),
         });
         let mir_mock = Arc::new(CeremonyMockKms {
             arn: args.mirror_cosigner_kms_key.clone().expect("mir"),
             key: mir_key,
             expected_msg:
-                "arkavo-mtc-ceremony-selftest-v1:mirror-cosigner:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.example.com"
+                "arkavo-mtc-ceremony-selftest-v1:mirror-cosigner:oid/1.3.6.1.4.1.55555.1001.0.1:mirror.pki.acme.net"
                     .to_owned(),
         });
 
@@ -539,7 +683,7 @@ mod tests {
 
         assert_eq!(
             out.log_prefix,
-            "https://mirror.pki.example.com/mtc/ca/55555.1001/1"
+            "https://mirror.pki.acme.net/mtc/ca/55555.1001/1"
         );
         assert_eq!(out.roles.len(), 3);
         assert_eq!(out.roles[0].pinned_spki_sha256, ca_pin);
@@ -562,7 +706,7 @@ mod tests {
             expected_msg: String::new(),
         });
         let args = AwsKmsCeremonyArgs {
-            public_mirror_fqdn: "mirror.pki.example.com".to_owned(),
+            public_mirror_fqdn: "mirror.pki.acme.net".to_owned(),
             ca_trust_anchor_id: "55555.1001".to_owned(),
             mirror_trust_anchor_id: "55555.1002".to_owned(),
             log_number: 1,

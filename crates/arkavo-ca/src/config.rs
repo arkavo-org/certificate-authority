@@ -326,11 +326,12 @@ impl CaFileConfig {
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
         let parsed = Self::from_toml_str(&text)?;
-        // When external command execution (`kms_command` or `hwm_command`) is configured,
+        // When external command execution (`kms_command`, `hwm_command`), DynamoDB HWM
+        // (`hwm_dynamodb`), or custom AWS KMS endpoints/CA bundles are configured,
         // additionally refuse config files and parent directories owned by or writable by
-        // the unprivileged CA user so a compromised CA process cannot `chmod u+w` or
-        // rename-replace the config file before restart.
-        if parsed.uses_external_commands() {
+        // the unprivileged CA user so a compromised CA process cannot redirect HWM/KMS
+        // endpoints or rewrite helper commands before restart.
+        if parsed.requires_hardened_config() {
             check_parent_directory(path, true, allow_self_owned)
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
             check_open_file_metadata(&meta, false, true, allow_self_owned)
@@ -351,6 +352,20 @@ impl CaFileConfig {
                 .as_ref()
                 .is_some_and(|env| env.kms_command.is_some())
             || self.hwm_command.is_some()
+    }
+
+    /// Returns `true` if modifying this config file could redirect HWM rollback
+    /// protection, AWS endpoints/CA trust roots, or external command execution.
+    #[must_use]
+    pub fn requires_hardened_config(&self) -> bool {
+        let aws_kms_has_override = |cfg: &Option<AwsKmsConfig>| {
+            cfg.as_ref()
+                .is_some_and(|k| k.endpoint_url.is_some() || k.ca_bundle.is_some())
+        };
+        self.uses_external_commands()
+            || self.hwm_dynamodb.is_some()
+            || aws_kms_has_override(&self.ca_cosigner_aws_kms)
+            || aws_kms_has_override(&self.bundle_signer_aws_kms)
     }
 }
 
@@ -491,7 +506,8 @@ kms_command = "/usr/local/bin/kms-decrypt"
 
     #[test]
     fn parses_aws_kms_and_dynamodb_hwm_tables_and_rejects_unknown_fields() {
-        let pin = "a".repeat(64);
+        let pin_ca = "a".repeat(64);
+        let pin_op = "b".repeat(64);
         let toml_text = format!(
             r#"
 ca_trust_anchor_id = "55555.1001"
@@ -502,13 +518,13 @@ bundle_signer_backend = "aws-kms"
 [ca_cosigner_aws_kms]
 region = "us-east-1"
 key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
-pinned_spki_sha256 = "{pin}"
+pinned_spki_sha256 = "{pin_ca}"
 endpoint_url = "https://vpce-1234.kms.us-east-1.vpce.amazonaws.com"
 
 [bundle_signer_aws_kms]
 region = "us-east-1"
 key_id = "arn:aws:kms:us-east-1:111122223333:key/op"
-pinned_spki_sha256 = "{pin}"
+pinned_spki_sha256 = "{pin_op}"
 
 [hwm_dynamodb]
 region = "us-east-1"
@@ -518,6 +534,7 @@ timeout_secs = 10
 "#
         );
         let cfg = CaFileConfig::from_toml_str(&toml_text).expect("parse aws toml");
+        assert!(cfg.requires_hardened_config());
         assert_eq!(cfg.ca_cosigner_backend, Some(SignerBackend::AwsKms));
         assert_eq!(cfg.bundle_signer_backend, Some(SignerBackend::AwsKms));
         assert_eq!(
@@ -538,7 +555,7 @@ timeout_secs = 10
 [ca_cosigner_aws_kms]
 region = "us-east-1"
 key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
-pinned_spki_sha256 = "{pin}"
+pinned_spki_sha256 = "{pin_ca}"
 bogus_field = true
 "#
         );

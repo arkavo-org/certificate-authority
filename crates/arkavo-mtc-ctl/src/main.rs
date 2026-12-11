@@ -224,9 +224,9 @@ enum Command {
         /// Allow static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env vars when Pod Identity is absent.
         #[arg(long, default_value_t = false)]
         allow_static_env_credentials: bool,
-        /// Execute a live `EXTERNAL_MU` signing + local verification self-test on every KMS key.
+        /// Skip the live `EXTERNAL_MU` signing + local verification self-test (NOT recommended).
         #[arg(long, default_value_t = false)]
-        verify_sign: bool,
+        skip_verify_sign: bool,
         /// Output directory for SPKI PEMs, raw pubkeys, and `ceremony-pins.json`.
         #[arg(long)]
         out_dir: PathBuf,
@@ -411,7 +411,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
             kms_ca_bundle,
             timeout_secs,
             allow_static_env_credentials,
-            verify_sign,
+            skip_verify_sign,
             out_dir,
             force,
         } => {
@@ -429,7 +429,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                 kms_ca_bundle,
                 timeout_secs,
                 allow_static_env_credentials,
-                verify_sign,
+                verify_sign: !skip_verify_sign,
                 out_dir,
                 force,
             })?;

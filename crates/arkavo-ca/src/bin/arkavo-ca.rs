@@ -490,6 +490,21 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
             "software signer backend is refused outside .test without --allow-software-signer-in-production",
         ));
     }
+    let uses_static_aws_env = matches!(
+        ca_signer,
+        SignerConfig::AwsKms(ref c) if c.allow_static_env_credentials
+    ) || matches!(
+        bundle_signer,
+        Some(SignerConfig::AwsKms(ref c)) if c.allow_static_env_credentials
+    ) || file
+        .hwm_dynamodb
+        .as_ref()
+        .is_some_and(|d| d.allow_static_env_credentials);
+    if issues_outside_test && uses_static_aws_env && !allow_documentation_pen {
+        return Err(StartupError::Message(
+            "allow_static_env_credentials is refused outside .test without --allow-documentation-pen (use EKS Pod Identity in production)",
+        ));
+    }
 
     let mirror_url = args.mirror_url.clone().or_else(|| file.mirror_url.clone());
     let mirror_root = args
@@ -809,13 +824,14 @@ fn resolve_signer_config(
             Ok(Some(SignerConfig::KmsEnvelope(cfg)))
         }
         SignerBackend::AwsKms => {
-            if file_pkcs11.is_some()
+            if path.is_some()
+                || file_pkcs11.is_some()
                 || file_envelope.is_some()
                 || cli_passphrase_file.is_some()
                 || cli_kek_file.is_some()
             {
                 return Err(StartupError::Message(
-                    "aws-kms signer backend conflicts with pkcs11/kms-envelope configuration",
+                    "aws-kms signer backend conflicts with software key path or pkcs11/kms-envelope configuration",
                 ));
             }
             let cfg = file_aws_kms.cloned().ok_or(StartupError::Message(
@@ -1062,17 +1078,26 @@ async fn main() -> Result<(), StartupError> {
         let store = CommandHighWaterMarkStore::new(&cmd_cfg)?;
         Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
     } else if let Some(dynamo_cfg) = cfg.hwm_dynamodb {
-        let store = DynamoDbHwmStore::new(&dynamo_cfg)?;
+        let store = tokio::task::spawn_blocking(move || DynamoDbHwmStore::new(&dynamo_cfg))
+            .await
+            .map_err(|_| StartupError::Message("DynamoDB HWM startup task panicked"))??;
         Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
     } else {
         None
     };
 
-    let signer = open_signer(SignerRole::CaCosigner, &cfg.ca_signer)?;
-    let bundle_signer = match &cfg.bundle_signer {
-        Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
-        None => None,
-    };
+    let ca_signer_cfg = cfg.ca_signer;
+    let bundle_signer_cfg = cfg.bundle_signer;
+    let (signer, bundle_signer) = tokio::task::spawn_blocking(move || {
+        let signer = open_signer(SignerRole::CaCosigner, &ca_signer_cfg)?;
+        let bundle_signer = match &bundle_signer_cfg {
+            Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
+            None => None,
+        };
+        Ok::<_, arkavo_ca::SignerError>((signer, bundle_signer))
+    })
+    .await
+    .map_err(|_| StartupError::Message("signer startup task panicked"))??;
     let mirror = load_public_key(&cfg.mirror_spki, MlDsaLevel::L44)?;
 
     if cfg.recover_tail_from_mirror {

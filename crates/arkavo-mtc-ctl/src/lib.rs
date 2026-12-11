@@ -678,10 +678,11 @@ pub struct VerifyWiringArgs {
 /// certificate, or overly permissive private key file.
 pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlError> {
     let mut entries: Vec<(String, MlDsaPublicKey, PathBuf)> = Vec::new();
+    let mut kms_pins: Vec<(String, String, String, String)> = Vec::new();
 
     if let Some(cfg_path) = &args.ca_config {
         let cfg = CaFileConfig::load(cfg_path)?;
-        collect_from_ca_config(&cfg, &mut entries)?;
+        collect_from_ca_config(&cfg, &mut entries, &mut kms_pins)?;
     }
 
     if let Some(p) = &args.ca_cosigner {
@@ -783,7 +784,7 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
         }
     }
 
-    if entries.is_empty() {
+    if entries.is_empty() && kms_pins.is_empty() {
         return Err(CtlError::Validation(
             "verify-wiring requires at least one key, certificate, or --ca-config".to_owned(),
         ));
@@ -799,7 +800,30 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
             .map(|(role, spki)| (role.as_str(), spki.as_slice())),
     )?;
 
-    let identities = entries
+    // Check pairwise pin distinctness across ALL identities (including aws-kms pins
+    // against each other and against every loaded SPKI/key/certificate).
+    let mut all_pins: Vec<(String, String)> = entries
+        .iter()
+        .map(|(role, key, _)| (role.clone(), arkavo_aws::sha256_hex(&key.spki_der())))
+        .collect();
+    for (role, _alg, pin, _key_id) in &kms_pins {
+        if let Some((other_role, other_pin)) = all_pins.iter().find(|(r, _)| r == role) {
+            if other_pin != pin {
+                return Err(CtlError::Validation(format!(
+                    "{role} AWS KMS pinned_spki_sha256 does not match supplied SPKI for {other_role}"
+                )));
+            }
+            continue;
+        }
+        if let Some((other_role, _)) = all_pins.iter().find(|(_, p)| p == pin) {
+            return Err(CtlError::Validation(format!(
+                "duplicate SPKI pin between {role} (aws-kms) and {other_role}"
+            )));
+        }
+        all_pins.push((role.clone(), pin.clone()));
+    }
+
+    let mut identities: Vec<VerifiedIdentity> = entries
         .into_iter()
         .map(|(role, key, path)| VerifiedIdentity {
             role,
@@ -808,6 +832,17 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
             path: path.display().to_string(),
         })
         .collect();
+    for (role, algorithm, pin, kms_key_id) in kms_pins {
+        if identities.iter().any(|id| id.role == role) {
+            continue;
+        }
+        identities.push(VerifiedIdentity {
+            role,
+            algorithm,
+            key_id: pin[..32].to_owned(),
+            path: format!("aws-kms:{kms_key_id}"),
+        });
+    }
 
     Ok(VerifyWiringReport {
         ok: true,
@@ -831,6 +866,7 @@ fn validate_aws_kms_pin(section: &str, pin: &str) -> Result<(), CtlError> {
 fn collect_from_ca_config(
     cfg: &CaFileConfig,
     entries: &mut Vec<(String, MlDsaPublicKey, PathBuf)>,
+    kms_pins: &mut Vec<(String, String, String, String)>,
 ) -> Result<(), CtlError> {
     // Validate identity if configured.
     let ca_id = cfg
@@ -892,6 +928,12 @@ fn collect_from_ca_config(
         SignerBackend::AwsKms => {
             if let Some(kms) = &cfg.ca_cosigner_aws_kms {
                 validate_aws_kms_pin("ca_cosigner_aws_kms", &kms.pinned_spki_sha256)?;
+                kms_pins.push((
+                    "ca-cosigner".to_owned(),
+                    MlDsaLevel::L44.name().to_owned(),
+                    kms.pinned_spki_sha256.clone(),
+                    kms.key_id.clone(),
+                ));
             } else {
                 return Err(CtlError::Validation(
                     "ca_cosigner_backend = aws-kms requires [ca_cosigner_aws_kms]".to_owned(),
@@ -947,6 +989,12 @@ fn collect_from_ca_config(
         Some(SignerBackend::AwsKms) => {
             if let Some(kms) = &cfg.bundle_signer_aws_kms {
                 validate_aws_kms_pin("bundle_signer_aws_kms", &kms.pinned_spki_sha256)?;
+                kms_pins.push((
+                    "log-operator".to_owned(),
+                    MlDsaLevel::L87.name().to_owned(),
+                    kms.pinned_spki_sha256.clone(),
+                    kms.key_id.clone(),
+                ));
             } else {
                 return Err(CtlError::Validation(
                     "bundle_signer_backend = aws-kms requires [bundle_signer_aws_kms]".to_owned(),
@@ -1488,4 +1536,153 @@ fn temp_sibling(path: &Path) -> Result<PathBuf, CtlError> {
     let mut os = path.as_os_str().to_owned();
     os.push(format!(".tmp.{suffix}"));
     Ok(PathBuf::from(os))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn verify_wiring_rejects_duplicate_aws_kms_pins_and_mirror_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror");
+        let mirror_spki_path = dir.path().join("mirror.pub.pem");
+        fs::write(
+            &mirror_spki_path,
+            pem_encode("PUBLIC KEY", &mirror_key.public_key().spki_der()),
+        )
+        .expect("write mirror");
+        let mirror_pin = arkavo_aws::sha256_hex(&mirror_key.public_key().spki_der());
+        let distinct_pin_a = "a".repeat(64);
+        let distinct_pin_b = "b".repeat(64);
+
+        // 1. Distinct pins + distinct mirror SPKI -> OK
+        let ok_cfg = dir.path().join("ok.toml");
+        fs::write(
+            &ok_cfg,
+            format!(
+                r#"
+ca_trust_anchor_id = "55555.1001"
+mirror_trust_anchor_id = "55555.1002"
+ca_cosigner_backend = "aws-kms"
+bundle_signer_backend = "aws-kms"
+mirror_spki = "{}"
+
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{distinct_pin_a}"
+
+[bundle_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/op"
+pinned_spki_sha256 = "{distinct_pin_b}"
+"#,
+                mirror_spki_path.display()
+            ),
+        )
+        .expect("write ok");
+        fs::set_permissions(&ok_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
+        let report = verify_wiring(&VerifyWiringArgs {
+            ca_config: Some(ok_cfg),
+            ca_cosigner: None,
+            ca_cosigner_spki: None,
+            log_operator: None,
+            log_operator_spki: None,
+            mirror_spki: None,
+            mirror_cosigner: None,
+            ra_client_spkis: Vec::new(),
+            server_root: None,
+            client_auth_root: None,
+            service_certs: Vec::new(),
+            service_keys: Vec::new(),
+        })
+        .expect("distinct aws-kms wiring must pass");
+        assert!(report.ok);
+        assert_eq!(report.identities.len(), 3);
+
+        // 2. Duplicate pin between ca-cosigner and log-operator -> REFUSED
+        let dup_cfg = dir.path().join("dup.toml");
+        fs::write(
+            &dup_cfg,
+            format!(
+                r#"
+ca_trust_anchor_id = "55555.1001"
+mirror_trust_anchor_id = "55555.1002"
+ca_cosigner_backend = "aws-kms"
+bundle_signer_backend = "aws-kms"
+
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{distinct_pin_a}"
+
+[bundle_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/op"
+pinned_spki_sha256 = "{distinct_pin_a}"
+"#
+            ),
+        )
+        .expect("write dup");
+        fs::set_permissions(&dup_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
+        assert!(
+            verify_wiring(&VerifyWiringArgs {
+                ca_config: Some(dup_cfg),
+                ca_cosigner: None,
+                ca_cosigner_spki: None,
+                log_operator: None,
+                log_operator_spki: None,
+                mirror_spki: None,
+                mirror_cosigner: None,
+                ra_client_spkis: Vec::new(),
+                server_root: None,
+                client_auth_root: None,
+                service_certs: Vec::new(),
+                service_keys: Vec::new(),
+            })
+            .is_err()
+        );
+
+        // 3. Collision between ca-cosigner aws-kms pin and mirror_spki -> REFUSED
+        let col_cfg = dir.path().join("col.toml");
+        fs::write(
+            &col_cfg,
+            format!(
+                r#"
+ca_trust_anchor_id = "55555.1001"
+mirror_trust_anchor_id = "55555.1002"
+ca_cosigner_backend = "aws-kms"
+mirror_spki = "{}"
+
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{mirror_pin}"
+"#,
+                mirror_spki_path.display()
+            ),
+        )
+        .expect("write col");
+        fs::set_permissions(&col_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
+        assert!(
+            verify_wiring(&VerifyWiringArgs {
+                ca_config: Some(col_cfg),
+                ca_cosigner: None,
+                ca_cosigner_spki: None,
+                log_operator: None,
+                log_operator_spki: None,
+                mirror_spki: None,
+                mirror_cosigner: None,
+                ra_client_spkis: Vec::new(),
+                server_root: None,
+                client_auth_root: None,
+                service_certs: Vec::new(),
+                service_keys: Vec::new(),
+            })
+            .is_err()
+        );
+    }
 }

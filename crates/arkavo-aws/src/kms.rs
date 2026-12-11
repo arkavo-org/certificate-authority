@@ -140,6 +140,7 @@ impl KmsClient {
             KMS_TARGET_GET_PUBLIC_KEY,
             KMS_CONTENT_TYPE,
             &payload,
+            true,
         )?;
         let resp: Resp = serde_json::from_slice(&raw)
             .map_err(|_| AwsError::Protocol("malformed KMS GetPublicKey response".to_owned()))?;
@@ -213,6 +214,7 @@ impl KmsClient {
             KMS_TARGET_SIGN,
             KMS_CONTENT_TYPE,
             &payload,
+            true,
         )?;
         let resp: Resp = serde_json::from_slice(&raw)
             .map_err(|_| AwsError::Protocol("malformed KMS Sign response".to_owned()))?;

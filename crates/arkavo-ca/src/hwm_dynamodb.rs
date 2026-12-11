@@ -1,9 +1,13 @@
 //! Native Amazon DynamoDB fenced CAS high-water mark store (`[hwm_dynamodb]`).
 //!
 //! Implements [`HighWaterMarkStore`] using ONLY strongly consistent `GetItem`
-//! (`ConsistentRead: true`) and conditional `UpdateItem` so the CA's IAM role
-//! can explicitly deny `PutItem`, `DeleteItem`, `BatchWriteItem`, `UpdateTable`,
+//! (`ConsistentRead: true`) and conditional `UpdateItem` (with
+//! `ReturnValuesOnConditionCheckFailure = "ALL_OLD"`) so the CA's IAM role can
+//! explicitly deny `PutItem`, `DeleteItem`, `BatchWriteItem`, `UpdateTable`,
 //! and `Restore*` while scoping access to `dynamodb:LeadingKeys`.
+//!
+//! Every DynamoDB attribute name in `UpdateExpression` and `ConditionExpression`
+//! is aliased via `ExpressionAttributeNames` to eliminate reserved-word bugs.
 //!
 //! Supports explicit `endpoint_url` because DynamoDB Interface VPC Endpoints
 //! (AWS PrivateLink) do not support Private DNS.
@@ -20,11 +24,26 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+use crate::fs_guard::check_hardened_file;
 use crate::hwm::{HighWaterMark, HighWaterMarkStore, HwmError};
 
 const DEFAULT_PK_ATTR: &str = "pk";
 const HWM_SCHEMA_VERSION: u64 = 1;
 const MAX_FENCE_ACQUIRE_RETRIES: usize = 8;
+
+/// Data attribute names managed by this store (a custom `partition_key_attr`
+/// must never collide with any of these).
+const RESERVED_DATA_ATTRS: [&str; 9] = [
+    "version_schema",
+    "log_origin",
+    "log_number",
+    "size",
+    "root_b64",
+    "landmark_number",
+    "landmark_tree_size",
+    "fencing_token",
+    "version",
+];
 
 /// TOML configuration (`[hwm_dynamodb]`) for [`DynamoDbHwmStore`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +60,8 @@ pub struct DynamoDbHwmConfig {
     /// Interface VPC Endpoint, e.g., `https://vpce-...dynamodb.<region>.vpce.amazonaws.com`).
     #[serde(default)]
     pub endpoint_url: Option<String>,
-    /// Optional custom PEM CA bundle overriding embedded Amazon Trust Services roots.
+    /// Optional custom PEM CA bundle overriding embedded Amazon Trust Services roots
+    /// (must pass hardened `fs_guard` checks: non-symlink, non-writable, root/admin-owned).
     #[serde(default)]
     pub ca_bundle: Option<PathBuf>,
     /// Optional request timeout in seconds (default `15`).
@@ -49,7 +69,7 @@ pub struct DynamoDbHwmConfig {
     pub timeout_secs: Option<u64>,
     /// Explicit opt-in allowing static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
     /// env vars when EKS Pod Identity is absent (for local `kind`/dev testing only;
-    /// IMDS fallback is always disabled).
+    /// refused outside `.test` without `--allow-documentation-pen`; IMDS is always disabled).
     #[serde(default)]
     pub allow_static_env_credentials: bool,
 }
@@ -75,8 +95,8 @@ impl DynamoDbHwmStore {
     ///
     /// # Errors
     ///
-    /// Fails closed if `table_name`, `partition_key_attr`, `region`, `endpoint_url`,
-    /// or credentials are invalid.
+    /// Fails closed if `table_name`, `partition_key_attr`, `ca_bundle`, `region`,
+    /// `endpoint_url`, or credentials are invalid.
     pub fn new(config: &DynamoDbHwmConfig) -> Result<Self, HwmError> {
         let timeout = match config.timeout_secs {
             Some(0) => {
@@ -87,6 +107,21 @@ impl DynamoDbHwmStore {
             Some(secs) => Some(Duration::from_secs(secs)),
             None => None,
         };
+        if let Some(ca_bundle) = &config.ca_bundle {
+            check_hardened_file(ca_bundle, false).map_err(|err| {
+                HwmError::Backend(format!(
+                    "hwm_dynamodb ca_bundle {}: {}",
+                    ca_bundle.display(),
+                    err.message()
+                ))
+            })?;
+        }
+        if config.allow_static_env_credentials {
+            tracing::warn!(
+                table = %config.table_name,
+                "hwm_dynamodb allow_static_env_credentials is enabled; use EKS Pod Identity in production"
+            );
+        }
         let creds = default_credential_provider(config.allow_static_env_credentials)
             .map_err(|err| HwmError::Backend(err.to_string()))?;
         let client = DynamoDbClient::new(
@@ -109,7 +144,7 @@ impl DynamoDbHwmStore {
     ///
     /// # Errors
     ///
-    /// Fails if `table_name` or `pk_attr` is empty/invalid.
+    /// Fails if `table_name` or `pk_attr` is empty/invalid or collides with a data attribute.
     pub fn with_client(
         table_name: &str,
         pk_attr: Option<&str>,
@@ -129,6 +164,11 @@ impl DynamoDbHwmStore {
             return Err(HwmError::Backend(
                 "hwm_dynamodb partition_key_attr contains invalid characters".to_owned(),
             ));
+        }
+        if RESERVED_DATA_ATTRS.contains(&pk_attr) {
+            return Err(HwmError::Backend(format!(
+                "hwm_dynamodb partition_key_attr '{pk_attr}' collides with a reserved HWM attribute"
+            )));
         }
         Ok(Self {
             table_name: table_name.to_owned(),
@@ -175,15 +215,41 @@ impl DynamoDbHwmStore {
         }
     }
 
-    fn classify_cas_failure(&self, expected: &HighWaterMark) -> HwmError {
-        match self.read_checked(&expected.log_origin, expected.log_number) {
-            Ok(None) => HwmError::InvalidState(
+    /// Atomically classifies a `ConditionalCheckFailedException` using the server's
+    /// `ALL_OLD` item snapshot without a racy follow-up `GetItem`.
+    fn classify_cas_failure_atomic(
+        expected: &HighWaterMark,
+        intended: &HighWaterMark,
+        old_item: Option<DynamoItem>,
+    ) -> Result<HighWaterMark, HwmError> {
+        let Some(attrs) = old_item else {
+            return Err(HwmError::InvalidState(
                 "DynamoDB HWM item is absent during advance (possible item deletion rollback)",
-            ),
-            Ok(Some(fresh)) if fresh.fencing_token != expected.fencing_token => HwmError::Fenced,
-            Ok(Some(_)) => HwmError::Conflict,
-            Err(err) => err,
+            ));
+        };
+        let old = parse_item(&attrs)?;
+        if old.log_origin != expected.log_origin || old.log_number != expected.log_number {
+            return Err(HwmError::InvalidState(
+                "DynamoDB HWM log identity mismatch on CAS failure",
+            ));
         }
+        if old.fencing_token != expected.fencing_token {
+            return Err(HwmError::Fenced);
+        }
+        if old == *intended {
+            // Our own intended write is already durably committed under our fence.
+            return Ok(old);
+        }
+        if old.version < expected.version
+            || old.size < expected.size
+            || old.landmark_number < expected.landmark_number
+            || old.landmark_tree_size < expected.landmark_tree_size
+        {
+            return Err(HwmError::InvalidState(
+                "DynamoDB HWM rolled back behind expected state",
+            ));
+        }
+        Err(HwmError::Conflict)
     }
 }
 
@@ -200,7 +266,15 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                     // Atomic genesis creation via conditional UpdateItem (no PutItem required!).
                     let mut names = BTreeMap::new();
                     names.insert("#pk".to_owned(), self.pk_attr.clone());
+                    names.insert("#vs".to_owned(), "version_schema".to_owned());
+                    names.insert("#orig".to_owned(), "log_origin".to_owned());
+                    names.insert("#lnum".to_owned(), "log_number".to_owned());
                     names.insert("#sz".to_owned(), "size".to_owned());
+                    names.insert("#root".to_owned(), "root_b64".to_owned());
+                    names.insert("#lmn".to_owned(), "landmark_number".to_owned());
+                    names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+                    names.insert("#ft".to_owned(), "fencing_token".to_owned());
+                    names.insert("#ver".to_owned(), "version".to_owned());
 
                     let mut values = BTreeMap::new();
                     values.insert(":schema".to_owned(), dynamo_u64(HWM_SCHEMA_VERSION));
@@ -216,23 +290,36 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                     let req = DynamoUpdateRequest {
                         table_name: self.table_name.clone(),
                         key: self.key_map(log_origin, log_number),
-                        update_expression: "SET version_schema = :schema, log_origin = :origin, \
-                            log_number = :log_num, #sz = :zero, root_b64 = :zero_root, \
-                            landmark_number = :zero, landmark_tree_size = :zero, \
-                            fencing_token = :one, version = :one"
+                        update_expression: "SET #vs = :schema, #orig = :origin, #lnum = :log_num, \
+                            #sz = :zero, #root = :zero_root, #lmn = :zero, #lmsz = :zero, \
+                            #ft = :one, #ver = :one"
                             .to_owned(),
                         condition_expression: "attribute_not_exists(#pk)".to_owned(),
                         expression_attribute_names: names,
                         expression_attribute_values: values,
                         return_values: "ALL_NEW",
+                        return_values_on_condition_check_failure: Some("ALL_OLD"),
                     };
                     match self
                         .client
                         .update_item(&req)
                         .map_err(|err| HwmError::Backend(err.to_string()))?
                     {
-                        DynamoUpdateOutcome::Updated(attrs) => return parse_item(&attrs),
-                        DynamoUpdateOutcome::ConditionalCheckFailed => continue,
+                        DynamoUpdateOutcome::Updated(attrs) => {
+                            let hwm = parse_item(&attrs)?;
+                            if hwm.fencing_token != 1
+                                || hwm.version != 1
+                                || hwm.size != 0
+                                || hwm.log_origin != log_origin
+                                || hwm.log_number != log_number
+                            {
+                                return Err(HwmError::InvalidState(
+                                    "DynamoDB genesis UpdateItem returned unexpected post-state",
+                                ));
+                            }
+                            return Ok(hwm);
+                        }
+                        DynamoUpdateOutcome::ConditionalCheckFailed(_) => continue,
                     }
                 }
                 Some(cur) => {
@@ -247,6 +334,8 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
 
                     let mut names = BTreeMap::new();
                     names.insert("#pk".to_owned(), self.pk_attr.clone());
+                    names.insert("#ft".to_owned(), "fencing_token".to_owned());
+                    names.insert("#ver".to_owned(), "version".to_owned());
 
                     let mut values = BTreeMap::new();
                     values.insert(":cur_fence".to_owned(), dynamo_u64(cur.fencing_token));
@@ -257,22 +346,30 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                     let req = DynamoUpdateRequest {
                         table_name: self.table_name.clone(),
                         key: self.key_map(log_origin, log_number),
-                        update_expression: "SET fencing_token = :next_fence, version = :next_ver"
-                            .to_owned(),
+                        update_expression: "SET #ft = :next_fence, #ver = :next_ver".to_owned(),
                         condition_expression:
-                            "attribute_exists(#pk) AND fencing_token = :cur_fence AND version = :cur_ver"
+                            "attribute_exists(#pk) AND #ft = :cur_fence AND #ver = :cur_ver"
                                 .to_owned(),
                         expression_attribute_names: names,
                         expression_attribute_values: values,
                         return_values: "ALL_NEW",
+                        return_values_on_condition_check_failure: Some("ALL_OLD"),
                     };
                     match self
                         .client
                         .update_item(&req)
                         .map_err(|err| HwmError::Backend(err.to_string()))?
                     {
-                        DynamoUpdateOutcome::Updated(attrs) => return parse_item(&attrs),
-                        DynamoUpdateOutcome::ConditionalCheckFailed => continue,
+                        DynamoUpdateOutcome::Updated(attrs) => {
+                            let hwm = parse_item(&attrs)?;
+                            if hwm.fencing_token != next_fence || hwm.version != next_version {
+                                return Err(HwmError::InvalidState(
+                                    "DynamoDB acquire_fence returned unexpected post-state",
+                                ));
+                            }
+                            return Ok(hwm);
+                        }
+                        DynamoUpdateOutcome::ConditionalCheckFailed(_) => continue,
                     }
                 }
             }
@@ -302,9 +399,21 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             .checked_add(1)
             .ok_or(HwmError::InvalidState("HWM version overflow"))?;
 
+        let intended = HighWaterMark {
+            size: next_size,
+            root: next_root,
+            version: next_version,
+            ..expected.clone()
+        };
+
         let mut names = BTreeMap::new();
         names.insert("#pk".to_owned(), self.pk_attr.clone());
         names.insert("#sz".to_owned(), "size".to_owned());
+        names.insert("#root".to_owned(), "root_b64".to_owned());
+        names.insert("#lmn".to_owned(), "landmark_number".to_owned());
+        names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+        names.insert("#ft".to_owned(), "fencing_token".to_owned());
+        names.insert("#ver".to_owned(), "version".to_owned());
 
         let mut values = BTreeMap::new();
         values.insert(":exp_fence".to_owned(), dynamo_u64(expected.fencing_token));
@@ -329,15 +438,16 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
         let req = DynamoUpdateRequest {
             table_name: self.table_name.clone(),
             key: self.key_map(&expected.log_origin, expected.log_number),
-            update_expression: "SET #sz = :next_size, root_b64 = :next_root, version = :next_ver"
+            update_expression: "SET #sz = :next_size, #root = :next_root, #ver = :next_ver"
                 .to_owned(),
-            condition_expression: "attribute_exists(#pk) AND fencing_token = :exp_fence \
-                AND version = :exp_ver AND #sz = :exp_size AND root_b64 = :exp_root \
-                AND landmark_number = :exp_lm AND landmark_tree_size = :exp_lm_sz"
+            condition_expression: "attribute_exists(#pk) AND #ft = :exp_fence \
+                AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
+                AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz"
                 .to_owned(),
             expression_attribute_names: names,
             expression_attribute_values: values,
             return_values: "ALL_NEW",
+            return_values_on_condition_check_failure: Some("ALL_OLD"),
         };
 
         match self
@@ -345,8 +455,18 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             .update_item(&req)
             .map_err(|err| HwmError::Backend(err.to_string()))?
         {
-            DynamoUpdateOutcome::Updated(attrs) => parse_item(&attrs),
-            DynamoUpdateOutcome::ConditionalCheckFailed => Err(self.classify_cas_failure(expected)),
+            DynamoUpdateOutcome::Updated(attrs) => {
+                let updated = parse_item(&attrs)?;
+                if updated != intended {
+                    return Err(HwmError::InvalidState(
+                        "DynamoDB advance returned unexpected post-state",
+                    ));
+                }
+                Ok(updated)
+            }
+            DynamoUpdateOutcome::ConditionalCheckFailed(old_item) => {
+                Self::classify_cas_failure_atomic(expected, &intended, old_item)
+            }
         }
     }
 
@@ -381,9 +501,21 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             .checked_add(1)
             .ok_or(HwmError::InvalidState("HWM version overflow"))?;
 
+        let intended = HighWaterMark {
+            landmark_number: next_landmark_number,
+            landmark_tree_size: next_landmark_tree_size,
+            version: next_version,
+            ..expected.clone()
+        };
+
         let mut names = BTreeMap::new();
         names.insert("#pk".to_owned(), self.pk_attr.clone());
         names.insert("#sz".to_owned(), "size".to_owned());
+        names.insert("#root".to_owned(), "root_b64".to_owned());
+        names.insert("#lmn".to_owned(), "landmark_number".to_owned());
+        names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+        names.insert("#ft".to_owned(), "fencing_token".to_owned());
+        names.insert("#ver".to_owned(), "version".to_owned());
 
         let mut values = BTreeMap::new();
         values.insert(":exp_fence".to_owned(), dynamo_u64(expected.fencing_token));
@@ -408,16 +540,16 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
         let req = DynamoUpdateRequest {
             table_name: self.table_name.clone(),
             key: self.key_map(&expected.log_origin, expected.log_number),
-            update_expression: "SET landmark_number = :next_lm, \
-                landmark_tree_size = :next_lm_sz, version = :next_ver"
+            update_expression: "SET #lmn = :next_lm, #lmsz = :next_lm_sz, #ver = :next_ver"
                 .to_owned(),
-            condition_expression: "attribute_exists(#pk) AND fencing_token = :exp_fence \
-                AND version = :exp_ver AND #sz = :exp_size AND root_b64 = :exp_root \
-                AND landmark_number = :exp_lm AND landmark_tree_size = :exp_lm_sz"
+            condition_expression: "attribute_exists(#pk) AND #ft = :exp_fence \
+                AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
+                AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz"
                 .to_owned(),
             expression_attribute_names: names,
             expression_attribute_values: values,
             return_values: "ALL_NEW",
+            return_values_on_condition_check_failure: Some("ALL_OLD"),
         };
 
         match self
@@ -425,8 +557,18 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             .update_item(&req)
             .map_err(|err| HwmError::Backend(err.to_string()))?
         {
-            DynamoUpdateOutcome::Updated(attrs) => parse_item(&attrs),
-            DynamoUpdateOutcome::ConditionalCheckFailed => Err(self.classify_cas_failure(expected)),
+            DynamoUpdateOutcome::Updated(attrs) => {
+                let updated = parse_item(&attrs)?;
+                if updated != intended {
+                    return Err(HwmError::InvalidState(
+                        "DynamoDB advance_landmark returned unexpected post-state",
+                    ));
+                }
+                Ok(updated)
+            }
+            DynamoUpdateOutcome::ConditionalCheckFailed(old_item) => {
+                Self::classify_cas_failure_atomic(expected, &intended, old_item)
+            }
         }
     }
 }
@@ -453,8 +595,10 @@ fn parse_item(item: &DynamoItem) -> Result<HighWaterMark, HwmError> {
     let root: [u8; 32] = decoded
         .try_into()
         .map_err(|_| HwmError::InvalidState("HWM root must be 32 bytes"))?;
-    let landmark_number = get_dynamo_u64(item, "landmark_number").unwrap_or(0);
-    let landmark_tree_size = get_dynamo_u64(item, "landmark_tree_size").unwrap_or(0);
+    let landmark_number = get_dynamo_u64(item, "landmark_number")
+        .ok_or(HwmError::InvalidState("missing HWM landmark_number"))?;
+    let landmark_tree_size = get_dynamo_u64(item, "landmark_tree_size")
+        .ok_or(HwmError::InvalidState("missing HWM landmark_tree_size"))?;
     let fencing_token = get_dynamo_u64(item, "fencing_token")
         .ok_or(HwmError::InvalidState("missing HWM fencing_token"))?;
     let version =
@@ -498,6 +642,7 @@ mod tests {
     use serde_json::Value;
 
     /// Faithful in-memory conditional DynamoDB mock enforcing `ConsistentRead`,
+    /// `ReturnValuesOnConditionCheckFailure = "ALL_OLD"`, aliased attributes,
     /// `attribute_not_exists`, `attribute_exists`, and equality CAS expressions.
     struct MockDynamoTransport {
         items: Mutex<HashMap<String, DynamoItem>>,
@@ -512,6 +657,10 @@ mod tests {
 
         fn delete_pk(&self, pk: &str) {
             self.items.lock().expect("lock").remove(pk);
+        }
+
+        fn overwrite_item(&self, pk: &str, item: DynamoItem) {
+            self.items.lock().expect("lock").insert(pk.to_owned(), item);
         }
     }
 
@@ -542,16 +691,22 @@ mod tests {
                     })
                 }
                 "DynamoDB_20120810.UpdateItem" => {
+                    assert_eq!(req["ReturnValuesOnConditionCheckFailure"], "ALL_OLD");
                     let cond = req["ConditionExpression"].as_str().expect("cond");
                     let names = req
                         .get("ExpressionAttributeNames")
-                        .and_then(|v| v.as_object());
+                        .and_then(|v| v.as_object())
+                        .expect("all attributes must be aliased");
                     let vals = req["ExpressionAttributeValues"].as_object().expect("vals");
                     let resolve_attr = |tok: &str| -> String {
+                        assert!(
+                            tok.starts_with('#'),
+                            "attribute token '{tok}' must be aliased via ExpressionAttributeNames"
+                        );
                         names
-                            .and_then(|m| m.get(tok))
+                            .get(tok)
                             .and_then(|v| v.as_str())
-                            .unwrap_or(tok)
+                            .expect("alias present")
                             .to_owned()
                     };
 
@@ -559,9 +714,17 @@ mod tests {
                     let existing = guard.get(&pk);
                     let ok = cond.split(" AND ").all(|clause| {
                         let c = clause.trim();
-                        if c.starts_with("attribute_not_exists(") {
+                        if let Some(inner) = c
+                            .strip_prefix("attribute_not_exists(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            let _ = resolve_attr(inner.trim());
                             existing.is_none()
-                        } else if c.starts_with("attribute_exists(") {
+                        } else if let Some(inner) = c
+                            .strip_prefix("attribute_exists(")
+                            .and_then(|s| s.strip_suffix(')'))
+                        {
+                            let _ = resolve_attr(inner.trim());
                             existing.is_some()
                         } else if let Some((lhs, rhs)) = c.split_once(" = ") {
                             let attr = resolve_attr(lhs.trim());
@@ -572,9 +735,20 @@ mod tests {
                         }
                     });
                     if !ok {
+                        let err_body = match existing {
+                            Some(old) => serde_json::json!({
+                                "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+                                "message": "condition failed",
+                                "Item": old
+                            }),
+                            None => serde_json::json!({
+                                "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+                                "message": "condition failed"
+                            }),
+                        };
                         return Ok(AwsHttpResponse {
                             status: 400,
-                            body: br#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"condition failed"}"#.to_vec(),
+                            body: serde_json::to_vec(&err_body).expect("err"),
                         });
                     }
 
@@ -609,7 +783,20 @@ mod tests {
     }
 
     #[test]
-    fn enforces_genesis_fencing_advance_landmark_and_deleted_item_detection() {
+    fn rejects_partition_key_colliding_with_data_attribute() {
+        let mock = Arc::new(MockDynamoTransport::new());
+        assert!(
+            DynamoDbHwmStore::with_client(
+                "mtc-hwm",
+                Some("version"),
+                DynamoDbClient::with_transport(mock)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enforces_genesis_fencing_advance_landmark_rollback_and_deleted_item() {
         let mock = Arc::new(MockDynamoTransport::new());
         let store = DynamoDbHwmStore::with_client(
             "mtc-hwm",
@@ -618,6 +805,7 @@ mod tests {
         )
         .expect("store");
         let origin = "oid/1.3.6.1.4.1.55555.1001.0.1";
+        let pk = DynamoDbHwmStore::partition_key_value(origin, 1);
 
         // 1. Empty -> read returns None; acquire_fence creates genesis via UpdateItem
         assert!(store.read(origin, 1).expect("read").is_none());
@@ -628,10 +816,17 @@ mod tests {
 
         // 2. Advance checkpoint and landmark under writer 1
         let root1 = [0x11u8; 32];
+        let w1_prev = w1.clone();
         let w1 = store.advance(&w1, 10, root1).expect("advance 10");
         assert_eq!(w1.size, 10);
         assert_eq!(w1.root, root1);
         assert_eq!(w1.version, 2);
+
+        // 2b. Replaying the exact intended advance recognizes ALL_OLD == intended post-state!
+        let replay_ok = store
+            .advance(&w1_prev, 10, root1)
+            .expect("idempotent post-state");
+        assert_eq!(replay_ok, w1);
 
         let w1 = store.advance_landmark(&w1, 1, 10).expect("advance lm 1");
         assert_eq!(w1.landmark_number, 1);
@@ -647,7 +842,7 @@ mod tests {
             Err(HwmError::Rollback)
         ));
 
-        // 4. Writer 2 acquires higher fence -> writer 1 is permanently fenced out
+        // 4. Writer 2 acquires higher fence -> writer 1 is permanently fenced out via ALL_OLD
         let w2 = store.acquire_fence(origin, 1).expect("fence2");
         assert_eq!(w2.fencing_token, 2);
         assert_eq!(w2.size, 10);
@@ -664,8 +859,29 @@ mod tests {
         let w2 = store.advance(&w2, 11, [0x33u8; 32]).expect("w2 advance");
         assert_eq!(w2.size, 11);
 
+        // 5b. Simulated PITR/table rollback (remote version/size lower than expected under same fence):
+        let mut rolled_back = DynamoItem::new();
+        rolled_back.insert("pk".to_owned(), dynamo_str(&pk));
+        rolled_back.insert("version_schema".to_owned(), dynamo_u64(1));
+        rolled_back.insert("log_origin".to_owned(), dynamo_str(origin));
+        rolled_back.insert("log_number".to_owned(), dynamo_u64(1));
+        rolled_back.insert("size".to_owned(), dynamo_u64(5));
+        rolled_back.insert(
+            "root_b64".to_owned(),
+            dynamo_str(&STANDARD.encode([0x55u8; 32])),
+        );
+        rolled_back.insert("landmark_number".to_owned(), dynamo_u64(0));
+        rolled_back.insert("landmark_tree_size".to_owned(), dynamo_u64(0));
+        rolled_back.insert("fencing_token".to_owned(), dynamo_u64(w2.fencing_token));
+        rolled_back.insert("version".to_owned(), dynamo_u64(1));
+        mock.overwrite_item(&pk, rolled_back);
+        assert!(matches!(
+            store.advance(&w2, 12, [0x44u8; 32]),
+            Err(HwmError::InvalidState(_))
+        ));
+
         // 6. Deleted DynamoDB item is detected as InvalidState rollback vector (never silently recreated!)
-        mock.delete_pk(&DynamoDbHwmStore::partition_key_value(origin, 1));
+        mock.delete_pk(&pk);
         assert!(matches!(
             store.advance(&w2, 12, [0x44u8; 32]),
             Err(HwmError::InvalidState(_))
@@ -715,7 +931,6 @@ mod tests {
         assert_eq!(cp.size, 1);
         drop(log);
 
-        // Restart cleanly when DynamoDB item matches local size=1:
         let log2 = IssuanceLog::open_with_identity_and_hwm(
             &log_dir,
             &signer,
@@ -726,7 +941,6 @@ mod tests {
         assert_eq!(log2.size(), 1);
         drop(log2);
 
-        // Delete DynamoDB item -> restart MUST refuse (deleted-item rollback vector):
         mock.delete_pk(&DynamoDbHwmStore::partition_key_value(id.log_origin(), 1));
         assert!(
             IssuanceLog::open_with_identity_and_hwm(&log_dir, &signer, id, Some(store)).is_err()

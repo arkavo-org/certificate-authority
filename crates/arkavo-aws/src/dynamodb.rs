@@ -1,10 +1,13 @@
 //! Minimal Amazon DynamoDB client (`GetItem` with `ConsistentRead = true` and
-//! conditional `UpdateItem`).
+//! conditional `UpdateItem` with `ReturnValuesOnConditionCheckFailure = "ALL_OLD"`).
 //!
 //! Intentionally omits `PutItem`, `DeleteItem`, and `BatchWriteItem` so the CA's
 //! IAM policy can explicitly deny destructive/overwriting operations while
-//! performing atomic genesis creation (`attribute_not_exists(pk)`) and fenced
+//! performing atomic genesis creation (`attribute_not_exists(#pk)`) and fenced
 //! CAS updates strictly via conditional `UpdateItem`.
+//!
+//! Never replays `UpdateItem` on ambiguous transport/5xx errors; surfaces
+//! [`AwsError::Ambiguous`] so callers can inspect or recover cleanly.
 //!
 //! Supports explicit `endpoint_url` because DynamoDB Interface VPC Endpoints
 //! (AWS PrivateLink) do not support Private DNS.
@@ -20,7 +23,8 @@ use serde_json::{Map, Value};
 use crate::AwsError;
 use crate::creds::CredentialProvider;
 use crate::http::{
-    AwsJsonTransport, DEFAULT_AWS_TIMEOUT, HttpsAwsTransport, post_json_with_retries,
+    AwsJsonTransport, DEFAULT_AWS_TIMEOUT, HttpsAwsTransport, post_dynamodb_update_with_retries,
+    post_json_with_retries,
 };
 
 const DYNAMO_SERVICE: &str = "dynamodb";
@@ -46,7 +50,7 @@ pub struct DynamoUpdateRequest {
     /// Atomic compare-and-set condition expression.
     #[serde(rename = "ConditionExpression")]
     pub condition_expression: String,
-    /// Optional expression attribute names (`#sz` -> `"size"`).
+    /// Expression attribute names (`#sz` -> `"size"`, etc.).
     #[serde(
         rename = "ExpressionAttributeNames",
         skip_serializing_if = "BTreeMap::is_empty"
@@ -61,6 +65,13 @@ pub struct DynamoUpdateRequest {
     /// Always `"ALL_NEW"` so callers inspect the exact stored item atomically.
     #[serde(rename = "ReturnValues")]
     pub return_values: &'static str,
+    /// Optional `"ALL_OLD"` so `ConditionalCheckFailedException` carries the exact
+    /// atomic conflicting item snapshot without a racy follow-up `GetItem`.
+    #[serde(
+        rename = "ReturnValuesOnConditionCheckFailure",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub return_values_on_condition_check_failure: Option<&'static str>,
 }
 
 /// Outcome of [`DynamoDbClient::update_item`].
@@ -68,8 +79,10 @@ pub struct DynamoUpdateRequest {
 pub enum DynamoUpdateOutcome {
     /// Condition matched and item was atomically created/updated.
     Updated(DynamoItem),
-    /// `ConditionalCheckFailedException`: precondition was not met.
-    ConditionalCheckFailed,
+    /// `ConditionalCheckFailedException`: precondition was not met; contains
+    /// the atomic `ALL_OLD` item snapshot when present on the server (`None` if
+    /// the item did not exist in DynamoDB).
+    ConditionalCheckFailed(Option<DynamoItem>),
 }
 
 /// Minimal strongly-consistent DynamoDB client.
@@ -155,6 +168,7 @@ impl DynamoDbClient {
             DYNAMO_TARGET_GET_ITEM,
             DYNAMO_CONTENT_TYPE,
             &payload,
+            true,
         )?;
         let resp: Resp = serde_json::from_slice(&raw)
             .map_err(|_| AwsError::Protocol("malformed DynamoDB GetItem response".to_owned()))?;
@@ -162,27 +176,34 @@ impl DynamoDbClient {
     }
 
     /// Performs a conditional `UpdateItem` returning [`DynamoUpdateOutcome::ConditionalCheckFailed`]
-    /// when DynamoDB rejects the CAS precondition.
+    /// (with the atomic `ALL_OLD` item snapshot when returned by DynamoDB) when the
+    /// CAS precondition fails.
+    ///
+    /// Never replays on ambiguous transport or 5xx errors; returns [`AwsError::Ambiguous`].
     ///
     /// # Errors
     ///
-    /// Fails closed on network, permission, throttling (after retries), or protocol errors.
+    /// Fails closed on ambiguous commit, permission, throttling (after retries), or protocol errors.
     pub fn update_item(&self, req: &DynamoUpdateRequest) -> Result<DynamoUpdateOutcome, AwsError> {
         #[derive(Deserialize)]
         struct Resp {
             #[serde(rename = "Attributes")]
             attributes: Option<DynamoItem>,
         }
+        #[derive(Deserialize)]
+        struct CondErrBody {
+            #[serde(rename = "Item")]
+            item: Option<DynamoItem>,
+        }
 
         let payload = serde_json::to_vec(req).map_err(|err| AwsError::Protocol(err.to_string()))?;
 
-        match post_json_with_retries(
+        match post_dynamodb_update_with_retries(
             self.transport.as_ref(),
-            DYNAMO_SERVICE,
             DYNAMO_TARGET_UPDATE_ITEM,
             DYNAMO_CONTENT_TYPE,
             &payload,
-        ) {
+        )? {
             Ok(raw) => {
                 let resp: Resp = serde_json::from_slice(&raw).map_err(|_| {
                     AwsError::Protocol("malformed DynamoDB UpdateItem response".to_owned())
@@ -192,10 +213,12 @@ impl DynamoDbClient {
                 })?;
                 Ok(DynamoUpdateOutcome::Updated(attrs))
             }
-            Err(err) if err.is_conditional_check_failed() => {
-                Ok(DynamoUpdateOutcome::ConditionalCheckFailed)
+            Err(err_body) => {
+                let old_item = serde_json::from_slice::<CondErrBody>(&err_body)
+                    .ok()
+                    .and_then(|parsed| parsed.item);
+                Ok(DynamoUpdateOutcome::ConditionalCheckFailed(old_item))
             }
-            Err(err) => Err(err),
         }
     }
 }

@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -205,6 +206,20 @@ fn write_staged_file(dst_path: &Path, content: &[u8], force: bool) -> Result<(),
                 )));
             }
             if !force {
+                // Idempotent initContainer restart support: if the existing regular
+                // 0600 file already has byte-identical contents, succeed cleanly;
+                // refuse differing contents unless `--force` is passed.
+                let existing = read_bounded_secret(dst_path, "destination")?;
+                #[cfg(unix)]
+                let mode_ok = {
+                    use std::os::unix::fs::PermissionsExt;
+                    (meta.permissions().mode() & 0o777) == 0o600
+                };
+                #[cfg(not(unix))]
+                let mode_ok = true;
+                if mode_ok && verify_slices_are_equal(&existing, content).is_ok() {
+                    return Ok(());
+                }
                 return Err(CtlError::Exists(dst_path.display().to_string()));
             }
             fs::remove_file(dst_path)?;
@@ -353,6 +368,9 @@ mod tests {
 
         let out = stage_keys(&src, &dst, false, false).expect("stage_keys");
         assert_eq!(out.count, 2);
+        // Re-running without --force on identical staged 0600 files is idempotent (initContainer restart).
+        let out_again = stage_keys(&src, &dst, false, false).expect("idempotent re-run");
+        assert_eq!(out_again, out);
         assert_eq!(
             out.staged_files,
             vec!["restricted.key".to_owned(), "restricted.pem".to_owned()]

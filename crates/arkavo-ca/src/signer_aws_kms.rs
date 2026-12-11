@@ -4,8 +4,8 @@
 //! `SignerRole::CaCosigner`, `ML_DSA_87` for `SignerRole::LogOperator`) with:
 //! - `SigningAlgorithm = "ML_DSA_SHAKE_256"` and `MessageType = "EXTERNAL_MU"`
 //!   across every role (single constant-size code path, handles >4 KiB payloads),
-//! - mandatory startup `GetPublicKey` verification against a ceremony-pinned
-//!   SHA-256 hash of the RFC 9881 SPKI DER (`pinned_spki_sha256`),
+//! - mandatory startup `GetPublicKey` constant-time verification against a
+//!   ceremony-pinned SHA-256 hash (`pinned_spki_sha256`) BEFORE parsing SPKI DER,
 //! - mandatory local ML-DSA verification (`MlDsaPublicKey::verify`) on every
 //!   returned signature before handing it to callers,
 //! - EKS Pod Identity credentials by default (zero EC2 IMDS fallback).
@@ -19,6 +19,7 @@ use arkavo_ca_api::{MlDsaLevel, MlDsaPublicKey};
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use serde::{Deserialize, Serialize};
 
+use crate::fs_guard::check_hardened_file;
 use crate::signer::{Signer, SignerBackend, SignerError, SignerRole};
 
 /// Configuration for the native AWS KMS ML-DSA signer backend (`aws-kms`).
@@ -38,7 +39,7 @@ pub struct AwsKmsConfig {
     #[serde(default)]
     pub endpoint_url: Option<String>,
     /// Optional custom PEM CA bundle overriding embedded Amazon Trust Services roots
-    /// (for local TLS tests or enterprise private-PKI proxies).
+    /// (must pass hardened `fs_guard` checks: non-symlink, non-writable, root/admin-owned).
     #[serde(default)]
     pub ca_bundle: Option<PathBuf>,
     /// Optional request timeout in seconds (default `15`).
@@ -46,7 +47,7 @@ pub struct AwsKmsConfig {
     pub timeout_secs: Option<u64>,
     /// Explicit opt-in allowing static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
     /// env vars when EKS Pod Identity is absent (for local `kind`/dev testing only;
-    /// IMDS fallback is always disabled).
+    /// refused outside `.test` without `--allow-documentation-pen`; IMDS is always disabled).
     #[serde(default)]
     pub allow_static_env_credentials: bool,
 }
@@ -91,9 +92,9 @@ impl AwsKmsSigner {
     ///
     /// # Errors
     ///
-    /// Fails closed if credentials are missing, `pinned_spki_sha256` is malformed
-    /// or mismatched, KMS returns the wrong ML-DSA level or key usage, or the
-    /// KMS endpoint is unreachable.
+    /// Fails closed if credentials are missing, `ca_bundle` fails `fs_guard`,
+    /// `pinned_spki_sha256` is malformed or mismatched, KMS returns the wrong
+    /// ML-DSA level or key usage, or the KMS endpoint is unreachable.
     pub fn open(role: SignerRole, config: &AwsKmsConfig) -> Result<Self, SignerError> {
         let timeout = match config.timeout_secs {
             Some(0) => {
@@ -104,8 +105,23 @@ impl AwsKmsSigner {
             Some(secs) => Some(Duration::from_secs(secs)),
             None => None,
         };
-        let creds = default_credential_provider(config.allow_static_env_credentials)
-            .map_err(|_| SignerError::Backend("aws-kms credentials unavailable"))?;
+        if let Some(ca_bundle) = &config.ca_bundle {
+            check_hardened_file(ca_bundle, false).map_err(|err| {
+                tracing::error!(role = %role, path = %ca_bundle.display(), error = %err.message(), "aws_kms.ca_bundle_rejected");
+                SignerError::Backend("aws-kms ca_bundle failed hardened file checks")
+            })?;
+        }
+        if config.allow_static_env_credentials {
+            tracing::warn!(
+                role = %role,
+                "aws-kms allow_static_env_credentials is enabled; use EKS Pod Identity in production"
+            );
+        }
+        let creds =
+            default_credential_provider(config.allow_static_env_credentials).map_err(|err| {
+                tracing::error!(role = %role, error = %err, "aws_kms.credentials_unavailable");
+                SignerError::Backend("aws-kms credentials unavailable")
+            })?;
         let client = KmsClient::new(
             &config.region,
             &config.key_id,
@@ -114,12 +130,18 @@ impl AwsKmsSigner {
             timeout,
             creds,
         )
-        .map_err(|_| SignerError::Backend("invalid aws-kms client configuration"))?;
+        .map_err(|err| {
+            tracing::error!(role = %role, error = %err, "aws_kms.client_init_failed");
+            SignerError::Backend("invalid aws-kms client configuration")
+        })?;
         Self::open_with_client(role, &config.pinned_spki_sha256, client)
     }
 
     /// Initializes an [`AwsKmsSigner`] using a pre-constructed [`KmsClient`]
     /// (used directly by unit/integration tests).
+    ///
+    /// Checks `sha256(spki_der) == pinned_spki_sha256` in constant time BEFORE
+    /// parsing the SPKI DER bytes.
     ///
     /// # Errors
     ///
@@ -136,13 +158,34 @@ impl AwsKmsSigner {
             ));
         }
 
-        let info = client
-            .get_public_key()
-            .map_err(|_| SignerError::Backend("aws-kms GetPublicKey failed"))?;
+        let info = client.get_public_key().map_err(|err| {
+            tracing::error!(role = %role, error = %err, "aws_kms.get_public_key_failed");
+            SignerError::Backend("aws-kms GetPublicKey failed")
+        })?;
+
+        // Check ceremony-pinned SPKI hash BEFORE parsing untrusted ASN.1/DER bytes.
+        let actual_pin = sha256_hex(&info.spki_der);
+        if verify_slices_are_equal(actual_pin.as_bytes(), pinned_spki_sha256.as_bytes()).is_err() {
+            tracing::error!(
+                role = %role,
+                expected_pin = %pinned_spki_sha256,
+                actual_pin = %actual_pin,
+                "aws_kms.spki_pin_mismatch"
+            );
+            return Err(SignerError::Backend(
+                "aws-kms GetPublicKey SPKI SHA-256 does not match pinned_spki_sha256",
+            ));
+        }
 
         let expected_level = role.level();
         let expected_spec = kms_key_spec_for_level(expected_level);
         if info.key_spec != expected_spec {
+            tracing::error!(
+                role = %role,
+                expected_spec = %expected_spec,
+                actual_spec = %info.key_spec,
+                "aws_kms.key_spec_mismatch"
+            );
             return Err(SignerError::Backend(
                 "aws-kms KeySpec does not match required ML-DSA role level",
             ));
@@ -156,13 +199,6 @@ impl AwsKmsSigner {
                 expected: expected_level,
                 actual: actual_level,
             });
-        }
-
-        let actual_pin = sha256_hex(&info.spki_der);
-        if verify_slices_are_equal(actual_pin.as_bytes(), pinned_spki_sha256.as_bytes()).is_err() {
-            return Err(SignerError::Backend(
-                "aws-kms GetPublicKey SPKI SHA-256 does not match pinned_spki_sha256",
-            ));
         }
 
         Ok(Self {
@@ -189,18 +225,19 @@ impl Signer for AwsKmsSigner {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, SignerError> {
         let mu = ml_dsa_external_mu(self.public_key.raw(), b"", msg)
             .map_err(|_| SignerError::Backend("failed to compute FIPS 204 EXTERNAL_MU"))?;
-        let sig = self
-            .client
-            .sign_external_mu(&mu)
-            .map_err(|_| SignerError::Backend("aws-kms Sign(EXTERNAL_MU) failed"))?;
+        let sig = self.client.sign_external_mu(&mu).map_err(|err| {
+            tracing::error!(role = %self.role, error = %err, "aws_kms.sign_failed");
+            SignerError::Backend("aws-kms Sign(EXTERNAL_MU) failed")
+        })?;
         if sig.len() != self.role.level().signature_len() {
             return Err(SignerError::SignatureLength);
         }
         // Mandatory local verification catches EXTERNAL_MU mismatch, key substitution,
         // or corrupted KMS responses before any signature is persisted or emitted.
-        self.public_key
-            .verify(msg, &sig)
-            .map_err(|_| SignerError::Backend("aws-kms signature failed local verification"))?;
+        self.public_key.verify(msg, &sig).map_err(|_| {
+            tracing::error!(role = %self.role, "aws_kms.local_verify_failed");
+            SignerError::Backend("aws-kms signature failed local verification")
+        })?;
         Ok(sig)
     }
 }
@@ -235,9 +272,6 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    /// In-memory KMS mock that verifies wire-level `EXTERNAL_MU` requests and
-    /// produces real ML-DSA signatures over the original message (captured by
-    /// expected `mu` mapping so we test full FIPS 204 `mu` + `aws-lc-rs` verify).
     struct MockKmsTransport {
         key: MlDsaKey,
         key_spec: String,
@@ -342,7 +376,6 @@ mod tests {
 
     #[test]
     fn signs_ca_cosigner_and_large_log_operator_payloads_via_external_mu() {
-        // ML-DSA-44 CaCosigner + throttling retry
         let mock44 = Arc::new(MockKmsTransport::new(MlDsaLevel::L44));
         mock44.throttle_first_n.store(1, Ordering::SeqCst);
         let msg44 = b"oid/1.3.6.1.4.1.55555.1001.0.1\n1\nAAAA\n";
@@ -360,7 +393,6 @@ mod tests {
             .verify(msg44, &sig44)
             .expect("verify44");
 
-        // ML-DSA-87 LogOperator with > 4 KiB landmark payload (8 KiB)
         let mock87 = Arc::new(MockKmsTransport::new(MlDsaLevel::L87));
         let large_msg = vec![0x5Au8; 8192];
         mock87.register_message(&large_msg);
@@ -388,7 +420,6 @@ mod tests {
             .expect_err("pin mismatch must fail");
         assert!(matches!(err, SignerError::Backend(_)));
 
-        // Wrong role level (L44 key configured as LogOperator L87):
         let client2 =
             KmsClient::with_transport("arn:aws:kms:us-east-1:111122223333:key/ca", mock.clone())
                 .expect("client");
