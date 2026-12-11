@@ -53,9 +53,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "arkavo-aws"
+version = "0.1.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "arkavo-ca"
 version = "0.1.1"
 dependencies = [
+ "arkavo-aws",
  "arkavo-ca-api",
  "aws-lc-rs",
  "axum",
@@ -120,9 +135,11 @@ dependencies = [
 name = "arkavo-mtc-ctl"
 version = "0.1.1"
 dependencies = [
+ "arkavo-aws",
  "arkavo-ca",
  "arkavo-ca-api",
  "aws-lc-rs",
+ "base64 0.22.1",
  "clap",
  "der",
  "libc",

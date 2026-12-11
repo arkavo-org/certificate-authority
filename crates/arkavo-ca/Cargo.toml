@@ -13,6 +13,7 @@ pkcs11 = ["dep:cryptoki"]
 
 [dependencies]
 mtc.workspace = true
+arkavo-aws.workspace = true
 arkavo-ca-api.workspace = true
 tlog_core.workspace = true
 tlog_tiles.workspace = true

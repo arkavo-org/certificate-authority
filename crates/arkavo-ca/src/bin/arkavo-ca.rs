@@ -29,6 +29,7 @@ use arkavo_ca::policy::{
 use arkavo_ca::signer::{
     KmsEnvelopeConfig, SignerBackend, SignerConfig, open_signer, require_distinct_spkis,
 };
+use arkavo_ca::{AwsKmsConfig, DynamoDbHwmConfig, DynamoDbHwmStore};
 use arkavo_ca::{IssueError, SignerError, SignerRole, ValidationMethod};
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
@@ -288,6 +289,7 @@ struct ResolvedConfig {
     mirror_monitor_root: Option<PathBuf>,
     hwm_file: Option<PathBuf>,
     hwm_command: Option<HwmCommandConfig>,
+    hwm_dynamodb: Option<DynamoDbHwmConfig>,
     caa: Option<(String, Vec<SocketAddr>)>,
 }
 
@@ -388,6 +390,7 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         file.ca_cosigner.as_ref(),
         file.ca_cosigner_pkcs11.as_ref(),
         file.ca_cosigner_envelope.as_ref(),
+        file.ca_cosigner_aws_kms.as_ref(),
         args.ca_cosigner_passphrase_file.as_ref(),
         args.ca_cosigner_kek_file.as_ref(),
     )?
@@ -403,6 +406,7 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         file.bundle_signer.as_ref(),
         file.bundle_signer_pkcs11.as_ref(),
         file.bundle_signer_envelope.as_ref(),
+        file.bundle_signer_aws_kms.as_ref(),
         args.bundle_signer_passphrase_file.as_ref(),
         args.bundle_signer_kek_file.as_ref(),
     )?;
@@ -486,6 +490,21 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
             "software signer backend is refused outside .test without --allow-software-signer-in-production",
         ));
     }
+    let uses_static_aws_env = matches!(
+        ca_signer,
+        SignerConfig::AwsKms(ref c) if c.allow_static_env_credentials
+    ) || matches!(
+        bundle_signer,
+        Some(SignerConfig::AwsKms(ref c)) if c.allow_static_env_credentials
+    ) || file
+        .hwm_dynamodb
+        .as_ref()
+        .is_some_and(|d| d.allow_static_env_credentials);
+    if issues_outside_test && uses_static_aws_env && !allow_documentation_pen {
+        return Err(StartupError::Message(
+            "allow_static_env_credentials is refused outside .test without --allow-documentation-pen (use EKS Pod Identity in production)",
+        ));
+    }
 
     let mirror_url = args.mirror_url.clone().or_else(|| file.mirror_url.clone());
     let mirror_root = args
@@ -540,9 +559,13 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
 
     let hwm_file = args.hwm_file.clone().or_else(|| file.hwm_file.clone());
     let hwm_command = file.hwm_command.clone();
-    if hwm_file.is_some() && hwm_command.is_some() {
+    let hwm_dynamodb = file.hwm_dynamodb.clone();
+    let hwm_count = usize::from(hwm_file.is_some())
+        + usize::from(hwm_command.is_some())
+        + usize::from(hwm_dynamodb.is_some());
+    if hwm_count > 1 {
         return Err(StartupError::Message(
-            "cannot configure both hwm_file and [hwm_command]",
+            "cannot configure more than one of hwm_file, [hwm_command], and [hwm_dynamodb]",
         ));
     }
     if let Some(ref path) = hwm_file {
@@ -666,6 +689,7 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         mirror_monitor_root,
         hwm_file,
         hwm_command,
+        hwm_dynamodb,
         caa,
     })
 }
@@ -679,6 +703,7 @@ fn resolve_signer_config(
     file_path: Option<&PathBuf>,
     file_pkcs11: Option<&arkavo_ca::Pkcs11Config>,
     file_envelope: Option<&KmsEnvelopeConfig>,
+    file_aws_kms: Option<&AwsKmsConfig>,
     cli_passphrase_file: Option<&PathBuf>,
     cli_kek_file: Option<&PathBuf>,
 ) -> Result<Option<SignerConfig>, StartupError> {
@@ -690,7 +715,7 @@ fn resolve_signer_config(
     let path = cli_path.or(file_path);
     let backend = match cli_backend {
         Some(raw) => Some(SignerBackend::parse(raw).ok_or(StartupError::Message(
-            "signer backend must be software, pkcs11, or kms-envelope",
+            "signer backend must be software, pkcs11, kms-envelope, or aws-kms",
         ))?),
         None => file_backend,
     };
@@ -700,15 +725,20 @@ fn resolve_signer_config(
             let has_pkcs11 = file_pkcs11.is_some();
             let has_envelope =
                 file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some();
-            if has_pkcs11 && has_envelope {
+            let has_aws_kms = file_aws_kms.is_some();
+            let configured_count =
+                usize::from(has_pkcs11) + usize::from(has_envelope) + usize::from(has_aws_kms);
+            if configured_count > 1 {
                 return Err(StartupError::Message(
-                    "signer cannot configure both pkcs11 and kms-envelope backends",
+                    "signer cannot configure multiple backend tables (pkcs11, kms-envelope, aws-kms)",
                 ));
             }
             if has_pkcs11 {
                 SignerBackend::Pkcs11
             } else if has_envelope {
                 SignerBackend::KmsEnvelope
+            } else if has_aws_kms {
+                SignerBackend::AwsKms
             } else if path.is_some() {
                 SignerBackend::Software
             } else if required {
@@ -723,11 +753,12 @@ fn resolve_signer_config(
         SignerBackend::Software => {
             if file_pkcs11.is_some()
                 || file_envelope.is_some()
+                || file_aws_kms.is_some()
                 || cli_passphrase_file.is_some()
                 || cli_kek_file.is_some()
             {
                 return Err(StartupError::Message(
-                    "software signer backend conflicts with pkcs11/kms-envelope configuration",
+                    "software signer backend conflicts with pkcs11/kms-envelope/aws-kms configuration",
                 ));
             }
             let Some(key_path) = path else {
@@ -744,9 +775,13 @@ fn resolve_signer_config(
             }))
         }
         SignerBackend::Pkcs11 => {
-            if file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some() {
+            if file_envelope.is_some()
+                || file_aws_kms.is_some()
+                || cli_passphrase_file.is_some()
+                || cli_kek_file.is_some()
+            {
                 return Err(StartupError::Message(
-                    "pkcs11 signer backend conflicts with kms-envelope configuration",
+                    "pkcs11 signer backend conflicts with kms-envelope/aws-kms configuration",
                 ));
             }
             let cfg = file_pkcs11.cloned().ok_or(StartupError::Message(
@@ -755,9 +790,9 @@ fn resolve_signer_config(
             Ok(Some(SignerConfig::Pkcs11(cfg)))
         }
         SignerBackend::KmsEnvelope => {
-            if file_pkcs11.is_some() {
+            if file_pkcs11.is_some() || file_aws_kms.is_some() {
                 return Err(StartupError::Message(
-                    "kms-envelope signer backend conflicts with pkcs11 configuration",
+                    "kms-envelope signer backend conflicts with pkcs11/aws-kms configuration",
                 ));
             }
             let mut cfg = match file_envelope {
@@ -787,6 +822,22 @@ fn resolve_signer_config(
                 cfg.kms_command = None;
             }
             Ok(Some(SignerConfig::KmsEnvelope(cfg)))
+        }
+        SignerBackend::AwsKms => {
+            if path.is_some()
+                || file_pkcs11.is_some()
+                || file_envelope.is_some()
+                || cli_passphrase_file.is_some()
+                || cli_kek_file.is_some()
+            {
+                return Err(StartupError::Message(
+                    "aws-kms signer backend conflicts with software key path or pkcs11/kms-envelope configuration",
+                ));
+            }
+            let cfg = file_aws_kms.cloned().ok_or(StartupError::Message(
+                "aws-kms signer backend requires [ca_cosigner_aws_kms]/[bundle_signer_aws_kms] table in config",
+            ))?;
+            Ok(Some(SignerConfig::AwsKms(cfg)))
         }
     }
 }
@@ -1026,15 +1077,27 @@ async fn main() -> Result<(), StartupError> {
     } else if let Some(cmd_cfg) = cfg.hwm_command {
         let store = CommandHighWaterMarkStore::new(&cmd_cfg)?;
         Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
+    } else if let Some(dynamo_cfg) = cfg.hwm_dynamodb {
+        let store = tokio::task::spawn_blocking(move || DynamoDbHwmStore::new(&dynamo_cfg))
+            .await
+            .map_err(|_| StartupError::Message("DynamoDB HWM startup task panicked"))??;
+        Some(Arc::new(store) as Arc<dyn HighWaterMarkStore>)
     } else {
         None
     };
 
-    let signer = open_signer(SignerRole::CaCosigner, &cfg.ca_signer)?;
-    let bundle_signer = match &cfg.bundle_signer {
-        Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
-        None => None,
-    };
+    let ca_signer_cfg = cfg.ca_signer;
+    let bundle_signer_cfg = cfg.bundle_signer;
+    let (signer, bundle_signer) = tokio::task::spawn_blocking(move || {
+        let signer = open_signer(SignerRole::CaCosigner, &ca_signer_cfg)?;
+        let bundle_signer = match &bundle_signer_cfg {
+            Some(signer_cfg) => Some(open_signer(SignerRole::LogOperator, signer_cfg)?),
+            None => None,
+        };
+        Ok::<_, arkavo_ca::SignerError>((signer, bundle_signer))
+    })
+    .await
+    .map_err(|_| StartupError::Message("signer startup task panicked"))??;
     let mirror = load_public_key(&cfg.mirror_spki, MlDsaLevel::L44)?;
 
     if cfg.recover_tail_from_mirror {
