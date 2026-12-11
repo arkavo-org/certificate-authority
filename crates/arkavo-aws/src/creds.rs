@@ -1,17 +1,21 @@
-//! EKS Pod Identity credential provider with zeroized caching and zero IMDS fallback.
+//! Container IAM credential providers (EKS Pod Identity & Amazon ECS Task IAM
+//! Role) with zeroized caching and zero EC2 IMDS fallback.
 //!
 //! Security invariants:
 //! - Never falls back to EC2 IMDS (`169.254.169.254`), preventing accidental
-//!   privilege escalation to the EKS worker node instance role.
+//!   privilege escalation to an underlying worker node instance role.
 //! - Restricts `AWS_CONTAINER_CREDENTIALS_FULL_URI` strictly to link-local EKS
 //!   Pod Identity (`169.254.170.23`, `[fd00:ec2::23]`) in production (loopback
 //!   permitted only when explicitly enabled for local tests).
+//! - Restricts `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (ECS Fargate / ECS Task
+//!   IAM Role) strictly to the link-local ECS metadata endpoint `169.254.170.2:80`.
 //! - Reads `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` via bounded `File::open` +
-//!   `O_NOFOLLOW` + `.take(MAX + 1)` on every refresh to follow Kubernetes
-//!   projected ServiceAccount token rotation seamlessly.
-//! - Requires `Expiration` in Pod Identity responses, continues serving still-valid
-//!   cached credentials (`now + 30 < exp`) if a proactive refresh transiently fails,
-//!   and supports explicit `invalidate()` on `ExpiredTokenException`.
+//!   `.take(MAX + 1)` on every refresh to follow Kubernetes projected
+//!   ServiceAccount token rotation seamlessly.
+//! - Requires `Expiration` in container credential responses, continues serving
+//!   still-valid cached credentials (`now + 30 < exp`) if a proactive refresh
+//!   transiently fails, and supports explicit `invalidate()` on
+//!   `ExpiredTokenException`.
 //! - Wraps `secret_access_key`, `session_token`, authorization tokens, and raw
 //!   response payloads in `Zeroizing` and never logs secret values.
 
@@ -26,7 +30,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::AwsError;
-use crate::http::{HttpEndpoint, fetch_pod_identity_json};
+use crate::http::{HttpEndpoint, fetch_container_credentials_json};
 use crate::sigv4::days_from_civil;
 
 /// Proactively refresh cached Pod Identity credentials 5 minutes before expiration.
@@ -242,65 +246,15 @@ impl PodIdentityCredentialProvider {
         let token = Zeroizing::new(token_str.trim().to_owned());
         validate_header_token("authorization token", token.as_str())?;
 
-        let body = fetch_pod_identity_json(&self.endpoint, token.as_str(), self.timeout)?;
+        let body =
+            fetch_container_credentials_json(&self.endpoint, Some(token.as_str()), self.timeout)?;
         parse_pod_identity_response(&body)
     }
 }
 
 impl CredentialProvider for PodIdentityCredentialProvider {
     fn credentials(&self) -> Result<AwsCredentials, AwsError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AwsError::Credentials("system clock is before Unix epoch".to_owned()))?
-            .as_secs();
-
-        // Check cached credentials while holding the lock briefly.
-        let fallback = {
-            let guard = self
-                .cache
-                .lock()
-                .map_err(|_| AwsError::Credentials("credential cache mutex poisoned".to_owned()))?;
-            if let Some(cached) = guard.as_ref() {
-                if !cached.needs_refresh(now) {
-                    return Ok(cached.clone());
-                }
-                if cached.usable_for_fallback(now) {
-                    Some(cached.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        // Perform network refresh outside the mutex to avoid blocking concurrent
-        // callers if still-valid cached credentials can serve them or while waiting.
-        match self.fetch_fresh() {
-            Ok(fresh) => {
-                if let Some(exp) = fresh.expiration_unix_secs
-                    && exp <= now
-                {
-                    return Err(AwsError::Credentials(
-                        "Pod Identity agent returned already-expired credentials".to_owned(),
-                    ));
-                }
-                let mut guard = self.cache.lock().map_err(|_| {
-                    AwsError::Credentials("credential cache mutex poisoned".to_owned())
-                })?;
-                *guard = Some(fresh.clone());
-                Ok(fresh)
-            }
-            Err(err) => {
-                // During a proactive refresh inside the 300s margin, keep serving
-                // still-valid cached credentials (>30s left) so transient Pod Identity
-                // DaemonSet rollouts never interrupt signing.
-                if let Some(cached) = fallback {
-                    return Ok(cached);
-                }
-                Err(err)
-            }
-        }
+        cached_refresh(&self.cache, || self.fetch_fresh())
     }
 
     fn invalidate(&self) {
@@ -310,14 +264,139 @@ impl CredentialProvider for PodIdentityCredentialProvider {
     }
 }
 
+/// Amazon ECS / Fargate Task IAM Role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`)
+/// credential provider pinned strictly to `http://169.254.170.2:80`.
+pub struct EcsTaskCredentialProvider {
+    endpoint: HttpEndpoint,
+    timeout: Duration,
+    cache: Mutex<Option<AwsCredentials>>,
+}
+
+impl fmt::Debug for EcsTaskCredentialProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcsTaskCredentialProvider")
+            .field("endpoint", &self.endpoint.authority())
+            .field("timeout_secs", &self.timeout.as_secs())
+            .finish()
+    }
+}
+
+impl EcsTaskCredentialProvider {
+    /// Creates an ECS Task IAM Role provider from a validated relative URI
+    /// (e.g., `/v2/credentials/<uuid>`).
+    ///
+    /// Always connects strictly to `http://169.254.170.2:80<relative_uri>`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `relative_uri` is malformed or contains forbidden characters.
+    pub fn new(relative_uri: &str) -> Result<Self, AwsError> {
+        let endpoint = HttpEndpoint::parse_ecs_task_credentials(relative_uri)?;
+        Ok(Self {
+            endpoint,
+            timeout: DEFAULT_POD_IDENTITY_TIMEOUT,
+            cache: Mutex::new(None),
+        })
+    }
+
+    /// Reads `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` from the process environment.
+    ///
+    /// Never falls back to EC2 IMDS (`169.254.169.254`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the variable is missing, empty, or malformed.
+    pub fn from_env() -> Result<Self, AwsError> {
+        let rel = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").map_err(|_| {
+            AwsError::Credentials(
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is not set (ECS Task IAM Role required; IMDS fallback is disabled)"
+                    .to_owned(),
+            )
+        })?;
+        Self::new(&rel)
+    }
+
+    fn fetch_fresh(&self) -> Result<AwsCredentials, AwsError> {
+        let body = fetch_container_credentials_json(&self.endpoint, None, self.timeout)?;
+        parse_pod_identity_response(&body)
+    }
+}
+
+impl CredentialProvider for EcsTaskCredentialProvider {
+    fn credentials(&self) -> Result<AwsCredentials, AwsError> {
+        cached_refresh(&self.cache, || self.fetch_fresh())
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn cached_refresh(
+    cache: &Mutex<Option<AwsCredentials>>,
+    fetch_fresh: impl FnOnce() -> Result<AwsCredentials, AwsError>,
+) -> Result<AwsCredentials, AwsError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AwsError::Credentials("system clock is before Unix epoch".to_owned()))?
+        .as_secs();
+
+    let fallback = {
+        let guard = cache
+            .lock()
+            .map_err(|_| AwsError::Credentials("credential cache mutex poisoned".to_owned()))?;
+        if let Some(cached) = guard.as_ref() {
+            if !cached.needs_refresh(now) {
+                return Ok(cached.clone());
+            }
+            if cached.usable_for_fallback(now) {
+                Some(cached.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    match fetch_fresh() {
+        Ok(fresh) => {
+            if let Some(exp) = fresh.expiration_unix_secs
+                && exp <= now
+            {
+                return Err(AwsError::Credentials(
+                    "container credentials endpoint returned already-expired credentials"
+                        .to_owned(),
+                ));
+            }
+            let mut guard = cache
+                .lock()
+                .map_err(|_| AwsError::Credentials("credential cache mutex poisoned".to_owned()))?;
+            *guard = Some(fresh.clone());
+            Ok(fresh)
+        }
+        Err(err) => {
+            if let Some(cached) = fallback {
+                return Ok(cached);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Builds the default credential provider from the environment.
 ///
-/// Always prefers EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI` +
-/// `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`). Only when `allow_static_env` is
-/// explicitly `true` (for operator workstation CLI / local `kind` dev tests)
-/// will it accept `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ optional
-/// `AWS_SESSION_TOKEN`) or loopback Pod Identity URIs. Never falls back to EC2 IMDS
-/// (`169.254.169.254`).
+/// Precedence:
+/// 1. EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI` +
+///    `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`),
+/// 2. Amazon ECS / Fargate Task IAM Role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`
+///    pinned strictly to `169.254.170.2:80`),
+/// 3. Static `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ optional
+///    `AWS_SESSION_TOKEN`) ONLY when `allow_static_env` is explicitly `true`.
+///
+/// Never falls back to EC2 IMDS (`169.254.169.254`).
 ///
 /// # Errors
 ///
@@ -330,10 +409,13 @@ pub fn default_credential_provider(
             PodIdentityCredentialProvider::from_env_with_options(allow_static_env)?,
         ));
     }
+    if std::env::var_os("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some() {
+        return Ok(std::sync::Arc::new(EcsTaskCredentialProvider::from_env()?));
+    }
     if allow_static_env {
         let access_key_id = std::env::var("AWS_ACCESS_KEY_ID").map_err(|_| {
             AwsError::Credentials(
-                "neither EKS Pod Identity nor AWS_ACCESS_KEY_ID is configured (IMDS fallback is disabled)"
+                "neither EKS Pod Identity, ECS Task IAM Role, nor AWS_ACCESS_KEY_ID is configured (IMDS fallback is disabled)"
                     .to_owned(),
             )
         })?;
@@ -362,7 +444,7 @@ pub fn default_credential_provider(
         )));
     }
     Err(AwsError::Credentials(
-        "EKS Pod Identity environment variables (AWS_CONTAINER_CREDENTIALS_FULL_URI, AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE) are not set; IMDS and static env fallback are disabled"
+        "container IAM credentials (EKS Pod Identity AWS_CONTAINER_CREDENTIALS_FULL_URI or ECS Task Role AWS_CONTAINER_CREDENTIALS_RELATIVE_URI) are not set; IMDS and static env fallback are disabled"
             .to_owned(),
     ))
 }
@@ -612,5 +694,52 @@ mod tests {
         ] {
             assert!(parse_rfc3339_utc(bad).is_err(), "{bad} must fail");
         }
+    }
+
+    #[test]
+    fn validates_ecs_task_credentials_relative_uri_strictly() {
+        let ok =
+            EcsTaskCredentialProvider::new("/v2/credentials/12345678-1234-1234-1234-123456789abc")
+                .expect("valid ECS relative URI");
+        assert_eq!(ok.endpoint.host(), "169.254.170.2");
+        assert_eq!(ok.endpoint.authority(), "169.254.170.2:80");
+        assert_eq!(
+            ok.endpoint.request_target(),
+            "/v2/credentials/12345678-1234-1234-1234-123456789abc"
+        );
+
+        let with_query =
+            EcsTaskCredentialProvider::new("/v2/credentials?id=abc123").expect("query ok");
+        assert_eq!(
+            with_query.endpoint.request_target(),
+            "/v2/credentials?id=abc123"
+        );
+
+        for bad in [
+            "",
+            "v2/credentials/abc",
+            "//169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "/v2/credentials/abc\r\nX-Inject: 1",
+            "/v2/credentials/abc def",
+            "/v2/credentials/abc#frag",
+            "/v2/credentials/@evil",
+            "/v2/credentials\\evil",
+        ] {
+            assert!(
+                EcsTaskCredentialProvider::new(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // EKS Pod Identity FULL_URI must still reject the ECS IP (169.254.170.2)
+        // and IMDS (169.254.169.254).
+        assert!(
+            PodIdentityCredentialProvider::new(
+                "http://169.254.170.2/v2/credentials/abc",
+                PathBuf::from("/tmp/tok")
+            )
+            .is_err()
+        );
     }
 }
