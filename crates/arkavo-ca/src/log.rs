@@ -33,7 +33,7 @@ use tlog_cosignature::subtree_v1::{
 };
 use tlog_tiles::{Tile, TlogTile};
 
-use crate::hwm::{HighWaterMark, HighWaterMarkStore, HwmError};
+use crate::hwm::{HighWaterMark, HighWaterMarkStore, HwmError, SharedFencedHwm};
 use crate::identity::CaIdentity;
 use crate::signer::{Signer, SignerRole};
 use crate::tiles;
@@ -381,7 +381,7 @@ pub struct IssuanceLog {
     pending_landmark: Option<AllocatedLandmark>,
     note: Vec<u8>,
     timestamp: Option<u64>,
-    hwm: Option<(Arc<dyn HighWaterMarkStore>, HighWaterMark)>,
+    hwm: Option<SharedFencedHwm>,
     poisoned: bool,
 }
 
@@ -578,7 +578,7 @@ impl IssuanceLog {
             }
             clear_landmark_intent(&self.dir);
         }
-        self.hwm = Some((store, leased));
+        self.hwm = Some(SharedFencedHwm::new(store, leased));
         Ok(())
     }
 
@@ -783,6 +783,7 @@ impl IssuanceLog {
             || leased.root != expected_hwm.root
             || leased.landmark_number != expected_hwm.landmark_number
             || leased.landmark_tree_size != expected_hwm.landmark_tree_size
+            || leased.bundle_sequence != expected_hwm.bundle_sequence
         {
             return Err(LogError::RollbackDetected(
                 "external high-water mark changed during recovery; re-run preflight or escalate --log-number",
@@ -805,14 +806,51 @@ impl IssuanceLog {
             }
             clear_landmark_intent(&self.dir);
         }
-        self.hwm = Some((store, leased));
+        self.hwm = Some(SharedFencedHwm::new(store, leased));
         Ok(())
     }
 
     /// Current fenced external high-water mark, if an external store is configured.
     #[must_use]
-    pub fn high_water_mark(&self) -> Option<&HighWaterMark> {
-        self.hwm.as_ref().map(|(_, state)| state)
+    pub fn high_water_mark(&self) -> Option<HighWaterMark> {
+        self.hwm.as_ref().and_then(SharedFencedHwm::current)
+    }
+
+    pub(crate) fn hwm_lease(&self) -> Option<SharedFencedHwm> {
+        self.hwm.clone()
+    }
+
+    /// Advances the fenced external trust-bundle sequence high-water mark to at
+    /// least `floor.max(1)` and strictly past the previous sequence.
+    ///
+    /// Returns `Ok(None)` when no external [`HighWaterMarkStore`] is configured.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the log is poisoned or the external HWM rejects the CAS.
+    pub fn advance_bundle_sequence(&mut self, floor: u64) -> Result<Option<u64>, LogError> {
+        if self.is_poisoned() {
+            return Err(LogError::Diverged);
+        }
+        let Some(hwm) = self.hwm.as_ref() else {
+            return Ok(None);
+        };
+        match hwm.advance_bundle_sequence(floor) {
+            Ok(seq) => Ok(Some(seq)),
+            Err(err) => {
+                if hwm.is_poisoned() {
+                    self.poisoned = true;
+                }
+                Err(LogError::HighWaterMark(err))
+            }
+        }
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        if let Some(hwm) = &self.hwm {
+            hwm.poison();
+        }
     }
 
     /// Verifies on startup that the local log has not rolled back behind a
@@ -840,7 +878,7 @@ impl IssuanceLog {
                     "local Merkle root diverges from mirror checkpoint",
                 ));
             }
-            if let Some((_, hwm)) = &self.hwm
+            if let Some(hwm) = self.high_water_mark()
                 && hwm.size == mirror_size
                 && hwm.root != mirror_root.0
             {
@@ -869,7 +907,7 @@ impl IssuanceLog {
                 "mirror monitor returned 404 Not Found but local log already has a signed checkpoint",
             ));
         }
-        if let Some((_, hwm)) = &self.hwm
+        if let Some(hwm) = self.high_water_mark()
             && hwm.size > 0
         {
             return Err(LogError::RollbackDetected(
@@ -900,7 +938,7 @@ impl IssuanceLog {
         mirror_root: Hash,
         mirror_ca_note: &[u8],
     ) -> Result<(), LogError> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(LogError::Diverged);
         }
         self.same_signer(signer)?;
@@ -909,13 +947,9 @@ impl IssuanceLog {
         }
         // Pre-validate every entry AND the rebuilt Merkle root in memory BEFORE
         // writing any bytes to disk so a bad mirror tile never leaves a partial log.
-        let hwm_snapshot =
-            self.hwm
-                .as_ref()
-                .map(|(_, hwm)| hwm.clone())
-                .ok_or(LogError::RollbackDetected(
-                    "mirror tail recovery requires a fenced external high-water mark",
-                ))?;
+        let hwm_snapshot = self.high_water_mark().ok_or(LogError::RollbackDetected(
+            "mirror tail recovery requires a fenced external high-water mark",
+        ))?;
         let (note_ts, _, _) = verify_note(mirror_ca_note, signer.public_key(), &self.identity)?;
         let decoded_entries = self.verify_recovered_tail_in_memory(
             signer,
@@ -930,21 +964,30 @@ impl IssuanceLog {
         }
         let rebuilt_root = tree_hash(mirror_size, self).map_err(|_| LogError::Diverged)?;
         if rebuilt_root != mirror_root {
-            self.poisoned = true;
+            self.poison();
             return Err(LogError::RollbackDetected(
                 "rebuilt local tail root does not match verified mirror checkpoint",
             ));
         }
         let lo = self.checkpoint_size();
         if lo < mirror_size {
-            if let Some((store, current_hwm)) = &mut self.hwm {
-                match store.advance(current_hwm, mirror_size, mirror_root.0) {
-                    Ok(updated) => *current_hwm = updated,
+            if let Some(hwm) = self.hwm.as_ref() {
+                let mut guard = hwm.lock().map_err(|()| LogError::Diverged)?;
+                if guard.poisoned {
+                    drop(guard);
+                    self.poisoned = true;
+                    return Err(LogError::Diverged);
+                }
+                let store = Arc::clone(&guard.store);
+                match store.advance(&guard.current, mirror_size, mirror_root.0) {
+                    Ok(updated) => guard.current = updated,
                     Err(err) => {
                         if matches!(
                             err,
                             HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
                         ) {
+                            guard.poisoned = true;
+                            drop(guard);
                             self.poisoned = true;
                         }
                         return Err(LogError::HighWaterMark(err));
@@ -966,7 +1009,7 @@ impl IssuanceLog {
                 append_coverage_line(&self.dir, self.coverage_len, &line)?;
             if let Err(err) = tiles::write_durably(&self.dir.join(CHECKPOINT_FILE), mirror_ca_note)
             {
-                self.poisoned = true;
+                self.poison();
                 return Err(err.into());
             }
             self.coverage_len = new_coverage_len;
@@ -1013,10 +1056,11 @@ impl IssuanceLog {
     }
 
     /// Returns `true` if a prior commit failed after a potentially durable write
-    /// and the handle must be reopened from disk.
+    /// (or the external high-water mark lease was fenced/poisoned) and the
+    /// handle must be reopened from disk.
     #[must_use]
-    pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned || self.hwm.as_ref().is_some_and(SharedFencedHwm::is_poisoned)
     }
 
     /// Reads the committed entry bytes at `index` from the bounded cache or on-disk tile.
@@ -1072,7 +1116,7 @@ impl IssuanceLog {
     /// Fails, without consuming an index, if `entry` is not a valid
     /// `MTCLogEntry` or the directory cannot be updated.
     pub fn append(&mut self, entry: &MtcLogEntry) -> Result<Appended, LogError> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(LogError::Diverged);
         }
         let bytes = accept_entry(entry)?;
@@ -1089,7 +1133,7 @@ impl IssuanceLog {
         ) {
             // The atomic rename may have committed before directory sync failed;
             // poison the handle so callers must reopen from disk instead of reusing `index`.
-            self.poisoned = true;
+            self.poison();
             return Err(err.into());
         }
         self.size = new_size;
@@ -1119,7 +1163,7 @@ impl IssuanceLog {
         signer: &dyn Signer,
         timestamp: u64,
     ) -> Result<Checkpoint, LogError> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(LogError::Diverged);
         }
         self.same_signer(signer)?;
@@ -1141,14 +1185,23 @@ impl IssuanceLog {
         let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
         // Durably advance the external fenced high-water mark BEFORE emitting any
         // CA subtree or checkpoint signature; fail closed if fencing or CAS fails.
-        if let Some((store, current_hwm)) = &mut self.hwm {
+        if let Some(hwm) = self.hwm.as_ref() {
+            let mut guard = hwm.lock().map_err(|()| LogError::Diverged)?;
+            if guard.poisoned {
+                drop(guard);
+                self.poisoned = true;
+                return Err(LogError::Diverged);
+            }
+            let store = Arc::clone(&guard.store);
+            let current_hwm = &mut guard.current;
             let advance_result = store.advance(current_hwm, size, root.0);
             match advance_result {
                 Ok(updated) => *current_hwm = updated,
                 Err(HwmError::Conflict) => {
                     // Recover cleanly if a previous helper call timed out after
-                    // committing under OUR fencing token (either this exact size
-                    // or an earlier prefix whose Merkle root matches our local log).
+                    // committing under OUR fencing token (either this exact size,
+                    // an earlier prefix whose Merkle root matches our local log,
+                    // or a trust-bundle sequence advance under our fence).
                     let fresh = store
                         .read(self.identity.log_origin(), self.identity.log_number())
                         .ok()
@@ -1159,15 +1212,18 @@ impl IssuanceLog {
                                 && fresh.size == size
                                 && fresh.root == root.0
                                 && fresh.landmark_number == current_hwm.landmark_number
-                                && fresh.landmark_tree_size == current_hwm.landmark_tree_size =>
+                                && fresh.landmark_tree_size == current_hwm.landmark_tree_size
+                                && fresh.bundle_sequence >= current_hwm.bundle_sequence =>
                         {
                             *current_hwm = fresh;
                         }
                         Some(fresh)
                             if fresh.fencing_token == current_hwm.fencing_token
+                                && fresh.size >= current_hwm.size
                                 && fresh.size < size
                                 && fresh.landmark_number == current_hwm.landmark_number
                                 && fresh.landmark_tree_size == current_hwm.landmark_tree_size
+                                && fresh.bundle_sequence >= current_hwm.bundle_sequence
                                 && (fresh.size == 0
                                     || tree_hash(
                                         fresh.size,
@@ -1185,6 +1241,8 @@ impl IssuanceLog {
                                         err,
                                         HwmError::Fenced | HwmError::Conflict | HwmError::Rollback
                                     ) {
+                                        guard.poisoned = true;
+                                        drop(guard);
                                         self.poisoned = true;
                                     }
                                     return Err(LogError::HighWaterMark(err));
@@ -1192,6 +1250,8 @@ impl IssuanceLog {
                             }
                         }
                         _ => {
+                            guard.poisoned = true;
+                            drop(guard);
                             self.poisoned = true;
                             return Err(LogError::HighWaterMark(HwmError::Conflict));
                         }
@@ -1199,6 +1259,8 @@ impl IssuanceLog {
                 }
                 Err(err) => {
                     if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                        guard.poisoned = true;
+                        drop(guard);
                         self.poisoned = true;
                     }
                     return Err(LogError::HighWaterMark(err));
@@ -1220,7 +1282,7 @@ impl IssuanceLog {
         let (offset, len, new_coverage_len) =
             append_coverage_line(&self.dir, self.coverage_len, &line)?;
         if let Err(err) = tiles::write_durably(&self.dir.join(CHECKPOINT_FILE), &note) {
-            self.poisoned = true;
+            self.poison();
             return Err(err.into());
         }
         self.coverage_len = new_coverage_len;
@@ -1391,7 +1453,7 @@ impl IssuanceLog {
         max_active_landmarks: usize,
         extra_prefix_max_not_after: u64,
     ) -> Result<Option<AllocatedLandmark>, LogError> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(LogError::Diverged);
         }
         if now == 0 {
@@ -1472,7 +1534,15 @@ impl IssuanceLog {
             }
             fresh
         };
-        if let Some((store, current_hwm)) = &mut self.hwm {
+        if let Some(hwm) = self.hwm.as_ref() {
+            let mut guard = hwm.lock().map_err(|()| LogError::Diverged)?;
+            if guard.poisoned {
+                drop(guard);
+                self.poisoned = true;
+                return Err(LogError::Diverged);
+            }
+            let store = Arc::clone(&guard.store);
+            let current_hwm = &mut guard.current;
             match store.advance_landmark(current_hwm, allocated.number, allocated.tree_size) {
                 Ok(updated) => *current_hwm = updated,
                 Err(HwmError::Conflict) => {
@@ -1484,7 +1554,10 @@ impl IssuanceLog {
                         Some(fresh)
                             if fresh.fencing_token == current_hwm.fencing_token
                                 && fresh.landmark_number == allocated.number
-                                && fresh.landmark_tree_size == allocated.tree_size =>
+                                && fresh.landmark_tree_size == allocated.tree_size
+                                && fresh.size >= current_hwm.size
+                                && fresh.size <= self.size
+                                && fresh.bundle_sequence >= current_hwm.bundle_sequence =>
                         {
                             *current_hwm = fresh;
                         }
@@ -1492,7 +1565,9 @@ impl IssuanceLog {
                             if fresh.fencing_token == current_hwm.fencing_token
                                 && fresh.landmark_number == prev_number
                                 && fresh.landmark_tree_size == prev_tree_size
-                                && fresh.size <= self.size =>
+                                && fresh.size >= current_hwm.size
+                                && fresh.size <= self.size
+                                && fresh.bundle_sequence >= current_hwm.bundle_sequence =>
                         {
                             match store.advance_landmark(
                                 &fresh,
@@ -1502,10 +1577,14 @@ impl IssuanceLog {
                                 Ok(updated) => *current_hwm = updated,
                                 Err(err) => {
                                     if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                                        guard.poisoned = true;
+                                        drop(guard);
                                         self.pending_landmark = None;
                                         clear_landmark_intent(&self.dir);
                                         self.poisoned = true;
                                     } else if matches!(err, HwmError::Conflict) {
+                                        guard.poisoned = true;
+                                        drop(guard);
                                         self.poisoned = true;
                                     }
                                     return Err(LogError::HighWaterMark(err));
@@ -1513,6 +1592,8 @@ impl IssuanceLog {
                             }
                         }
                         _ => {
+                            guard.poisoned = true;
+                            drop(guard);
                             self.poisoned = true;
                             return Err(LogError::HighWaterMark(HwmError::Conflict));
                         }
@@ -1520,6 +1601,8 @@ impl IssuanceLog {
                 }
                 Err(err) => {
                     if matches!(err, HwmError::Fenced | HwmError::Rollback) {
+                        guard.poisoned = true;
+                        drop(guard);
                         self.pending_landmark = None;
                         clear_landmark_intent(&self.dir);
                         self.poisoned = true;
@@ -1532,7 +1615,7 @@ impl IssuanceLog {
         next.push(allocated);
         let encoded = encode_landmarks_journal(&next);
         if let Err(err) = tiles::write_durably(&self.dir.join(LANDMARKS_FILE), &encoded) {
-            self.poisoned = true;
+            self.poison();
             return Err(err.into());
         }
         self.pending_landmark = None;

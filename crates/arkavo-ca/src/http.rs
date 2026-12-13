@@ -40,7 +40,7 @@ use tower::load_shed::LoadShedLayer;
 use tower::timeout::TimeoutLayer;
 
 use crate::caa::{self, CaaResolver, CaaVerdict, CaaVerdicts};
-use crate::hwm::HighWaterMarkStore;
+use crate::hwm::{HighWaterMarkStore, SharedFencedHwm};
 use crate::identity::{CaIdentity, DEFAULT_CA_TRUST_ANCHOR_ID, IdentityError};
 use crate::log::AllocatedLandmark;
 use crate::metrics::{CaMetrics, GaugeSnapshot, PROMETHEUS_CONTENT_TYPE};
@@ -256,6 +256,7 @@ struct Inner {
     caa: Option<CaaState>,
     guard: ReplayGuard,
     http_store: Arc<std::sync::Mutex<crate::store::HttpStore>>,
+    hwm_lease: Option<SharedFencedHwm>,
     origin: String,
     bundle_ca: BundleCa,
     anchor_not_after: u64,
@@ -470,13 +471,16 @@ impl CaHttp {
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| CaHttpError::Config("system clock"))?;
         let http_store = crate::store::HttpStore::open(&config.database)?;
+        let hwm_lease = issuer.log().hwm_lease();
         // Still start after the anchor expires so stored issuances stay
         // retrievable, but publish no bundle for it.
         let bundle = if now_secs < anchor_not_after {
+            let sequence =
+                reserve_bundle_sequence_from_store(hwm_lease.as_ref(), &http_store, now_secs)?;
             Some(Arc::new(TrustBundle::build(
                 &bundle_ca,
                 config.bundle_signer.as_deref(),
-                http_store.next_bundle_sequence(now_secs)?,
+                sequence,
                 now_secs,
                 anchor_not_after,
             )?))
@@ -517,6 +521,7 @@ impl CaHttp {
                 caa,
                 guard,
                 http_store: Arc::new(std::sync::Mutex::new(http_store)),
+                hwm_lease,
                 origin,
                 bundle_ca,
                 anchor_not_after,
@@ -764,12 +769,7 @@ impl CaHttp {
             }
         }
         let renewed = (|| {
-            let sequence = self
-                .inner
-                .http_store
-                .lock()
-                .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
-                .next_bundle_sequence(now)?;
+            let sequence = self.reserve_bundle_sequence(now)?;
             TrustBundle::build(
                 &self.inner.bundle_ca,
                 self.inner.log_operator.as_deref(),
@@ -787,6 +787,46 @@ impl CaHttp {
             }
         }
         cache.serve(now)
+    }
+
+    fn reserve_bundle_sequence(&self, now: u64) -> Result<u64, CaHttpError> {
+        if let Some(hwm) = self.inner.hwm_lease.as_ref() {
+            let local_seq = self
+                .inner
+                .http_store
+                .lock()
+                .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
+                .current_bundle_sequence()?;
+            let floor = now.max(local_seq.saturating_add(1)).max(1);
+            let sequence = hwm
+                .advance_bundle_sequence(floor)
+                .map_err(|err| IssueError::Log(crate::LogError::HighWaterMark(err)))?;
+            match self.inner.http_store.lock() {
+                Ok(store) => {
+                    if let Err(err) = store.mirror_bundle_sequence(sequence) {
+                        tracing::warn!(
+                            error = %err,
+                            sequence,
+                            "trust.bundle.sqlite_mirror_failed"
+                        );
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        sequence,
+                        "trust.bundle.sqlite_mirror_failed: HTTP store poisoned"
+                    );
+                }
+            }
+            Ok(sequence)
+        } else {
+            Ok(self
+                .inner
+                .http_store
+                .lock()
+                .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
+                .next_bundle_sequence(now)?)
+        }
     }
 
     async fn current_bundle(&self) -> Result<Arc<TrustBundle>, CaHttpError> {
@@ -2221,6 +2261,26 @@ fn validate_log_prefix(url: &str) -> Result<String, CaHttpError> {
     let parsed =
         parse_https_base_url(url).map_err(|_| CaHttpError::Config("invalid log prefix url"))?;
     Ok(parsed.as_str().to_owned())
+}
+
+fn reserve_bundle_sequence_from_store(
+    hwm_lease: Option<&SharedFencedHwm>,
+    http_store: &crate::store::HttpStore,
+    now: u64,
+) -> Result<u64, CaHttpError> {
+    if let Some(hwm) = hwm_lease {
+        let local_seq = http_store.current_bundle_sequence()?;
+        let floor = now.max(local_seq.saturating_add(1)).max(1);
+        let sequence = hwm
+            .advance_bundle_sequence(floor)
+            .map_err(|err| IssueError::Log(crate::LogError::HighWaterMark(err)))?;
+        if let Err(err) = http_store.mirror_bundle_sequence(sequence) {
+            tracing::warn!(error = %err, sequence, "trust.bundle.sqlite_mirror_failed");
+        }
+        Ok(sequence)
+    } else {
+        Ok(http_store.next_bundle_sequence(now)?)
+    }
 }
 
 struct BundleCache {
@@ -4087,5 +4147,369 @@ mod tests {
         assert_eq!(ready["reason"], "inactive-anchor");
         let bundle = f.app.bundle_at(now).expect("bundle");
         assert_eq!(bundle.expires_at, now + 1800);
+    }
+
+    fn open_ca_http_with_hwm(
+        dir: &std::path::Path,
+        db_path: &std::path::Path,
+        cosigner_pem: &std::path::Path,
+        operator_pem: &std::path::Path,
+        mirror: MlDsaPublicKey,
+        ra_pub: MlDsaPublicKey,
+        hwm_store: Arc<dyn HighWaterMarkStore>,
+    ) -> CaHttp {
+        let signer =
+            SoftwareSigner::open(SignerRole::CaCosigner, cosigner_pem).expect("open cosigner");
+        let bundle_signer =
+            SoftwareSigner::open(SignerRole::LogOperator, operator_pem).expect("open operator");
+        CaHttp::open(CaHttpConfig {
+            log_dir: dir.join("log"),
+            database: db_path.to_path_buf(),
+            identity: CaIdentity::documentation_default(),
+            allow_documentation_pen: true,
+            allow_software_signer_in_production: true,
+            signer: Arc::new(signer),
+            mirror,
+            clients: vec![RaClientRegistration::default_for_key(ra_pub)],
+            public_origin: "https://127.0.0.1:8443".to_owned(),
+            bundle_signer: Some(Arc::new(bundle_signer)),
+            log_prefix_url: None,
+            ca_validity: None,
+            blocked_spkis: Vec::new(),
+            max_active_landmarks: None,
+            caa: None,
+            max_mirror_lag: None,
+            hwm_store: Some(hwm_store),
+            allow_hwm_bootstrap: false,
+            mirror_checkpoint: None,
+        })
+        .expect("open CaHttp with HWM")
+    }
+
+    #[test]
+    fn hwm_bundle_sequence_survives_sqlite_wipe_snapshot_rollback_and_clock_skew() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cosigner_pem = dir.path().join("cosigner.pem");
+        MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("cosigner")
+            .write_pem_file(&cosigner_pem)
+            .expect("write cosigner");
+        let operator_pem = dir.path().join("operator.pem");
+        let operator_key = MlDsaKey::generate(MlDsaLevel::L87).expect("operator");
+        let operator_spki = operator_key.public_key().spki_der();
+        operator_key
+            .write_pem_file(&operator_pem)
+            .expect("write operator");
+        let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("mirror")
+            .public_key()
+            .clone();
+        let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+        let db_path = dir.path().join("ca.db");
+        let hwm_path = dir.path().join("external-hwm.json");
+        let hwm_store: Arc<dyn HighWaterMarkStore> =
+            Arc::new(crate::FileHighWaterMarkStore::new(&hwm_path).expect("hwm file"));
+        let id = CaIdentity::documentation_default();
+
+        // 1. Start CA with external HWM and renew at `due` (6 days in the future so
+        //    `renewed.sequence` is strictly ahead of real wall-clock `SystemTime::now()`!).
+        let app1 = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror.clone(),
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let initial = app1.bundle_at(unix_secs()).expect("initial bundle");
+        assert_eq!(
+            hwm_store
+                .read(id.log_origin(), id.log_number())
+                .expect("read hwm")
+                .expect("hwm")
+                .bundle_sequence,
+            initial.sequence
+        );
+        let due = initial.expires_at - BUNDLE_RENEW_BEFORE_SECS;
+        let renewed = app1.bundle_at(due).expect("renew at due");
+        assert!(renewed.sequence >= due);
+        assert!(renewed.sequence > unix_secs() + 100_000);
+        assert_eq!(
+            hwm_store
+                .read(id.log_origin(), id.log_number())
+                .expect("read hwm")
+                .expect("hwm")
+                .bundle_sequence,
+            renewed.sequence
+        );
+        drop(app1);
+
+        // 2. Wipe SQLite completely (and its WAL/SHM sidecars), then reopen at current
+        //    wall-clock time (6 days earlier than `renewed.sequence`!).
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+        let app2 = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror.clone(),
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let after_wipe = app2.bundle_at(unix_secs()).expect("after wipe");
+        assert_eq!(after_wipe.sequence, renewed.sequence + 1);
+        let verifier = mtc_rustls::MtcServerVerifier::from_signed_bundle(
+            after_wipe.cose.as_ref().expect("signed bundle"),
+            &operator_spki,
+            renewed.sequence + 1,
+            rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(unix_secs())),
+        )
+        .expect("relying party accepts post-wipe bundle without rollback");
+        assert_eq!(verifier.bundle_sequence(), Some(after_wipe.sequence));
+        drop(app2);
+
+        // 3. Simulate SQLite DR snapshot rollback (`bundle_state.sequence = 1`) and reopen.
+        rusqlite::Connection::open(&db_path)
+            .expect("db")
+            .execute("UPDATE bundle_state SET sequence = 1", [])
+            .expect("rollback sqlite");
+        let app3 = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror,
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let after_rollback = app3.bundle_at(unix_secs()).expect("after rollback");
+        assert_eq!(after_rollback.sequence, after_wipe.sequence + 1);
+        // SQLite mirror is healed forward as well.
+        let mirrored: i64 = rusqlite::Connection::open(&db_path)
+            .expect("db")
+            .query_row(
+                "SELECT sequence FROM bundle_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("mirrored sequence");
+        assert_eq!(mirrored as u64, after_rollback.sequence);
+    }
+
+    #[test]
+    fn hwm_bundle_sequence_inherits_legacy_sqlite_floor_on_upgrade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cosigner_pem = dir.path().join("cosigner.pem");
+        MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("cosigner")
+            .write_pem_file(&cosigner_pem)
+            .expect("write cosigner");
+        let operator_pem = dir.path().join("operator.pem");
+        MlDsaKey::generate(MlDsaLevel::L87)
+            .expect("operator")
+            .write_pem_file(&operator_pem)
+            .expect("write operator");
+        let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("mirror")
+            .public_key()
+            .clone();
+        let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+        let db_path = dir.path().join("ca.db");
+        let id = CaIdentity::documentation_default();
+
+        // Pre-seed SQLite `bundle_state` with a high sequence (from a pre-HWM-bundle-seq deployment)
+        // while external HWM has a legacy record with `bundle_sequence = 0`.
+        let future_seq = unix_secs() + 1_000_000;
+        let http_store = crate::store::HttpStore::open(&db_path).expect("http store");
+        assert_eq!(
+            http_store.next_bundle_sequence(future_seq).expect("seed"),
+            future_seq
+        );
+        drop(http_store);
+
+        let hwm_store: Arc<dyn HighWaterMarkStore> =
+            Arc::new(crate::InMemoryHighWaterMarkStore::new());
+        let _ = hwm_store
+            .acquire_fence(id.log_origin(), id.log_number())
+            .expect("seed legacy hwm");
+
+        let app = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror,
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let bundle = app.bundle_at(unix_secs()).expect("upgraded bundle");
+        assert_eq!(bundle.sequence, future_seq + 1);
+        assert_eq!(
+            hwm_store
+                .read(id.log_origin(), id.log_number())
+                .expect("read")
+                .expect("present")
+                .bundle_sequence,
+            future_seq + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_writer_refuses_bundle_renewal_and_marks_readyz_unhealthy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cosigner_pem = dir.path().join("cosigner.pem");
+        MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("cosigner")
+            .write_pem_file(&cosigner_pem)
+            .expect("write cosigner");
+        let operator_pem = dir.path().join("operator.pem");
+        MlDsaKey::generate(MlDsaLevel::L87)
+            .expect("operator")
+            .write_pem_file(&operator_pem)
+            .expect("write operator");
+        let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("mirror")
+            .public_key()
+            .clone();
+        let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+        let db_path = dir.path().join("ca.db");
+        let id = CaIdentity::documentation_default();
+        let hwm_store: Arc<dyn HighWaterMarkStore> =
+            Arc::new(crate::InMemoryHighWaterMarkStore::new());
+
+        let app = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror,
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let initial = app.bundle_at(unix_secs()).expect("initial");
+
+        // A replacement CA task acquires a strictly higher fencing token.
+        let new_fence = hwm_store
+            .acquire_fence(id.log_origin(), id.log_number())
+            .expect("replacement fence");
+        assert_eq!(new_fence.fencing_token, 2);
+
+        // Stale CA attempts renewal past expiry -> fails closed and poisons log handle.
+        assert!(app.bundle_at(initial.expires_at + 1).is_err());
+        assert!(app.lock().await.log().is_poisoned());
+
+        // /readyz immediately reflects the poisoned/fenced state.
+        let (status, _, body) = oneshot(
+            admin_router(app.clone()),
+            "GET",
+            "/readyz",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let ready: serde_json::Value = serde_json::from_slice(&body).expect("readyz");
+        assert_eq!(ready["reason"], "storage-unhealthy");
+    }
+
+    #[tokio::test]
+    async fn hwm_interleaves_checkpoint_landmark_and_bundle_renewal_without_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cosigner_pem = dir.path().join("cosigner.pem");
+        MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("cosigner")
+            .write_pem_file(&cosigner_pem)
+            .expect("write cosigner");
+        let operator_pem = dir.path().join("operator.pem");
+        MlDsaKey::generate(MlDsaLevel::L87)
+            .expect("operator")
+            .write_pem_file(&operator_pem)
+            .expect("write operator");
+        let mirror = MlDsaKey::generate(MlDsaLevel::L44)
+            .expect("mirror")
+            .public_key()
+            .clone();
+        let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+        let db_path = dir.path().join("ca.db");
+        let id = CaIdentity::documentation_default();
+        let hwm_store: Arc<dyn HighWaterMarkStore> =
+            Arc::new(crate::InMemoryHighWaterMarkStore::new());
+
+        let app = open_ca_http_with_hwm(
+            dir.path(),
+            &db_path,
+            &cosigner_pem,
+            &operator_pem,
+            mirror,
+            ra.public_key().clone(),
+            Arc::clone(&hwm_store),
+        );
+        let initial = app.bundle_at(unix_secs()).expect("initial");
+
+        // Issue + checkpoint + landmark.
+        let req1 = issue_request("req-hwm-1", Profile::MtcTlsServer, "hwm1.example.test");
+        let (status, _, body) = oneshot(
+            restricted_router(app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&ra, Operation::Issue, &req1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id1: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        {
+            let mut issuer = app.lock().await;
+            issuer
+                .checkpoint(app.inner.signer.as_ref())
+                .expect("checkpoint 1");
+            issuer.record_mirror_cosigned_size(1).expect("mirror 1");
+            issuer
+                .mark_issued(id1["issuance_id"].as_str().expect("id"), "dummy")
+                .expect("issued 1");
+        }
+        assert!(
+            app.allocate_landmark_at(unix_secs() + 1)
+                .await
+                .expect("lm 1")
+                .is_some()
+        );
+
+        // Renew trust bundle -> shares the exact same HWM lease/version cleanly!
+        let due = initial.expires_at - BUNDLE_RENEW_BEFORE_SECS;
+        let renewed = app.bundle_at(due).expect("renew bundle");
+        assert!(renewed.sequence > initial.sequence);
+
+        // Issue + checkpoint again -> zero CAS conflicts!
+        let req2 = issue_request("req-hwm-2", Profile::MtcTlsServer, "hwm2.example.test");
+        let (status, _, _) = oneshot(
+            restricted_router(app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&ra, Operation::Issue, &req2),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        {
+            let mut issuer = app.lock().await;
+            let cp2 = issuer
+                .checkpoint(app.inner.signer.as_ref())
+                .expect("checkpoint 2");
+            assert_eq!(cp2.size, 2);
+        }
+
+        let final_hwm = hwm_store
+            .read(id.log_origin(), id.log_number())
+            .expect("read")
+            .expect("hwm");
+        assert_eq!(final_hwm.size, 2);
+        assert_eq!(final_hwm.landmark_number, 1);
+        assert_eq!(final_hwm.bundle_sequence, renewed.sequence);
     }
 }
