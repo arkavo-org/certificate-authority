@@ -277,8 +277,9 @@ pub enum IssueError {
         /// Reason code.
         detail: &'static str,
     },
-    /// The configured CA anchor is outside its validity period.
-    #[error("CA anchor is not currently valid")]
+    /// The configured CA anchor is outside its validity period, or has less
+    /// than the one-hour minimum certificate lifetime left.
+    #[error("CA anchor is not valid for new issuance")]
     InactiveAnchor,
     /// Idempotency key already stored a different body.
     #[error("issuance conflict")]
