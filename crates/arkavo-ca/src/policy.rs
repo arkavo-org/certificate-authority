@@ -277,6 +277,9 @@ pub enum IssueError {
         /// Reason code.
         detail: &'static str,
     },
+    /// The configured CA anchor is outside its validity period.
+    #[error("CA anchor is not currently valid")]
+    InactiveAnchor,
     /// Idempotency key already stored a different body.
     #[error("issuance conflict")]
     Conflict,
@@ -303,6 +306,7 @@ impl IssueError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Policy { .. } => 403,
+            Self::InactiveAnchor => 503,
             Self::Conflict => 409,
             Self::NotFound => 404,
             Self::Encoding | Self::Log(_) | Self::Sqlite(_) | Self::Io(_) => 500,
@@ -314,6 +318,7 @@ impl IssueError {
     pub fn problem_type(&self) -> &'static str {
         match self {
             Self::Policy { .. } => PROBLEM_POLICY,
+            Self::InactiveAnchor => "urn:arkavo:ca:error:inactive-anchor",
             Self::Conflict => PROBLEM_CONFLICT,
             Self::NotFound => PROBLEM_NOT_FOUND,
             Self::Encoding | Self::Log(_) | Self::Sqlite(_) | Self::Io(_) => {
@@ -340,6 +345,7 @@ fn policy(detail: &'static str) -> IssueError {
 pub struct Issuer {
     log: IssuanceLog,
     store: Store,
+    ca_validity: std::ops::RangeInclusive<u64>,
     blocked_spkis: Vec<Vec<u8>>,
     max_active_landmarks: usize,
 }
@@ -566,6 +572,7 @@ impl Issuer {
         let mut issuer = Self {
             log,
             store,
+            ca_validity: 0..=u64::MAX,
             blocked_spkis: vec![signer.public_key().spki_der()],
             max_active_landmarks: CQRP_MAX_ACTIVE_LANDMARKS,
         };
@@ -872,6 +879,14 @@ impl Issuer {
         &self.log
     }
 
+    pub(crate) fn set_ca_validity(&mut self, validity: std::ops::RangeInclusive<u64>) {
+        self.ca_validity = validity;
+    }
+
+    pub(crate) fn anchor_active(&self, now: u64) -> bool {
+        self.ca_validity.contains(&now)
+    }
+
     /// Enforces policy and, only when it passes, appends one entry and inserts one row.
     ///
     /// A stored body is returned without appending. Policy runs only when no row exists,
@@ -924,9 +939,16 @@ impl Issuer {
             }
             return Err(IssueError::Conflict);
         }
+        // Preserve idempotent retrieval even after the anchor expires.
+        if !self.anchor_active(now) {
+            return Err(IssueError::InactiveAnchor);
+        }
         let ca_id = self.log.identity().ca_trust_anchor_id().clone();
         let log_number = self.log.identity().log_number();
         let decision = evaluate(client, request, now, &self.blocked_spkis, caa, &ca_id)?;
+        if !self.anchor_active(decision.not_after) {
+            return Err(policy(VALIDITY));
+        }
         let not_before = i64::try_from(decision.not_before).map_err(|_| IssueError::Encoding)?;
         let not_after = i64::try_from(decision.not_after).map_err(|_| IssueError::Encoding)?;
         let created_at = i64::try_from(now).map_err(|_| IssueError::Encoding)?;
@@ -2088,6 +2110,36 @@ mod tests {
             assert_policy(&err, CAA_UNSUPPORTED);
         }
         assert_eq!(issuer.log().size(), 0);
+    }
+
+    #[test]
+    fn issuance_must_fit_anchor_but_replays_can_outlive_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut issuer = open_issuer(dir.path());
+        let client = Client::v0();
+        let names = ["mtc.example.test"];
+        let mut request = request_for("req-window", Profile::MtcTlsServer, &names, &names, None);
+        issuer.set_ca_validity(NOW..=NOW + HOUR);
+        assert!(matches!(
+            issuer.issue(&client, "ra-1", &request, NOW - 1),
+            Err(IssueError::InactiveAnchor)
+        ));
+        assert_policy(
+            &issuer
+                .issue(&client, "ra-1", &request, NOW)
+                .expect_err("outlives anchor"),
+            VALIDITY,
+        );
+        assert_eq!(issuer.log().size(), 0);
+        request.validity_hint.not_after = Some(NOW + HOUR);
+        let issued = issuer
+            .issue(&client, "ra-1", &request, NOW)
+            .expect("inclusive bounds");
+        let retry = issuer
+            .issue(&client, "ra-1", &request, NOW + HOUR + 1)
+            .expect("retry");
+        assert_eq!(issued.issuance_id, retry.issuance_id);
+        assert_eq!(issuer.log().size(), 1);
     }
 
     #[test]

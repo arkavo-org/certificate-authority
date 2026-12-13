@@ -922,7 +922,14 @@ fn collect_from_ca_config(
         .map_err(|err| CtlError::Validation(err.to_string()))?;
 
     // CA cosigner
-    match cfg.ca_cosigner_backend.unwrap_or(SignerBackend::Software) {
+    match SignerBackend::resolve(
+        cfg.ca_cosigner_backend,
+        cfg.ca_cosigner_pkcs11.is_some(),
+        cfg.ca_cosigner_envelope.is_some(),
+        cfg.ca_cosigner_aws_kms.is_some(),
+    )
+    .map_err(|err| CtlError::Validation(format!("ca_cosigner: {err}")))?
+    {
         SignerBackend::Software => {
             if let Some(p) = &cfg.ca_cosigner {
                 let pub_key = load_private_key_pub(p, MlDsaLevel::L44, "ca-cosigner")?;
@@ -966,6 +973,11 @@ fn collect_from_ca_config(
             }
         }
         SignerBackend::AwsKms => {
+            if cfg.ca_cosigner.is_some() {
+                return Err(CtlError::Validation(
+                    "ca_cosigner key path conflicts with aws-kms".to_owned(),
+                ));
+            }
             if let Some(kms) = &cfg.ca_cosigner_aws_kms {
                 validate_aws_kms_pin("ca_cosigner_aws_kms", &kms.pinned_spki_sha256)?;
                 kms_pins.push((
@@ -983,14 +995,21 @@ fn collect_from_ca_config(
     }
 
     // Optional bundle signer / log operator
-    match cfg.bundle_signer_backend {
-        Some(SignerBackend::Software) | None => {
+    match SignerBackend::resolve(
+        cfg.bundle_signer_backend,
+        cfg.bundle_signer_pkcs11.is_some(),
+        cfg.bundle_signer_envelope.is_some(),
+        cfg.bundle_signer_aws_kms.is_some(),
+    )
+    .map_err(|err| CtlError::Validation(format!("bundle_signer: {err}")))?
+    {
+        SignerBackend::Software => {
             if let Some(p) = &cfg.bundle_signer {
                 let pub_key = load_private_key_pub(p, MlDsaLevel::L87, "log-operator")?;
                 entries.push(("log-operator".to_owned(), pub_key, p.clone()));
             }
         }
-        Some(SignerBackend::KmsEnvelope) => {
+        SignerBackend::KmsEnvelope => {
             if let Some(env_cfg) = &cfg.bundle_signer_envelope {
                 if let Some(pass) = &env_cfg.passphrase_file {
                     check_private_permissions(pass)?;
@@ -1015,7 +1034,7 @@ fn collect_from_ca_config(
                 ));
             }
         }
-        Some(SignerBackend::Pkcs11) => {
+        SignerBackend::Pkcs11 => {
             if let Some(p11) = &cfg.bundle_signer_pkcs11 {
                 if let Some(pin_file) = &p11.pin_file {
                     check_private_permissions(pin_file)?;
@@ -1026,7 +1045,12 @@ fn collect_from_ca_config(
                 }
             }
         }
-        Some(SignerBackend::AwsKms) => {
+        SignerBackend::AwsKms => {
+            if cfg.bundle_signer.is_some() {
+                return Err(CtlError::Validation(
+                    "bundle_signer key path conflicts with aws-kms".to_owned(),
+                ));
+            }
             if let Some(kms) = &cfg.bundle_signer_aws_kms {
                 validate_aws_kms_pin("bundle_signer_aws_kms", &kms.pinned_spki_sha256)?;
                 kms_pins.push((

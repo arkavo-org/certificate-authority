@@ -70,6 +70,34 @@ pub enum SignerBackend {
 }
 
 impl SignerBackend {
+    /// Resolve the backend shared by daemon startup and offline wiring checks.
+    /// A single backend table implies its backend when no selector is supplied.
+    ///
+    /// # Errors
+    /// Rejects multiple backend tables or a selector inconsistent with the table.
+    pub fn resolve(
+        explicit: Option<Self>,
+        has_pkcs11: bool,
+        has_envelope: bool,
+        has_aws_kms: bool,
+    ) -> Result<Self, &'static str> {
+        let inferred = match (has_pkcs11, has_envelope, has_aws_kms) {
+            (false, false, false) => return Ok(explicit.unwrap_or_default()),
+            (true, false, false) => Self::Pkcs11,
+            (false, true, false) => Self::KmsEnvelope,
+            (false, false, true) => Self::AwsKms,
+            _ => {
+                return Err(
+                    "signer cannot configure multiple backend tables (pkcs11, kms-envelope, aws-kms)",
+                );
+            }
+        };
+        if explicit.is_some_and(|backend| backend != inferred) {
+            return Err("signer backend conflicts with configured backend table");
+        }
+        Ok(inferred)
+    }
+
     /// Parses a CLI/config signer backend name (`software`, `pkcs11`, `kms-envelope`, `aws-kms`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {

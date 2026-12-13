@@ -748,48 +748,16 @@ fn resolve_signer_config(
         ))?),
         None => file_backend,
     };
-    let effective_backend = match backend {
-        Some(b) => b,
-        None => {
-            let has_pkcs11 = file_pkcs11.is_some();
-            let has_envelope =
-                file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some();
-            let has_aws_kms = file_aws_kms.is_some();
-            let configured_count =
-                usize::from(has_pkcs11) + usize::from(has_envelope) + usize::from(has_aws_kms);
-            if configured_count > 1 {
-                return Err(StartupError::Message(
-                    "signer cannot configure multiple backend tables (pkcs11, kms-envelope, aws-kms)",
-                ));
-            }
-            if has_pkcs11 {
-                SignerBackend::Pkcs11
-            } else if has_envelope {
-                SignerBackend::KmsEnvelope
-            } else if has_aws_kms {
-                SignerBackend::AwsKms
-            } else if path.is_some() {
-                SignerBackend::Software
-            } else if required {
-                return Err(StartupError::Message("signer configuration is required"));
-            } else {
-                return Ok(None);
-            }
-        }
-    };
+    let effective_backend = SignerBackend::resolve(
+        backend,
+        file_pkcs11.is_some(),
+        file_envelope.is_some() || cli_passphrase_file.is_some() || cli_kek_file.is_some(),
+        file_aws_kms.is_some(),
+    )
+    .map_err(StartupError::Message)?;
 
     match effective_backend {
         SignerBackend::Software => {
-            if file_pkcs11.is_some()
-                || file_envelope.is_some()
-                || file_aws_kms.is_some()
-                || cli_passphrase_file.is_some()
-                || cli_kek_file.is_some()
-            {
-                return Err(StartupError::Message(
-                    "software signer backend conflicts with pkcs11/kms-envelope/aws-kms configuration",
-                ));
-            }
             let Some(key_path) = path else {
                 return if required {
                     Err(StartupError::Message(
@@ -804,26 +772,12 @@ fn resolve_signer_config(
             }))
         }
         SignerBackend::Pkcs11 => {
-            if file_envelope.is_some()
-                || file_aws_kms.is_some()
-                || cli_passphrase_file.is_some()
-                || cli_kek_file.is_some()
-            {
-                return Err(StartupError::Message(
-                    "pkcs11 signer backend conflicts with kms-envelope/aws-kms configuration",
-                ));
-            }
             let cfg = file_pkcs11.cloned().ok_or(StartupError::Message(
                 "pkcs11 signer backend requires [ca_cosigner_pkcs11]/[bundle_signer_pkcs11] table in config",
             ))?;
             Ok(Some(SignerConfig::Pkcs11(cfg)))
         }
         SignerBackend::KmsEnvelope => {
-            if file_pkcs11.is_some() || file_aws_kms.is_some() {
-                return Err(StartupError::Message(
-                    "kms-envelope signer backend conflicts with pkcs11/aws-kms configuration",
-                ));
-            }
             let mut cfg = match file_envelope {
                 Some(existing) => existing.clone(),
                 None => KmsEnvelopeConfig {
@@ -853,14 +807,9 @@ fn resolve_signer_config(
             Ok(Some(SignerConfig::KmsEnvelope(cfg)))
         }
         SignerBackend::AwsKms => {
-            if path.is_some()
-                || file_pkcs11.is_some()
-                || file_envelope.is_some()
-                || cli_passphrase_file.is_some()
-                || cli_kek_file.is_some()
-            {
+            if path.is_some() {
                 return Err(StartupError::Message(
-                    "aws-kms signer backend conflicts with software key path or pkcs11/kms-envelope configuration",
+                    "aws-kms signer backend conflicts with software key path",
                 ));
             }
             let cfg = file_aws_kms.cloned().ok_or(StartupError::Message(
@@ -1356,11 +1305,11 @@ async fn main() -> Result<(), StartupError> {
         mirror_checkpoint,
     })?;
 
-    let initial_landmark = state.latest_landmark_number().await;
+    let initial_version = state.trust_artifact_version().await?;
     let initial_trust_exported = if let Some(ref export_dir) = cfg.trust_export_dir {
         let _ = state.export_trust_artifacts(export_dir)?;
         tracing::info!(dir = %export_dir.display(), "trust.artifacts.exported");
-        Some(initial_landmark)
+        Some(initial_version)
     } else {
         None
     };
@@ -1368,7 +1317,7 @@ async fn main() -> Result<(), StartupError> {
         Some((client, _)) => match state.publish_trust_artifacts_with_client(&client).await {
             Ok(()) => {
                 tracing::info!(url = %client.base_url(), "trust.artifacts.published");
-                (Some(client), Some(initial_landmark))
+                (Some(client), Some(initial_version))
             }
             Err(err) => {
                 tracing::warn!(
@@ -1399,9 +1348,6 @@ async fn main() -> Result<(), StartupError> {
     let restricted_tls = Arc::new(restricted_tls);
     let landmark_interval =
         (cfg.landmark_interval_secs > 0).then(|| Duration::from_secs(cfg.landmark_interval_secs));
-    let export_dir_for_loop = cfg.trust_export_dir.clone();
-    let publish_client_for_loop = trust_publish_client.clone();
-
     let (mirror_thread, mirror_done_rx) = match mirror_client {
         Some(mirror_client) => {
             let publisher = state.clone();
@@ -1422,8 +1368,6 @@ async fn main() -> Result<(), StartupError> {
                 runtime.block_on(async move {
                     let mut last_landmark_check = tokio::time::Instant::now();
                     let mut last_published_landmark: Option<u64> = None;
-                    let mut last_exported_trust_landmark: Option<u64> = initial_trust_exported;
-                    let mut last_pushed_trust_landmark: Option<u64> = initial_trust_pushed;
                     loop {
                         if *mirror_shutdown.borrow() {
                             break;
@@ -1495,40 +1439,6 @@ async fn main() -> Result<(), StartupError> {
                                 }
                             }
                         }
-                        let latest_trust = publisher.latest_landmark_number().await;
-                        if let Some(ref dir) = export_dir_for_loop
-                            && last_exported_trust_landmark != Some(latest_trust)
-                        {
-                            match publisher.export_trust_artifacts(dir) {
-                                Ok(_) => {
-                                    last_exported_trust_landmark = Some(latest_trust);
-                                }
-                                Err(err) => {
-                                    tracing::warn!("trust artifact export failed: {err}");
-                                }
-                            }
-                        }
-                        if let Some(ref client) = publish_client_for_loop
-                            && last_pushed_trust_landmark != Some(latest_trust)
-                        {
-                            tokio::select! {
-                                biased;
-                                () = wait_shutdown(&mut mirror_shutdown) => break,
-                                res = publisher.publish_trust_artifacts_with_client(client) => match res {
-                                    Ok(()) => {
-                                        last_pushed_trust_landmark = Some(latest_trust);
-                                        tracing::info!(
-                                            latest_landmark = latest_trust,
-                                            url = %client.base_url(),
-                                            "trust.artifacts.published"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("trust artifact publish failed: {err}");
-                                    }
-                                }
-                            }
-                        }
                         tokio::select! {
                             biased;
                             () = wait_shutdown(&mut mirror_shutdown) => break,
@@ -1544,39 +1454,50 @@ async fn main() -> Result<(), StartupError> {
         None => (None, None),
     };
 
-    // If `--trust-publish-url` is configured WITHOUT `--mirror-url` and the
-    // startup push failed, spawn a lightweight background retry task so the
-    // initial push is still retried until it succeeds or shutdown begins.
-    let trust_retry_handle = if mirror_thread.is_none()
-        && initial_trust_pushed.is_none()
-        && let Some(client) = trust_publish_client
-    {
+    // Renewal must also reach export-only deployments, idle logs and deployments
+    // without a mirror. Track each destination independently so failures retry.
+    let trust_handle = if cfg.trust_export_dir.is_some() || trust_publish_client.is_some() {
         let publisher = state.clone();
-        let mut retry_shutdown = shutdown_rx.clone();
+        let mut shutdown = shutdown_rx.clone();
+        let mut exported = initial_trust_exported;
+        let mut pushed = initial_trust_pushed;
         Some(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    () = wait_shutdown(&mut retry_shutdown) => break,
+                    () = wait_shutdown(&mut shutdown) => break,
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
-                if *retry_shutdown.borrow() {
-                    break;
-                }
-                match publisher.publish_trust_artifacts_with_client(&client).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            url = %client.base_url(),
-                            "trust.artifacts.published"
-                        );
-                        break;
-                    }
+                let version = match publisher.trust_artifact_version().await {
+                    Ok(version) => version,
                     Err(err) => {
-                        tracing::warn!(
-                            url = %client.base_url(),
-                            error = %err,
-                            "trust artifact publish retry failed"
-                        );
+                        tracing::warn!("trust bundle refresh failed: {err}");
+                        continue;
+                    }
+                };
+                if let Some(dir) = &cfg.trust_export_dir
+                    && exported != Some(version)
+                {
+                    let dir = dir.clone();
+                    let state = publisher.clone();
+                    match tokio::task::spawn_blocking(move || state.export_trust_artifacts(&dir))
+                        .await
+                    {
+                        Ok(Ok(_)) => exported = Some(version),
+                        Ok(Err(err)) => tracing::warn!("trust artifact export failed: {err}"),
+                        Err(err) => tracing::warn!("trust export task failed: {err}"),
+                    }
+                }
+                if let Some(client) = &trust_publish_client
+                    && pushed != Some(version)
+                {
+                    match publisher.publish_trust_artifacts_with_client(client).await {
+                        Ok(()) => {
+                            pushed = Some(version);
+                            tracing::info!(sequence = version.0, latest_landmark = version.1,
+                                url = %client.base_url(), "trust.artifacts.published");
+                        }
+                        Err(err) => tracing::warn!("trust artifact publish failed: {err}"),
                     }
                 }
             }
@@ -1713,7 +1634,7 @@ async fn main() -> Result<(), StartupError> {
     // Signal all listeners and the mirror publisher to stop accepting new work and drain
     // concurrently against a single bounded deadline.
     let _ = shutdown_tx.send(true);
-    if let Some(handle) = trust_retry_handle {
+    if let Some(handle) = trust_handle {
         handle.abort();
     }
     let drain_deadline = tokio::time::Instant::now() + drain_timeout + Duration::from_millis(500);

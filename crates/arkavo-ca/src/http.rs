@@ -68,6 +68,7 @@ pub const MAX_PUBLIC_CONNECTIONS: usize = 128;
 pub const MAX_ADMIN_CONNECTIONS: usize = 32;
 
 const DEFAULT_BUNDLE_LIFETIME_SECS: u64 = 7 * 86_400;
+const BUNDLE_RENEW_BEFORE_SECS: u64 = 86_400;
 const RESTRICTED_BODY_LIMIT: usize = 128 * 1024;
 const PUBLIC_BODY_LIMIT: usize = 4 * 1024;
 const RESTRICTED_CONCURRENCY_LIMIT: usize = 64;
@@ -254,11 +255,10 @@ struct Inner {
     clients: HashMap<String, RegisteredClient>,
     caa: Option<CaaState>,
     guard: ReplayGuard,
-    replay_store: Arc<std::sync::Mutex<crate::store::ReplayStore>>,
+    http_store: Arc<std::sync::Mutex<crate::store::HttpStore>>,
     origin: String,
-    bundle_json: Vec<u8>,
-    bundle_cose: Option<Vec<u8>>,
-    ca_pem: String,
+    bundle_ca: BundleCa,
+    bundle: std::sync::Mutex<BundleCache>,
     max_mirror_lag: Option<u64>,
 }
 
@@ -438,11 +438,10 @@ impl CaHttp {
         require_distinct_spkis(distinct)
             .map_err(|_| CaHttpError::Config("configured CA/mirror/RA SPKIs must be distinct"))?;
 
-        let docs = trust_documents(
+        let (bundle_ca, validity) = bundle_anchor(
             &config.identity,
             config.signer.as_ref(),
             &config.mirror,
-            config.bundle_signer.as_deref(),
             &log_prefix,
             config.ca_validity,
         )?;
@@ -455,6 +454,7 @@ impl CaHttp {
             config.allow_hwm_bootstrap,
             config.mirror_checkpoint.as_ref(),
         )?;
+        issuer.set_ca_validity(validity);
         if let Some(max_active) = config.max_active_landmarks {
             issuer
                 .set_max_active_landmarks(max_active)
@@ -464,9 +464,15 @@ impl CaHttp {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| CaHttpError::Config("system clock"))?;
-        let replay_store = crate::store::ReplayStore::open(&config.database)?;
+        let http_store = crate::store::HttpStore::open(&config.database)?;
+        let bundle = TrustBundle::build(
+            &bundle_ca,
+            config.bundle_signer.as_deref(),
+            http_store.next_bundle_sequence()?,
+            now_secs,
+        )?;
         let guard = ReplayGuard::default();
-        for (kid, jti, retain_until) in replay_store.load_active_replays(now_secs)? {
+        for (kid, jti, retain_until) in http_store.load_active_replays(now_secs)? {
             if !guard.seed(&kid, &jti, retain_until, now_secs) {
                 return Err(CaHttpError::Config(
                     "replay guard capacity exceeded during startup recovery",
@@ -497,11 +503,13 @@ impl CaHttp {
                 clients,
                 caa,
                 guard,
-                replay_store: Arc::new(std::sync::Mutex::new(replay_store)),
+                http_store: Arc::new(std::sync::Mutex::new(http_store)),
                 origin,
-                bundle_json: docs.bundle_json,
-                bundle_cose: docs.bundle_cose,
-                ca_pem: docs.ca_pem,
+                bundle_ca,
+                bundle: std::sync::Mutex::new(BundleCache {
+                    current: Arc::new(bundle),
+                    retry_at: 0,
+                }),
                 max_mirror_lag: config.max_mirror_lag,
             }),
         })
@@ -632,16 +640,25 @@ impl CaHttp {
         now: u64,
     ) -> Result<Option<AllocatedLandmark>, IssueError> {
         let mut issuer = Arc::clone(&self.inner.issuer).lock_owned().await;
-        let result = tokio::task::spawn_blocking(move || issuer.allocate_landmark(now))
-            .await
-            .map_err(|_| IssueError::Encoding)?;
-        if let Ok(Some(allocated)) = result
-            && let Ok(mut cache) = self.inner.landmarks_cache.write()
-        {
-            cache.history.push(allocated);
-            cache.signed = None;
-        }
-        result
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let result = issuer.allocate_landmark(now);
+            // The log may have committed before SQLite assembly failed. Sync
+            // while still holding the issuer lock, even if the caller cancels.
+            let history = issuer.log().landmarks();
+            let mut cache = inner
+                .landmarks_cache
+                .write()
+                .map_err(|_| IssueError::Encoding)?;
+            let cached = cache.history.len();
+            if history.len() > cached {
+                cache.history.extend_from_slice(&history[cached..]);
+                cache.signed = None;
+            }
+            result
+        })
+        .await
+        .map_err(|_| IssueError::Encoding)?
     }
 
     /// Allocates the next landmark using the current system clock.
@@ -692,6 +709,74 @@ impl CaHttp {
         result
     }
 
+    // Serialize refreshes so concurrent readers share a single signed generation.
+    // Release the SQLite connection before any potentially slow signer call.
+    fn bundle_at(&self, now: u64) -> Result<Arc<TrustBundle>, CaHttpError> {
+        let mut cache = self
+            .inner
+            .bundle
+            .lock()
+            .map_err(|_| CaHttpError::Config("bundle cache poisoned"))?;
+        if now
+            >= cache
+                .current
+                .expires_at
+                .saturating_sub(BUNDLE_RENEW_BEFORE_SECS)
+            && now >= cache.retry_at
+        {
+            let renewed = (|| {
+                let sequence = self
+                    .inner
+                    .http_store
+                    .lock()
+                    .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
+                    .next_bundle_sequence()?;
+                TrustBundle::build(
+                    &self.inner.bundle_ca,
+                    self.inner.log_operator.as_deref(),
+                    sequence,
+                    now,
+                )
+            })();
+            match renewed {
+                Ok(bundle) => cache.current = Arc::new(bundle),
+                Err(err) => {
+                    tracing::warn!(error = %err, "trust.bundle.renewal_failed");
+                    cache.retry_at = now.saturating_add(60);
+                }
+            }
+        }
+        if now > cache.current.expires_at {
+            return Err(CaHttpError::Config("trust bundle expired"));
+        }
+        Ok(Arc::clone(&cache.current))
+    }
+
+    async fn current_bundle(&self) -> Result<Arc<TrustBundle>, CaHttpError> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| CaHttpError::Config("system clock"))?
+                .as_secs();
+            state.bundle_at(now)
+        })
+        .await
+        .map_err(|_| CaHttpError::Config("bundle task failed"))?
+    }
+
+    /// Refresh if due and return the bundle sequence and latest landmark.
+    /// Publishers track both so an idle log still distributes new bundles.
+    ///
+    /// # Errors
+    /// Fails if no current bundle can be served.
+    pub async fn trust_artifact_version(&self) -> Result<(u64, u64), CaHttpError> {
+        Ok((
+            self.current_bundle().await?.sequence,
+            self.latest_landmark_number().await,
+        ))
+    }
+
     /// Builds the full set of signed and unsigned public trust and landmark
     /// artifacts at `now` (`bundle.json`, `bundle.cose`, `mtc-ca.pem`,
     /// `landmarks`, `landmarks.cose`) without acquiring the issuance mutex.
@@ -700,6 +785,7 @@ impl CaHttp {
     ///
     /// Fails if the landmark snapshot cannot be encoded or signed.
     pub fn public_trust_artifacts_at(&self, now: u64) -> Result<PublicTrustArtifacts, CaHttpError> {
+        let bundle = self.bundle_at(now)?;
         let (encoded_landmarks, cached_cose) = {
             let cache = self
                 .inner
@@ -735,9 +821,9 @@ impl CaHttp {
             (None, _) => None,
         };
         Ok(PublicTrustArtifacts {
-            bundle_json: self.inner.bundle_json.clone(),
-            bundle_cose: self.inner.bundle_cose.clone(),
-            ca_pem: self.inner.ca_pem.clone(),
+            bundle_json: bundle.json.clone(),
+            bundle_cose: bundle.cose.clone(),
+            ca_pem: self.inner.bundle_ca.ca_certificate_pem.clone(),
             landmarks: encoded_landmarks,
             landmarks_cose,
         })
@@ -774,6 +860,23 @@ impl CaHttp {
             .public_trust_artifacts_at(now)
             .map_err(|err| io::Error::other(err.to_string()))?;
         crate::tiles::create_dir_durably(dir)?;
+        // Remove obsolete signed files before replacing their unsigned peers.
+        let mut removed_any = false;
+        for (name, present) in [
+            ("bundle.cose", artifacts.bundle_cose.is_some()),
+            ("landmarks.cose", artifacts.landmarks_cose.is_some()),
+        ] {
+            if !present {
+                match std::fs::remove_file(dir.join(name)) {
+                    Ok(()) => removed_any = true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if removed_any {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
         crate::tiles::write_durably(&dir.join("bundle.json"), &artifacts.bundle_json)?;
         if let Some(cose) = &artifacts.bundle_cose {
             crate::tiles::write_durably(&dir.join("bundle.cose"), cose)?;
@@ -801,8 +904,12 @@ impl CaHttp {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| crate::mirror::MirrorError::Protocol("clock".to_owned()))?;
-        let artifacts = self
-            .public_trust_artifacts_at(now)
+        let state = self.clone();
+        let artifacts = tokio::task::spawn_blocking(move || state.public_trust_artifacts_at(now))
+            .await
+            .map_err(|_| {
+                crate::mirror::MirrorError::Protocol("trust artifacts task failed".to_owned())
+            })?
             .map_err(|err| crate::mirror::MirrorError::Protocol(err.to_string()))?;
         client
             .post_trust_artifact("bundle.json", "application/json", artifacts.bundle_json)
@@ -1243,6 +1350,18 @@ async fn readyz(State(state): State<CaHttp>) -> axum::response::Response {
         );
     };
     let mirror_lag = log_size.saturating_sub(mirror_cosigned_size);
+    if !unix_now().is_ok_and(|now| guard.anchor_active(now)) {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ReadyResponse {
+                ready: false,
+                log_size,
+                mirror_cosigned_size,
+                mirror_lag,
+                reason: Some("inactive-anchor"),
+            },
+        );
+    }
     if let Some(max_lag) = state.inner.max_mirror_lag
         && mirror_lag > max_lag
     {
@@ -1352,7 +1471,7 @@ async fn trust_index(State(state): State<CaHttp>) -> axum::response::Response {
     let origin = &state.inner.origin;
     let signed_bundle_url = state
         .inner
-        .bundle_cose
+        .log_operator
         .as_ref()
         .map(|_| format!("{origin}/trust/bundle.cose"));
     let signed_landmarks_url = state
@@ -1378,6 +1497,9 @@ async fn trust_index(State(state): State<CaHttp>) -> axum::response::Response {
 }
 
 async fn trust_bundle(State(state): State<CaHttp>) -> axum::response::Response {
+    let Ok(bundle) = state.current_bundle().await else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, INTERNAL, None);
+    };
     (
         StatusCode::OK,
         [
@@ -1394,13 +1516,16 @@ async fn trust_bundle(State(state): State<CaHttp>) -> axum::response::Response {
                 HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
             ),
         ],
-        state.inner.bundle_json.clone(),
+        bundle.json.clone(),
     )
         .into_response()
 }
 
 async fn trust_bundle_cose(State(state): State<CaHttp>) -> axum::response::Response {
-    let Some(cose) = &state.inner.bundle_cose else {
+    let Ok(bundle) = state.current_bundle().await else {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, INTERNAL, None);
+    };
+    let Some(cose) = &bundle.cose else {
         return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
     };
     (
@@ -1425,7 +1550,7 @@ async fn trust_bundle_cose(State(state): State<CaHttp>) -> axum::response::Respo
 }
 
 async fn ca_pem(State(state): State<CaHttp>) -> axum::response::Response {
-    pem_response(&state.inner.ca_pem)
+    pem_response(&state.inner.bundle_ca.ca_certificate_pem)
 }
 
 fn encode_cached_landmarks(history: &[AllocatedLandmark], now: u64) -> Option<String> {
@@ -1554,18 +1679,6 @@ impl CaHttp {
                 return problem(StatusCode::BAD_REQUEST, MALFORMED, Some("malformed"));
             }
         };
-        let now = match unix_now() {
-            Ok(now) => now,
-            Err(response) => {
-                tracing::error!(
-                    op = "issue",
-                    client_kid = %verified.kid,
-                    request_sha256 = %req_hash,
-                    "issuance.error"
-                );
-                return response;
-            }
-        };
         let request_id = request.request_id.clone();
         let validation_methods = summarize_validation_methods(&request.identifiers);
         let Some(client) = self
@@ -1584,6 +1697,11 @@ impl CaHttp {
             .resolve_caa(&client, &request, &verified.kid, &request_id)
             .await;
         let mut guard = Arc::clone(&self.inner.issuer).lock_owned().await;
+        // DNS and the issuer lock can both take time. Use the decision time.
+        let now = match unix_now() {
+            Ok(now) => now,
+            Err(response) => return response,
+        };
         let result = tokio::task::spawn_blocking(move || {
             guard.issue_with_caa(&client, &kid, &request, now, &caa)
         })
@@ -1783,9 +1901,9 @@ impl CaHttp {
             .claims
             .exp
             .saturating_add(self.inner.guard.grace_secs());
-        let replay_store = Arc::clone(&self.inner.replay_store);
+        let http_store = Arc::clone(&self.inner.http_store);
         let persisted = tokio::task::spawn_blocking(move || {
-            let mut guard = replay_store.lock().map_err(|_| IssueError::Encoding)?;
+            let mut guard = http_store.lock().map_err(|_| IssueError::Encoding)?;
             guard.record_replay(&kid, &jti, retain_until, now)
         })
         .await;
@@ -1926,7 +2044,11 @@ fn issue_problem(
             );
         }
         IssueError::NotFound => {}
-        IssueError::Encoding | IssueError::Log(_) | IssueError::Sqlite(_) | IssueError::Io(_) => {
+        IssueError::InactiveAnchor
+        | IssueError::Encoding
+        | IssueError::Log(_)
+        | IssueError::Sqlite(_)
+        | IssueError::Io(_) => {
             tracing::error!(
                 op = op,
                 client_kid = client_kid,
@@ -2064,20 +2186,56 @@ fn validate_log_prefix(url: &str) -> Result<String, CaHttpError> {
     Ok(parsed.as_str().to_owned())
 }
 
-struct TrustDocuments {
-    bundle_json: Vec<u8>,
-    bundle_cose: Option<Vec<u8>>,
-    ca_pem: String,
+struct BundleCache {
+    current: Arc<TrustBundle>,
+    retry_at: u64,
 }
 
-fn trust_documents(
+struct TrustBundle {
+    sequence: u64,
+    expires_at: u64,
+    json: Vec<u8>,
+    cose: Option<Vec<u8>>,
+}
+
+impl TrustBundle {
+    fn build(
+        ca: &BundleCa,
+        signer: Option<&dyn Signer>,
+        sequence: u64,
+        issued_at: u64,
+    ) -> Result<Self, CaHttpError> {
+        if issued_at == 0 {
+            return Err(CaHttpError::Config("system clock"));
+        }
+        let expires_at = issued_at
+            .checked_add(DEFAULT_BUNDLE_LIFETIME_SECS)
+            .ok_or(CaHttpError::Config("bundle expiry"))?;
+        let document = BundleDocument {
+            version: 1,
+            sequence,
+            issued_at,
+            expires_at,
+            mtc_cas: [ca],
+        };
+        let json = serde_json::to_vec(&document).map_err(|_| CaHttpError::Config("bundle json"))?;
+        let cose = signer.map(|s| sign_bundle(s, &json)).transpose()?;
+        Ok(Self {
+            sequence,
+            expires_at,
+            json,
+            cose,
+        })
+    }
+}
+
+fn bundle_anchor(
     identity: &CaIdentity,
     signer: &dyn Signer,
     mirror: &MlDsaPublicKey,
-    bundle_signer: Option<&dyn Signer>,
     log_prefix: &str,
     ca_validity: Option<(u64, u64)>,
-) -> Result<TrustDocuments, CaHttpError> {
+) -> Result<(BundleCa, std::ops::RangeInclusive<u64>), CaHttpError> {
     let spki = mtc::ml_dsa_spki(mtc::MlDsaLevel::L44, signer.public_key().raw())?;
     let built = spki
         .to_der()
@@ -2107,68 +2265,45 @@ fn trust_documents(
         prefix_urls: vec![log_prefix.to_owned()],
     };
     let pem = pem_encode("CERTIFICATE", &certificate.to_der()?);
-    let issued_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|_| CaHttpError::Config("system clock"))?;
-    if issued_at == 0 {
-        return Err(CaHttpError::Config("system clock"));
-    }
-    let expires_at = issued_at
-        .checked_add(DEFAULT_BUNDLE_LIFETIME_SECS)
-        .ok_or(CaHttpError::Config("bundle expiry"))?;
-    let bundle = BundleDocument {
-        version: 1,
-        sequence: 1,
-        issued_at,
-        expires_at,
-        mtc_cas: vec![BundleCa {
-            ca_id: ca_id_str.clone(),
-            hash: "sha256".to_owned(),
-            ca_certificate_pem: pem.clone(),
-            log_prefix_urls: vec![log_prefix.to_owned()],
-            cosigners: vec![
-                BundleCosigner {
-                    id: ca_id_str.clone(),
-                    role: "ca".to_owned(),
-                    algorithm: MlDsaLevel::L44.name().to_owned(),
-                    public_key_spki_b64: STANDARD.encode(built),
-                    operator: None,
-                },
-                BundleCosigner {
-                    id: mirror_id_str.clone(),
-                    role: "mirror".to_owned(),
-                    algorithm: MlDsaLevel::L44.name().to_owned(),
-                    public_key_spki_b64: STANDARD.encode(mirror.spki_der()),
-                    operator: Some(MIRROR_OPERATOR.to_owned()),
-                },
-            ],
-            policy: BundlePolicy {
-                require: vec![ca_id_str],
-                quorum: BundleQuorum {
-                    min: 1,
-                    of: vec![mirror_id_str],
-                },
+    let validity = certificate.not_before.to_unix_duration().as_secs()
+        ..=certificate.not_after.to_unix_duration().as_secs();
+    let ca = BundleCa {
+        ca_id: ca_id_str.clone(),
+        hash: "sha256".to_owned(),
+        ca_certificate_pem: pem,
+        log_prefix_urls: vec![log_prefix.to_owned()],
+        cosigners: vec![
+            BundleCosigner {
+                id: ca_id_str.clone(),
+                role: "ca".to_owned(),
+                algorithm: MlDsaLevel::L44.name().to_owned(),
+                public_key_spki_b64: STANDARD.encode(built),
+                operator: None,
             },
-            revoked_ranges: vec![
-                ["0".to_owned(), "281474976710656".to_owned()],
-                [
-                    "1688849860263936".to_owned(),
-                    "18446744073709551616".to_owned(),
-                ],
+            BundleCosigner {
+                id: mirror_id_str.clone(),
+                role: "mirror".to_owned(),
+                algorithm: MlDsaLevel::L44.name().to_owned(),
+                public_key_spki_b64: STANDARD.encode(mirror.spki_der()),
+                operator: Some(MIRROR_OPERATOR.to_owned()),
+            },
+        ],
+        policy: BundlePolicy {
+            require: vec![ca_id_str],
+            quorum: BundleQuorum {
+                min: 1,
+                of: vec![mirror_id_str],
+            },
+        },
+        revoked_ranges: vec![
+            ["0".to_owned(), "281474976710656".to_owned()],
+            [
+                "1688849860263936".to_owned(),
+                "18446744073709551616".to_owned(),
             ],
-        }],
+        ],
     };
-    let json = serde_json::to_vec(&bundle).map_err(|_| CaHttpError::Config("bundle json"))?;
-    let cose = match bundle_signer {
-        Some(signer) => Some(sign_bundle(signer, &json)?),
-        None => None,
-    };
-    Ok(TrustDocuments {
-        bundle_json: json,
-        bundle_cose: cose,
-        ca_pem: pem,
-    })
+    Ok((ca, validity))
 }
 
 fn sign_bundle(signer: &dyn Signer, bundle_json: &[u8]) -> Result<Vec<u8>, CaHttpError> {
@@ -2233,12 +2368,12 @@ struct TrustIndex {
 }
 
 #[derive(Serialize)]
-struct BundleDocument {
+struct BundleDocument<'a> {
     version: u32,
     sequence: u64,
     issued_at: u64,
     expires_at: u64,
-    mtc_cas: Vec<BundleCa>,
+    mtc_cas: [&'a BundleCa; 1],
 }
 
 #[derive(Serialize)]
@@ -2323,6 +2458,14 @@ mod tests {
         namespace_suffix: Option<&str>,
         caa: Option<CaaConfig>,
     ) -> Result<Fixture, CaHttpError> {
+        fixture_options(namespace_suffix, caa, true, None)
+    }
+    fn fixture_options(
+        namespace_suffix: Option<&str>,
+        caa: Option<CaaConfig>,
+        signed: bool,
+        validity: Option<(u64, u64)>,
+    ) -> Result<Fixture, CaHttpError> {
         let dir = tempfile::tempdir().expect("tempdir");
         let pem = dir.path().join("cosigner.pem");
         let signing = MlDsaKey::generate(MlDsaLevel::L44).expect("cosigner");
@@ -2357,9 +2500,13 @@ mod tests {
                 private_namespace: false,
             }],
             public_origin: "https://127.0.0.1:8443".to_owned(),
-            bundle_signer: Some(Arc::new(bundle_signer)),
+            bundle_signer: if signed {
+                Some(Arc::new(bundle_signer))
+            } else {
+                None
+            },
             log_prefix_url: namespace_suffix.map(|_| DEFAULT_LOG_PREFIX.to_owned()),
-            ca_validity: None,
+            ca_validity: validity,
             blocked_spkis: Vec::new(),
             max_active_landmarks: None,
             caa,
@@ -3551,5 +3698,170 @@ mod tests {
             "keep-alive connection remained usable after shutdown returned"
         );
         conn_task.abort();
+    }
+
+    #[test]
+    fn idle_bundle_renews_before_expiry_and_sequence_survives_reopen() {
+        let f = fixture();
+        let initial = f.app.bundle_at(unix_secs()).expect("initial bundle");
+        let due = initial.expires_at - BUNDLE_RENEW_BEFORE_SECS;
+        let before = f.app.bundle_at(due - 1).expect("not due");
+        assert!(Arc::ptr_eq(&initial, &before));
+        let renewed = f.app.public_trust_artifacts_at(due).expect("renewal");
+        let later = initial.expires_at + 1;
+        let fresh = f
+            .app
+            .public_trust_artifacts_at(later)
+            .expect("after original expiry");
+        assert_eq!(fresh, renewed);
+        let bundle: serde_json::Value = serde_json::from_slice(&fresh.bundle_json).expect("JSON");
+        assert_eq!(bundle["sequence"], 2);
+        assert_eq!(bundle["issued_at"], due);
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(later));
+        let verifier = mtc_rustls::MtcServerVerifier::from_signed_bundle(
+            fresh.bundle_cose.as_ref().expect("signed bundle"),
+            &f.operator_spki,
+            2,
+            now,
+        )
+        .expect("renewed bundle verifies");
+        assert_eq!(verifier.bundle_sequence(), Some(2));
+        drop(f.app);
+        let store = crate::store::HttpStore::open(&f.dir.path().join("ca.db")).expect("reopen");
+        assert_eq!(store.next_bundle_sequence().expect("next sequence"), 3);
+    }
+
+    #[test]
+    fn renewal_failure_keeps_only_unexpired_bundle_and_retries() {
+        let f = fixture();
+        let initial = f.app.bundle_at(unix_secs()).expect("initial bundle");
+        let db = rusqlite::Connection::open(f.dir.path().join("ca.db")).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_renewal BEFORE UPDATE ON bundle_state
+            BEGIN SELECT RAISE(ABORT, 'transient write failure'); END;",
+        )
+        .expect("trigger");
+        let old = f.app.bundle_at(initial.expires_at).expect("still valid");
+        assert!(Arc::ptr_eq(&old, &initial));
+        assert!(f.app.bundle_at(initial.expires_at + 1).is_err());
+        db.execute_batch("DROP TRIGGER fail_renewal;")
+            .expect("restore");
+        let renewed = f.app.bundle_at(initial.expires_at + 60).expect("retry");
+        assert_eq!(renewed.sequence, 2);
+    }
+
+    #[tokio::test]
+    async fn landmark_cache_tracks_commit_even_if_assembly_fails() {
+        let f = fixture();
+        let db = rusqlite::Connection::open(f.dir.path().join("ca.db")).expect("db");
+        for n in 1..=2 {
+            let request = issue_request(
+                &format!("req-retry-{n}"),
+                Profile::MtcTlsServer,
+                "retry.example.test",
+            );
+            let (status, _, body) = oneshot(
+                restricted_router(f.app.clone()),
+                "POST",
+                "/v1/issue",
+                Some(COSE_SIGN1_MEDIA_TYPE),
+                cose(&f.ra, Operation::Issue, &request),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let first: serde_json::Value = serde_json::from_slice(&body).expect("response");
+            let id = first["issuance_id"].as_str().expect("issuance id");
+            {
+                let mut issuer = f.app.lock().await;
+                issuer
+                    .checkpoint(f.app.inner.signer.as_ref())
+                    .expect("checkpoint");
+                issuer.record_mirror_cosigned_size(n).expect("mirror size");
+                issuer.mark_issued(id, "dummy").expect("mark issued");
+            }
+            let now = unix_secs() + n;
+            if n == 1 {
+                db.execute_batch(
+                    "CREATE TRIGGER simulate_failure
+                    BEFORE UPDATE OF landmark_certificate_pem ON issuances
+                    BEGIN SELECT RAISE(ABORT, 'transient write failure'); END;",
+                )
+                .expect("trigger");
+                assert!(matches!(
+                    f.app.allocate_landmark_at(now).await,
+                    Err(IssueError::Sqlite(_))
+                ));
+                assert_eq!(f.app.latest_landmark_number().await, 1);
+                db.execute_batch("DROP TRIGGER simulate_failure;")
+                    .expect("restore");
+                assert_eq!(f.app.allocate_landmark_at(now).await.expect("retry"), None);
+            } else {
+                assert!(
+                    f.app
+                        .allocate_landmark_at(now)
+                        .await
+                        .expect("allocate")
+                        .is_some()
+                );
+            }
+            let exported = f.app.public_trust_artifacts_at(now).expect("export");
+            let durable = f.app.lock().await.landmarks_document(now).expect("log");
+            assert_eq!(exported.landmarks, durable.encode(now).expect("encode"));
+            assert_eq!(
+                f.app.trust_artifact_version().await.expect("version"),
+                (1, n)
+            );
+        }
+    }
+
+    #[test]
+    fn unsigned_export_removes_only_obsolete_signed_artifacts() {
+        let f = fixture();
+        let dest = f.dir.path().join("export");
+        let prev = f.app.export_trust_artifacts(&dest).expect("signed export");
+        std::fs::write(dest.join("other.cose"), b"keep").expect("unrelated file");
+        let g = fixture_options(None, None, false, None).expect("unsigned CA");
+        let next = g
+            .app
+            .export_trust_artifacts(&dest)
+            .expect("unsigned export");
+        assert_ne!(prev.bundle_json, next.bundle_json);
+        assert!(next.bundle_cose.is_none() && next.landmarks_cose.is_none());
+        for path in ["bundle.cose", "landmarks.cose"] {
+            assert!(!dest.join(path).exists());
+        }
+        assert!(dest.join("other.cose").exists());
+        g.app.export_trust_artifacts(&dest).expect("repeat export");
+    }
+
+    #[tokio::test]
+    async fn expired_anchor_blocks_readiness_and_new_issuance() {
+        let now = unix_secs();
+        let f = fixture_options(None, None, true, Some((now - 2 * 86400, now - 86400)))
+            .expect("expired CA");
+        let (status, _, _) = oneshot(
+            admin_router(f.app.clone()),
+            "GET",
+            "/readyz",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let request = issue_request(
+            "req-expired-anchor",
+            Profile::MtcTlsServer,
+            "expired.example.test",
+        );
+        let (status, _, _) = oneshot(
+            restricted_router(f.app.clone()),
+            "POST",
+            "/v1/issue",
+            Some(COSE_SIGN1_MEDIA_TYPE),
+            cose(&f.ra, Operation::Issue, &request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(f.app.log_size().await.expect("size"), 0);
     }
 }

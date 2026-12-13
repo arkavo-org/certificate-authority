@@ -1020,3 +1020,31 @@ mirror_client_key = "{mk}"
     ]);
     assert!(!bad_key.status.success());
 }
+
+#[test]
+fn inferred_aws_kms_signers_match_explicit_wiring() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("ca.toml");
+    let args = ["verify-wiring", "--ca-config", cfg.to_str().unwrap()];
+    let tables = format!(
+        r#"
+[ca_cosigner_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/ca"
+pinned_spki_sha256 = "{}"
+[bundle_signer_aws_kms]
+region = "us-east-1"
+key_id = "arn:aws:kms:us-east-1:111122223333:key/op"
+pinned_spki_sha256 = "{}"
+"#,
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    let explicit = "ca_cosigner_backend = 'aws-kms'\nbundle_signer_backend = 'aws-kms'\n";
+    std::fs::write(&cfg, format!("{explicit}{tables}")).unwrap();
+    let expected = assert_ok(&args);
+    std::fs::write(&cfg, &tables).unwrap();
+    assert_eq!(assert_ok(&args), expected);
+    std::fs::write(&cfg, tables.replace(&"b".repeat(64), &"a".repeat(64))).unwrap();
+    assert!(!run_ctl(&args).status.success());
+}

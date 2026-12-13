@@ -524,16 +524,16 @@ impl Store {
     }
 }
 
-/// Dedicated WAL SQLite connection for durable COSE replay-guard persistence.
+/// Dedicated WAL connection for HTTP replay state and trust bundle sequences.
 ///
 /// Kept separate from [`Store`] so authenticated request verification never
 /// contends on the issuance/checkpoint mutex.
-pub(crate) struct ReplayStore {
+pub(crate) struct HttpStore {
     path: PathBuf,
     conn: Connection,
 }
 
-impl ReplayStore {
+impl HttpStore {
     pub(crate) fn open(path: &Path) -> Result<Self, IssueError> {
         let conn = Connection::open(path)?;
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -543,7 +543,11 @@ impl ReplayStore {
         conn.execute("PRAGMA synchronous = FULL", [])?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS replay_guard (
+            "CREATE TABLE IF NOT EXISTS bundle_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                sequence INTEGER NOT NULL CHECK (sequence > 0 AND typeof(sequence) = 'integer')
+            );
+            CREATE TABLE IF NOT EXISTS replay_guard (
                 kid TEXT NOT NULL,
                 jti TEXT NOT NULL,
                 retain_until INTEGER NOT NULL,
@@ -557,6 +561,19 @@ impl ReplayStore {
         };
         restrict_private(&store.path)?;
         Ok(store)
+    }
+
+    /// Reserve before signing. A failed publication may leave a gap but never
+    /// reuses a sequence after a restart with the same database.
+    pub(crate) fn next_bundle_sequence(&self) -> Result<u64, IssueError> {
+        let sequence: i64 = self.conn.query_row(
+            "INSERT INTO bundle_state (singleton, sequence) VALUES (1, 1)
+             ON CONFLICT(singleton) DO UPDATE SET sequence = sequence + 1
+             RETURNING sequence",
+            [],
+            |row| row.get(0),
+        )?;
+        u64::try_from(sequence).map_err(|_| IssueError::Encoding)
     }
 
     pub(crate) fn load_active_replays(
