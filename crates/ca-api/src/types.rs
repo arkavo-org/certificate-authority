@@ -54,8 +54,9 @@ pub struct Identifier {
 
 /// Optional validity request.
 ///
-/// A hint in the past, shorter than one hour, or longer than seven days is
-/// rejected. The CA does not clamp it.
+/// A hint in the past, shorter than one hour, longer than seven days, or past
+/// the CA anchor's notAfter is rejected. The CA does not clamp it. Without a
+/// hint the CA uses seven days, ending no later than the anchor's notAfter.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidityHint {

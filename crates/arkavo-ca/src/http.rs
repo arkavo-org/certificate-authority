@@ -258,7 +258,11 @@ struct Inner {
     http_store: Arc<std::sync::Mutex<crate::store::HttpStore>>,
     origin: String,
     bundle_ca: BundleCa,
+    anchor_not_after: u64,
     bundle: std::sync::Mutex<BundleCache>,
+    // Single-flight renewal. Held while reserving a sequence and signing, so
+    // the cache lock above is never held across a signer call.
+    bundle_refresh: std::sync::Mutex<()>,
     max_mirror_lag: Option<u64>,
 }
 
@@ -454,6 +458,7 @@ impl CaHttp {
             config.allow_hwm_bootstrap,
             config.mirror_checkpoint.as_ref(),
         )?;
+        let anchor_not_after = *validity.end();
         issuer.set_ca_validity(validity);
         if let Some(max_active) = config.max_active_landmarks {
             issuer
@@ -465,12 +470,20 @@ impl CaHttp {
             .map(|elapsed| elapsed.as_secs())
             .map_err(|_| CaHttpError::Config("system clock"))?;
         let http_store = crate::store::HttpStore::open(&config.database)?;
-        let bundle = TrustBundle::build(
-            &bundle_ca,
-            config.bundle_signer.as_deref(),
-            http_store.next_bundle_sequence()?,
-            now_secs,
-        )?;
+        // Still start after the anchor expires so stored issuances stay
+        // retrievable, but publish no bundle for it.
+        let bundle = if now_secs < anchor_not_after {
+            Some(Arc::new(TrustBundle::build(
+                &bundle_ca,
+                config.bundle_signer.as_deref(),
+                http_store.next_bundle_sequence(now_secs)?,
+                now_secs,
+                anchor_not_after,
+            )?))
+        } else {
+            tracing::warn!(anchor_not_after, "trust.bundle.anchor_expired");
+            None
+        };
         let guard = ReplayGuard::default();
         for (kid, jti, retain_until) in http_store.load_active_replays(now_secs)? {
             if !guard.seed(&kid, &jti, retain_until, now_secs) {
@@ -506,10 +519,12 @@ impl CaHttp {
                 http_store: Arc::new(std::sync::Mutex::new(http_store)),
                 origin,
                 bundle_ca,
+                anchor_not_after,
                 bundle: std::sync::Mutex::new(BundleCache {
-                    current: Arc::new(bundle),
+                    current: bundle,
                     retry_at: 0,
                 }),
+                bundle_refresh: std::sync::Mutex::new(()),
                 max_mirror_lag: config.max_mirror_lag,
             }),
         })
@@ -709,47 +724,69 @@ impl CaHttp {
         result
     }
 
-    // Serialize refreshes so concurrent readers share a single signed generation.
-    // Release the SQLite connection before any potentially slow signer call.
-    fn bundle_at(&self, now: u64) -> Result<Arc<TrustBundle>, CaHttpError> {
-        let mut cache = self
-            .inner
+    fn bundle_cache(&self) -> Result<std::sync::MutexGuard<'_, BundleCache>, CaHttpError> {
+        self.inner
             .bundle
             .lock()
-            .map_err(|_| CaHttpError::Config("bundle cache poisoned"))?;
-        if now
-            >= cache
-                .current
-                .expires_at
-                .saturating_sub(BUNDLE_RENEW_BEFORE_SECS)
-            && now >= cache.retry_at
+            .map_err(|_| CaHttpError::Config("bundle cache poisoned"))
+    }
+
+    // Concurrent callers share one signed generation. Renewal holds only
+    // `bundle_refresh` while reserving a sequence and signing, so readers keep
+    // getting the cached bundle while it is unexpired, even if the signer stalls.
+    fn bundle_at(&self, now: u64) -> Result<Arc<TrustBundle>, CaHttpError> {
+        let anchor_not_after = self.inner.anchor_not_after;
         {
-            let renewed = (|| {
-                let sequence = self
-                    .inner
-                    .http_store
-                    .lock()
-                    .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
-                    .next_bundle_sequence()?;
-                TrustBundle::build(
-                    &self.inner.bundle_ca,
-                    self.inner.log_operator.as_deref(),
-                    sequence,
-                    now,
-                )
-            })();
-            match renewed {
-                Ok(bundle) => cache.current = Arc::new(bundle),
-                Err(err) => {
-                    tracing::warn!(error = %err, "trust.bundle.renewal_failed");
-                    cache.retry_at = now.saturating_add(60);
-                }
+            let cache = self.bundle_cache()?;
+            if !cache.renewal_due(now, anchor_not_after) {
+                return cache.serve(now);
             }
         }
-        if now > cache.current.expires_at {
-            return Err(CaHttpError::Config("trust bundle expired"));
+        let _refresh = match self.inner.bundle_refresh.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Ok(bundle) = self.bundle_cache()?.serve(now) {
+                    return Ok(bundle);
+                }
+                // Nothing servable: wait for the renewal in flight.
+                self.inner
+                    .bundle_refresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        // Another caller may have renewed while this one waited.
+        {
+            let cache = self.bundle_cache()?;
+            if !cache.renewal_due(now, anchor_not_after) {
+                return cache.serve(now);
+            }
         }
-        Ok(Arc::clone(&cache.current))
+        let renewed = (|| {
+            let sequence = self
+                .inner
+                .http_store
+                .lock()
+                .map_err(|_| CaHttpError::Config("HTTP store poisoned"))?
+                .next_bundle_sequence(now)?;
+            TrustBundle::build(
+                &self.inner.bundle_ca,
+                self.inner.log_operator.as_deref(),
+                sequence,
+                now,
+                anchor_not_after,
+            )
+        })();
+        let mut cache = self.bundle_cache()?;
+        match renewed {
+            Ok(bundle) => cache.current = Some(Arc::new(bundle)),
+            Err(err) => {
+                tracing::warn!(error = %err, "trust.bundle.renewal_failed");
+                cache.retry_at = now.saturating_add(60);
+            }
+        }
+        cache.serve(now)
     }
 
     async fn current_bundle(&self) -> Result<Arc<TrustBundle>, CaHttpError> {
@@ -1350,7 +1387,7 @@ async fn readyz(State(state): State<CaHttp>) -> axum::response::Response {
         );
     };
     let mirror_lag = log_size.saturating_sub(mirror_cosigned_size);
-    if !unix_now().is_ok_and(|now| guard.anchor_active(now)) {
+    if !unix_now().is_ok_and(|now| guard.anchor_can_issue(now)) {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &ReadyResponse {
@@ -2187,8 +2224,31 @@ fn validate_log_prefix(url: &str) -> Result<String, CaHttpError> {
 }
 
 struct BundleCache {
-    current: Arc<TrustBundle>,
+    // `None` once the anchor expired before any bundle could be built.
+    current: Option<Arc<TrustBundle>>,
     retry_at: u64,
+}
+
+impl BundleCache {
+    // Renew only when it extends the expiry: never past the anchor's
+    // notAfter, so the anchor's last day does not re-sign on every call.
+    fn renewal_due(&self, now: u64, anchor_not_after: u64) -> bool {
+        if now < self.retry_at || now >= anchor_not_after {
+            return false;
+        }
+        self.current.as_ref().is_none_or(|bundle| {
+            bundle.expires_at < anchor_not_after
+                && now >= bundle.expires_at.saturating_sub(BUNDLE_RENEW_BEFORE_SECS)
+        })
+    }
+
+    fn serve(&self, now: u64) -> Result<Arc<TrustBundle>, CaHttpError> {
+        match &self.current {
+            Some(bundle) if now <= bundle.expires_at => Ok(Arc::clone(bundle)),
+            Some(_) => Err(CaHttpError::Config("trust bundle expired")),
+            None => Err(CaHttpError::Config("trust bundle unavailable")),
+        }
+    }
 }
 
 struct TrustBundle {
@@ -2204,13 +2264,18 @@ impl TrustBundle {
         signer: Option<&dyn Signer>,
         sequence: u64,
         issued_at: u64,
+        anchor_not_after: u64,
     ) -> Result<Self, CaHttpError> {
         if issued_at == 0 {
             return Err(CaHttpError::Config("system clock"));
         }
         let expires_at = issued_at
             .checked_add(DEFAULT_BUNDLE_LIFETIME_SECS)
-            .ok_or(CaHttpError::Config("bundle expiry"))?;
+            .ok_or(CaHttpError::Config("bundle expiry"))?
+            .min(anchor_not_after);
+        if expires_at <= issued_at {
+            return Err(CaHttpError::Config("CA anchor expired"));
+        }
         let document = BundleDocument {
             version: 1,
             sequence,
@@ -2460,10 +2525,23 @@ mod tests {
     ) -> Result<Fixture, CaHttpError> {
         fixture_options(namespace_suffix, caa, true, None)
     }
+    type OperatorWrap = Box<dyn FnOnce(SoftwareSigner) -> Arc<dyn Signer>>;
+
     fn fixture_options(
         namespace_suffix: Option<&str>,
         caa: Option<CaaConfig>,
         signed: bool,
+        validity: Option<(u64, u64)>,
+    ) -> Result<Fixture, CaHttpError> {
+        let operator = signed
+            .then(|| Box::new(|signer: SoftwareSigner| Arc::new(signer) as Arc<dyn Signer>) as _);
+        fixture_full(namespace_suffix, caa, operator, validity)
+    }
+
+    fn fixture_full(
+        namespace_suffix: Option<&str>,
+        caa: Option<CaaConfig>,
+        operator: Option<OperatorWrap>,
         validity: Option<(u64, u64)>,
     ) -> Result<Fixture, CaHttpError> {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2500,11 +2578,7 @@ mod tests {
                 private_namespace: false,
             }],
             public_origin: "https://127.0.0.1:8443".to_owned(),
-            bundle_signer: if signed {
-                Some(Arc::new(bundle_signer))
-            } else {
-                None
-            },
+            bundle_signer: operator.map(|wrap| wrap(bundle_signer)),
             log_prefix_url: namespace_suffix.map(|_| DEFAULT_LOG_PREFIX.to_owned()),
             ca_validity: validity,
             blocked_spkis: Vec::new(),
@@ -3176,8 +3250,12 @@ mod tests {
         );
         let bundle: serde_json::Value = serde_json::from_slice(&body).expect("bundle");
         assert_eq!(bundle["version"], 1);
-        assert_eq!(bundle["sequence"], 1);
-        assert!(bundle["issued_at"].as_u64().is_some_and(|v| v > 0));
+        let sequence = bundle["sequence"].as_u64().expect("sequence");
+        assert!(
+            bundle["issued_at"]
+                .as_u64()
+                .is_some_and(|v| v > 0 && sequence >= v)
+        );
         assert!(
             bundle["expires_at"]
                 .as_u64()
@@ -3278,7 +3356,7 @@ mod tests {
             now,
         )
         .expect("signed bundle verifies in mtc-rustls");
-        assert_eq!(verifier.bundle_sequence(), Some(1));
+        assert_eq!(verifier.bundle_sequence(), Some(sequence));
         assert_eq!(
             index["ca_certificate_url"],
             "https://127.0.0.1:8443/trust/mtc-ca-1001.pem"
@@ -3715,20 +3793,32 @@ mod tests {
             .expect("after original expiry");
         assert_eq!(fresh, renewed);
         let bundle: serde_json::Value = serde_json::from_slice(&fresh.bundle_json).expect("JSON");
-        assert_eq!(bundle["sequence"], 2);
+        let sequence = bundle["sequence"].as_u64().expect("sequence");
+        assert!(sequence > initial.sequence);
         assert_eq!(bundle["issued_at"], due);
         let now = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(later));
         let verifier = mtc_rustls::MtcServerVerifier::from_signed_bundle(
             fresh.bundle_cose.as_ref().expect("signed bundle"),
             &f.operator_spki,
-            2,
+            initial.sequence + 1,
             now,
         )
         .expect("renewed bundle verifies");
-        assert_eq!(verifier.bundle_sequence(), Some(2));
+        assert_eq!(verifier.bundle_sequence(), Some(sequence));
         drop(f.app);
-        let store = crate::store::HttpStore::open(&f.dir.path().join("ca.db")).expect("reopen");
-        assert_eq!(store.next_bundle_sequence().expect("next sequence"), 3);
+        let db = f.dir.path().join("ca.db");
+        let store = crate::store::HttpStore::open(&db).expect("reopen");
+        assert_eq!(store.next_bundle_sequence(0).expect("next"), sequence + 1);
+
+        // A restored or recreated database must not roll the sequence back.
+        rusqlite::Connection::open(&db)
+            .expect("db")
+            .execute("UPDATE bundle_state SET sequence = 1", [])
+            .expect("restore older backup");
+        assert!(store.next_bundle_sequence(later).expect("restored") > sequence);
+        let recreated = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::HttpStore::open(&recreated.path().join("ca.db")).expect("new db");
+        assert!(store.next_bundle_sequence(later).expect("recreated") > sequence);
     }
 
     #[test]
@@ -3747,12 +3837,113 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_renewal;")
             .expect("restore");
         let renewed = f.app.bundle_at(initial.expires_at + 60).expect("retry");
-        assert_eq!(renewed.sequence, 2);
+        assert!(renewed.sequence > initial.sequence);
+    }
+
+    #[test]
+    fn bundle_never_outlives_anchor_and_stops_renewing_at_its_end() {
+        let now = unix_secs();
+        let anchor_end = now + 10 * 86_400;
+        let f = fixture_options(None, None, true, Some((now - 86_400, anchor_end)))
+            .expect("CA anchor ending in ten days");
+        let initial = f.app.bundle_at(now).expect("initial bundle");
+        // Built when the fixture opened, at or after `now`.
+        assert!(initial.expires_at >= now + DEFAULT_BUNDLE_LIFETIME_SECS);
+        assert!(initial.expires_at < anchor_end);
+        let due = initial.expires_at - BUNDLE_RENEW_BEFORE_SECS;
+        let capped = f.app.bundle_at(due).expect("renewal");
+        assert!(capped.sequence > initial.sequence);
+        assert_eq!(capped.expires_at, anchor_end);
+        // Renewal cannot extend past the anchor, so the last day re-signs nothing.
+        for at in [
+            anchor_end - BUNDLE_RENEW_BEFORE_SECS,
+            anchor_end - 1,
+            anchor_end,
+        ] {
+            let same = f.app.bundle_at(at).expect("still valid");
+            assert!(Arc::ptr_eq(&same, &capped), "re-signed at {at}");
+        }
+        assert!(f.app.bundle_at(anchor_end + 1).is_err());
+        assert!(f.app.bundle_at(anchor_end + 86_400).is_err());
+        let store = f.app.inner.http_store.lock().expect("store");
+        assert_eq!(
+            store.next_bundle_sequence(0).expect("next"),
+            capped.sequence + 1
+        );
+    }
+
+    struct GatedSigner {
+        inner: SoftwareSigner,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        entered: std::sync::Mutex<mpsc::Sender<()>>,
+        release: std::sync::Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Signer for GatedSigner {
+        fn role(&self) -> SignerRole {
+            self.inner.role()
+        }
+        fn public_key(&self) -> &MlDsaPublicKey {
+            self.inner.public_key()
+        }
+        fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, crate::SignerError> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.entered.lock().expect("entered").send(());
+                let _ = self.release.lock().expect("release").recv();
+            }
+            self.inner.sign(msg)
+        }
+    }
+
+    #[test]
+    fn stalled_bundle_signer_does_not_block_readers() {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::clone(&armed);
+        let operator: OperatorWrap = Box::new(move |inner| {
+            Arc::new(GatedSigner {
+                inner,
+                armed: gate,
+                entered: std::sync::Mutex::new(entered_tx),
+                release: std::sync::Mutex::new(release_rx),
+            })
+        });
+        let f = fixture_full(None, None, Some(operator), None).expect("CA");
+        let initial = f.app.bundle_at(unix_secs()).expect("initial bundle");
+        let due = initial.expires_at - BUNDLE_RENEW_BEFORE_SECS;
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let app = f.app.clone();
+        let renewer = thread::spawn(move || app.bundle_at(due));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("renewal reached the signer");
+        let (read_tx, read_rx) = mpsc::channel();
+        let app = f.app.clone();
+        let reader = thread::spawn(move || {
+            // `bundle_at` alone: landmark signing uses the same (stalled) signer.
+            let _ = read_tx.send(app.bundle_at(due).map(|b| b.json.clone()));
+        });
+        let served = read_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reader blocked behind the stalled signer")
+            .expect("current bundle");
+        assert_eq!(served, initial.json);
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        release_tx.send(()).expect("release signer");
+        let renewed = renewer.join().expect("renewer").expect("renewed");
+        reader.join().expect("reader");
+        assert!(renewed.sequence > initial.sequence);
+        assert!(Arc::ptr_eq(
+            &renewed,
+            &f.app.bundle_at(due).expect("cached")
+        ));
     }
 
     #[tokio::test]
     async fn landmark_cache_tracks_commit_even_if_assembly_fails() {
         let f = fixture();
+        let (sequence, _) = f.app.trust_artifact_version().await.expect("version");
         let db = rusqlite::Connection::open(f.dir.path().join("ca.db")).expect("db");
         for n in 1..=2 {
             let request = issue_request(
@@ -3809,7 +4000,7 @@ mod tests {
             assert_eq!(exported.landmarks, durable.encode(now).expect("encode"));
             assert_eq!(
                 f.app.trust_artifact_version().await.expect("version"),
-                (1, n)
+                (sequence, n)
             );
         }
     }
@@ -3863,5 +4054,38 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(f.app.log_size().await.expect("size"), 0);
+        // No bundle is built or renewed for an expired anchor.
+        assert!(f.app.trust_artifact_version().await.is_err());
+        let (status, _, _) = oneshot(
+            public_router(f.app.clone()),
+            "GET",
+            "/trust/bundle.json",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let store = f.app.inner.http_store.lock().expect("store");
+        assert_eq!(store.next_bundle_sequence(0).expect("next"), 1);
+    }
+
+    #[tokio::test]
+    async fn anchor_with_under_an_hour_left_is_not_ready() {
+        let now = unix_secs();
+        let f = fixture_options(None, None, true, Some((now - 86_400, now + 1800)))
+            .expect("CA anchor ending in 30 minutes");
+        let (status, _, body) = oneshot(
+            admin_router(f.app.clone()),
+            "GET",
+            "/readyz",
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let ready: serde_json::Value = serde_json::from_slice(&body).expect("readyz");
+        assert_eq!(ready["reason"], "inactive-anchor");
+        let bundle = f.app.bundle_at(now).expect("bundle");
+        assert_eq!(bundle.expires_at, now + 1800);
     }
 }

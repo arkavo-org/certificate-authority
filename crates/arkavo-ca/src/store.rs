@@ -565,12 +565,18 @@ impl HttpStore {
 
     /// Reserve before signing. A failed publication may leave a gap but never
     /// reuses a sequence after a restart with the same database.
-    pub(crate) fn next_bundle_sequence(&self) -> Result<u64, IssueError> {
+    ///
+    /// The result is at least `floor` (the bundle's `issued_at`), so a restored
+    /// or recreated database still moves past every sequence published before
+    /// it, as long as the clock has not gone back.
+    pub(crate) fn next_bundle_sequence(&self, floor: u64) -> Result<u64, IssueError> {
+        let floor = i64::try_from(floor.max(1)).map_err(|_| IssueError::Encoding)?;
         let sequence: i64 = self.conn.query_row(
-            "INSERT INTO bundle_state (singleton, sequence) VALUES (1, 1)
-             ON CONFLICT(singleton) DO UPDATE SET sequence = sequence + 1
+            "INSERT INTO bundle_state (singleton, sequence) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE
+             SET sequence = max(bundle_state.sequence + 1, excluded.sequence)
              RETURNING sequence",
-            [],
+            [floor],
             |row| row.get(0),
         )?;
         u64::try_from(sequence).map_err(|_| IssueError::Encoding)

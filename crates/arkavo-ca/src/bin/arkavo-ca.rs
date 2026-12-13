@@ -1305,30 +1305,43 @@ async fn main() -> Result<(), StartupError> {
         mirror_checkpoint,
     })?;
 
-    let initial_version = state.trust_artifact_version().await?;
-    let initial_trust_exported = if let Some(ref export_dir) = cfg.trust_export_dir {
-        let _ = state.export_trust_artifacts(export_dir)?;
-        tracing::info!(dir = %export_dir.display(), "trust.artifacts.exported");
-        Some(initial_version)
-    } else {
-        None
+    // No bundle once the CA anchor has expired. Keep serving stored
+    // issuances, but export and publish nothing.
+    let initial_version = match state.trust_artifact_version().await {
+        Ok(version) => Some(version),
+        Err(err) => {
+            tracing::warn!(error = %err, "trust.bundle.unavailable");
+            None
+        }
     };
-    let (trust_publish_client, initial_trust_pushed) = match trust_publish_config {
-        Some((client, _)) => match state.publish_trust_artifacts_with_client(&client).await {
-            Ok(()) => {
-                tracing::info!(url = %client.base_url(), "trust.artifacts.published");
-                (Some(client), Some(initial_version))
+    let initial_trust_exported = match (&cfg.trust_export_dir, initial_version) {
+        (Some(export_dir), Some(version)) => {
+            let _ = state.export_trust_artifacts(export_dir)?;
+            tracing::info!(dir = %export_dir.display(), "trust.artifacts.exported");
+            Some(version)
+        }
+        _ => None,
+    };
+    let (trust_publish_client, initial_trust_pushed) = match (trust_publish_config, initial_version)
+    {
+        (Some((client, _)), Some(version)) => {
+            match state.publish_trust_artifacts_with_client(&client).await {
+                Ok(()) => {
+                    tracing::info!(url = %client.base_url(), "trust.artifacts.published");
+                    (Some(client), Some(version))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        url = %client.base_url(),
+                        error = %err,
+                        "initial trust artifact publish failed; will retry in background"
+                    );
+                    (Some(client), None)
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    url = %client.base_url(),
-                    error = %err,
-                    "initial trust artifact publish failed; will retry in background"
-                );
-                (Some(client), None)
-            }
-        },
-        None => (None, None),
+        }
+        (Some((client, _)), None) => (Some(client), None),
+        (None, _) => (None, None),
     };
 
     tracing::info!(
@@ -1461,6 +1474,7 @@ async fn main() -> Result<(), StartupError> {
         let mut shutdown = shutdown_rx.clone();
         let mut exported = initial_trust_exported;
         let mut pushed = initial_trust_pushed;
+        let mut bundle_failing = initial_version.is_none();
         Some(tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1469,9 +1483,16 @@ async fn main() -> Result<(), StartupError> {
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
                 let version = match publisher.trust_artifact_version().await {
-                    Ok(version) => version,
+                    Ok(version) => {
+                        bundle_failing = false;
+                        version
+                    }
                     Err(err) => {
-                        tracing::warn!("trust bundle refresh failed: {err}");
+                        // Warn on the transition, not every five seconds.
+                        if !bundle_failing {
+                            tracing::warn!("trust bundle refresh failed: {err}");
+                            bundle_failing = true;
+                        }
                         continue;
                     }
                 };

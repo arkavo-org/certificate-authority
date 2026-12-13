@@ -302,7 +302,7 @@ async fn mtc_example_test_enrollment() {
         MtcServerVerifier::from_signed_bundle(&signed_bundle, &pki.log_operator_spki, 1, now)
             .expect("signed bundle verifier"),
     );
-    assert_eq!(signed_verifier.bundle_sequence(), Some(1));
+    let sequence = signed_verifier.bundle_sequence().expect("bundle sequence");
     let signed_client =
         Arc::new(client_config(Arc::clone(&signed_verifier)).expect("signed mtc client"));
     let signed_group = handshake(signed_client, addr, "mtc.example.test")
@@ -314,8 +314,13 @@ async fn mtc_example_test_enrollment() {
         "signed bundle must reject untrusted signer key"
     );
     assert!(
-        MtcServerVerifier::from_signed_bundle(&signed_bundle, &pki.log_operator_spki, 2, now)
-            .is_err(),
+        MtcServerVerifier::from_signed_bundle(
+            &signed_bundle,
+            &pki.log_operator_spki,
+            sequence + 1,
+            now
+        )
+        .is_err(),
         "signed bundle must reject sequence rollback"
     );
     let mut tampered_bundle = signed_bundle;
