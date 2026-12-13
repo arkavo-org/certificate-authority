@@ -18,6 +18,9 @@
 //! - Before persisting or signing any new landmark, the CA calls
 //!   [`HighWaterMarkStore::advance_landmark`] under its fencing token; if CAS
 //!   or fencing fails, it refuses to allocate or sign the landmark.
+//! - Before signing any trust bundle, the CA calls
+//!   [`HighWaterMarkStore::advance_bundle_sequence`] under its fencing token;
+//!   if CAS or fencing fails, it refuses to sign the bundle.
 //!
 //! Built-in implementations:
 //! - [`FileHighWaterMarkStore`]: external `0600` JSON file + bounded advisory
@@ -35,7 +38,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -62,7 +65,8 @@ pub enum HwmError {
     /// Compare-and-set version/state mismatch.
     #[error("high-water mark compare-and-set conflict")]
     Conflict,
-    /// Attempted rollback (smaller tree size, conflicting root, or landmark regression).
+    /// Attempted rollback (smaller tree size, conflicting root, landmark regression,
+    /// or non-increasing trust-bundle sequence).
     #[error("high-water mark rollback or equivocation detected")]
     Rollback,
     /// Stored state did not match the expected `(log_origin, log_number)` or schema.
@@ -88,6 +92,8 @@ pub struct HighWaterMark {
     pub landmark_number: u64,
     /// Tree size bound to `landmark_number` (`0` when `landmark_number == 0`).
     pub landmark_tree_size: u64,
+    /// Highest trust-bundle sequence ever authorized for signing (`0` when none).
+    pub bundle_sequence: u64,
     /// Monotonically increasing fencing epoch held by the active writer.
     pub fencing_token: u64,
     /// Monotonically increasing compare-and-set version.
@@ -95,7 +101,7 @@ pub struct HighWaterMark {
 }
 
 impl HighWaterMark {
-    /// Initial empty high-water mark before any checkpoint or landmark has been signed.
+    /// Initial empty high-water mark before any checkpoint, landmark, or trust bundle has been signed.
     #[must_use]
     pub fn initial(log_origin: impl Into<String>, log_number: u16) -> Self {
         Self {
@@ -105,6 +111,7 @@ impl HighWaterMark {
             root: [0u8; 32],
             landmark_number: 0,
             landmark_tree_size: 0,
+            bundle_sequence: 0,
             fencing_token: 0,
             version: 0,
         }
@@ -113,10 +120,11 @@ impl HighWaterMark {
 
 /// Pluggable external high-water mark store with fenced compare-and-set semantics.
 ///
-/// Implementations must ensure that `acquire_fence`, `advance`, and
-/// `advance_landmark` execute atomically (for example via DynamoDB conditional
-/// `PutItem`/`UpdateItem`, GCS `ifGenerationMatch`, Azure Blob lease +
-/// `If-Match` ETag, or etcd compare-and-swap transactions).
+/// Implementations must ensure that `acquire_fence`, `advance`,
+/// `advance_landmark`, and `advance_bundle_sequence` execute atomically (for
+/// example via DynamoDB conditional `PutItem`/`UpdateItem`, GCS
+/// `ifGenerationMatch`, Azure Blob lease + `If-Match` ETag, or etcd
+/// compare-and-swap transactions).
 pub trait HighWaterMarkStore: Send + Sync {
     /// Reads the current high-water mark for `(log_origin, log_number)` without
     /// modifying the fencing token. Returns `Ok(None)` if no record exists yet.
@@ -171,6 +179,180 @@ pub trait HighWaterMarkStore: Send + Sync {
         next_landmark_number: u64,
         next_landmark_tree_size: u64,
     ) -> Result<HighWaterMark, HwmError>;
+
+    /// Atomically advances the trust-bundle sequence high-water mark from
+    /// `expected` to `next_bundle_sequence` under `expected.fencing_token`.
+    ///
+    /// Guarantees strict cross-restart, cross-snapshot, and cross-task-replacement
+    /// monotonicity for signed trust bundles even when local SQLite is wiped or
+    /// restored from an older backup.
+    ///
+    /// Must fail closed with:
+    /// - [`HwmError::Fenced`] if the stored `fencing_token != expected.fencing_token`,
+    /// - [`HwmError::Conflict`] if `version`/state no longer matches `expected`,
+    /// - [`HwmError::Rollback`] if `next_bundle_sequence <= expected.bundle_sequence`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with [`HwmError::Fenced`], [`HwmError::Conflict`],
+    /// [`HwmError::Rollback`], or [`HwmError::Backend`].
+    fn advance_bundle_sequence(
+        &self,
+        expected: &HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<HighWaterMark, HwmError>;
+}
+
+/// Shared mutable state for one active fenced HWM lease.
+pub(crate) struct FencedHwmState {
+    pub(crate) store: Arc<dyn HighWaterMarkStore>,
+    pub(crate) current: HighWaterMark,
+    pub(crate) poisoned: bool,
+}
+
+/// Thread-safe handle to a single acquired HWM fencing lease shared between
+/// [`crate::IssuanceLog`] (checkpoint/landmark CAS) and [`crate::CaHttp`]
+/// (trust-bundle sequence CAS) so all CAS operations stay serialized on the
+/// same `version` without requiring bundle renewal to hold the issuance mutex.
+#[derive(Clone)]
+pub(crate) struct SharedFencedHwm {
+    inner: Arc<Mutex<FencedHwmState>>,
+}
+
+impl SharedFencedHwm {
+    pub(crate) fn new(store: Arc<dyn HighWaterMarkStore>, current: HighWaterMark) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FencedHwmState {
+                store,
+                current,
+                poisoned: false,
+            })),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, FencedHwmState>, ()> {
+        self.inner.lock().map_err(|_| ())
+    }
+
+    pub(crate) fn current(&self) -> Option<HighWaterMark> {
+        self.inner.lock().ok().map(|guard| guard.current.clone())
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.lock().map_or(true, |guard| guard.poisoned)
+    }
+
+    pub(crate) fn poison(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.poisoned = true;
+        }
+    }
+
+    /// Reserves the next strictly monotonic trust-bundle sequence (`>= floor.max(1)`)
+    /// under this writer's active HWM fencing token.
+    pub(crate) fn advance_bundle_sequence(&self, floor: u64) -> Result<u64, HwmError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| HwmError::Backend("HWM lease mutex poisoned".to_owned()))?;
+        if guard.poisoned {
+            return Err(HwmError::InvalidState("HWM lease is poisoned"));
+        }
+        let store = Arc::clone(&guard.store);
+        let current = &mut guard.current;
+        let next_seq = current
+            .bundle_sequence
+            .checked_add(1)
+            .ok_or(HwmError::InvalidState("HWM bundle_sequence overflow"))?
+            .max(floor.max(1));
+        match store.advance_bundle_sequence(current, next_seq) {
+            Ok(updated) => {
+                let seq = updated.bundle_sequence;
+                *current = updated;
+                Ok(seq)
+            }
+            Err(HwmError::Conflict) => {
+                let fresh = store
+                    .read(&current.log_origin, current.log_number)
+                    .ok()
+                    .flatten();
+                match fresh {
+                    Some(fresh) if fresh.fencing_token != current.fencing_token => {
+                        guard.poisoned = true;
+                        Err(HwmError::Fenced)
+                    }
+                    Some(fresh)
+                        if fresh.version < current.version
+                            || fresh.size < current.size
+                            || fresh.landmark_number < current.landmark_number
+                            || fresh.landmark_tree_size < current.landmark_tree_size
+                            || fresh.bundle_sequence < current.bundle_sequence =>
+                    {
+                        guard.poisoned = true;
+                        Err(HwmError::Rollback)
+                    }
+                    Some(fresh)
+                        if fresh.size == current.size
+                            && fresh.root == current.root
+                            && fresh.landmark_number == current.landmark_number
+                            && fresh.landmark_tree_size == current.landmark_tree_size
+                            && fresh.bundle_sequence >= current.bundle_sequence =>
+                    {
+                        // Recover cleanly if a previous `advance_bundle_sequence`
+                        // committed under OUR fencing token before timing out.
+                        // Always advance strictly past `fresh.bundle_sequence` so
+                        // we never risk reusing an already-signed sequence.
+                        let retry_seq = fresh
+                            .bundle_sequence
+                            .checked_add(1)
+                            .ok_or(HwmError::InvalidState("HWM bundle_sequence overflow"))?
+                            .max(floor.max(1));
+                        match store.advance_bundle_sequence(&fresh, retry_seq) {
+                            Ok(updated) => {
+                                let seq = updated.bundle_sequence;
+                                *current = updated;
+                                Ok(seq)
+                            }
+                            Err(err) => {
+                                if matches!(
+                                    err,
+                                    HwmError::Fenced
+                                        | HwmError::Conflict
+                                        | HwmError::Rollback
+                                        | HwmError::InvalidState(_)
+                                ) {
+                                    guard.poisoned = true;
+                                }
+                                Err(err)
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        // Same fencing token, but `size` or `landmark_number` advanced
+                        // (e.g. a checkpoint or landmark commit timed out and has not
+                        // resynced against the local Merkle tree yet). Leave unpoisoned
+                        // so the next checkpoint/landmark can verify & resync.
+                        Err(HwmError::Conflict)
+                    }
+                    None => {
+                        guard.poisoned = true;
+                        Err(HwmError::InvalidState(
+                            "HWM record missing during bundle sequence advance",
+                        ))
+                    }
+                }
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    HwmError::Fenced | HwmError::Rollback | HwmError::InvalidState(_)
+                ) {
+                    guard.poisoned = true;
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Serialized JSON wire/disk representation of [`HighWaterMark`].
@@ -186,6 +368,8 @@ struct WireHwm {
     landmark_number: u64,
     #[serde(default)]
     landmark_tree_size: u64,
+    #[serde(default)]
+    bundle_sequence: u64,
     fencing_token: u64,
     version: u64,
 }
@@ -200,6 +384,7 @@ impl WireHwm {
             root_b64: STANDARD.encode(hwm.root),
             landmark_number: hwm.landmark_number,
             landmark_tree_size: hwm.landmark_tree_size,
+            bundle_sequence: hwm.bundle_sequence,
             fencing_token: hwm.fencing_token,
             version: hwm.version,
         }
@@ -237,6 +422,7 @@ impl WireHwm {
             root,
             landmark_number: self.landmark_number,
             landmark_tree_size: self.landmark_tree_size,
+            bundle_sequence: self.bundle_sequence,
             fencing_token: self.fencing_token,
             version: self.version,
         })
@@ -258,6 +444,7 @@ fn check_cas_precondition(
         || current.root != expected.root
         || current.landmark_number != expected.landmark_number
         || current.landmark_tree_size != expected.landmark_tree_size
+        || current.bundle_sequence != expected.bundle_sequence
     {
         return Err(HwmError::Conflict);
     }
@@ -293,6 +480,7 @@ fn apply_cas_advance(
         root: next_root,
         landmark_number: current.landmark_number,
         landmark_tree_size: current.landmark_tree_size,
+        bundle_sequence: current.bundle_sequence,
         fencing_token: current.fencing_token,
         version: next_version,
     })
@@ -331,6 +519,33 @@ fn apply_cas_advance_landmark(
         root: current.root,
         landmark_number: next_landmark_number,
         landmark_tree_size: next_landmark_tree_size,
+        bundle_sequence: current.bundle_sequence,
+        fencing_token: current.fencing_token,
+        version: next_version,
+    })
+}
+
+fn apply_cas_advance_bundle_sequence(
+    current: &HighWaterMark,
+    expected: &HighWaterMark,
+    next_bundle_sequence: u64,
+) -> Result<HighWaterMark, HwmError> {
+    check_cas_precondition(current, expected)?;
+    if next_bundle_sequence <= current.bundle_sequence {
+        return Err(HwmError::Rollback);
+    }
+    let next_version = current
+        .version
+        .checked_add(1)
+        .ok_or(HwmError::InvalidState("HWM version overflow"))?;
+    Ok(HighWaterMark {
+        log_origin: current.log_origin.clone(),
+        log_number: current.log_number,
+        size: current.size,
+        root: current.root,
+        landmark_number: current.landmark_number,
+        landmark_tree_size: current.landmark_tree_size,
+        bundle_sequence: next_bundle_sequence,
         fencing_token: current.fencing_token,
         version: next_version,
     })
@@ -365,6 +580,7 @@ fn apply_fence_acquire(
         root: base.root,
         landmark_number: base.landmark_number,
         landmark_tree_size: base.landmark_tree_size,
+        bundle_sequence: base.bundle_sequence,
         fencing_token: next_fence,
         version: next_version,
     })
@@ -443,6 +659,24 @@ impl HighWaterMarkStore for InMemoryHighWaterMarkStore {
             next_landmark_number,
             next_landmark_tree_size,
         )?;
+        guard.insert(key, updated.clone());
+        Ok(updated)
+    }
+
+    fn advance_bundle_sequence(
+        &self,
+        expected: &HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| HwmError::Backend("mutex poisoned".to_owned()))?;
+        let key = (expected.log_origin.clone(), expected.log_number);
+        let current = guard
+            .get(&key)
+            .ok_or(HwmError::InvalidState("HWM record missing during advance"))?;
+        let updated = apply_cas_advance_bundle_sequence(current, expected, next_bundle_sequence)?;
         guard.insert(key, updated.clone());
         Ok(updated)
     }
@@ -721,6 +955,24 @@ impl HighWaterMarkStore for FileHighWaterMarkStore {
         self.write_unlocked(&updated)?;
         Ok(updated)
     }
+
+    fn advance_bundle_sequence(
+        &self,
+        expected: &HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        let _guard = self
+            .in_proc
+            .lock()
+            .map_err(|_| HwmError::Backend("mutex poisoned".to_owned()))?;
+        let _lock = self.lock_file()?;
+        let current = self
+            .read_unlocked()?
+            .ok_or(HwmError::InvalidState("HWM record missing during advance"))?;
+        let updated = apply_cas_advance_bundle_sequence(&current, expected, next_bundle_sequence)?;
+        self.write_unlocked(&updated)?;
+        Ok(updated)
+    }
 }
 
 fn normalize_path(path: &Path) -> Result<PathBuf, HwmError> {
@@ -778,6 +1030,7 @@ pub struct HwmCommandConfig {
 ///   - `{"op":"acquire_fence","log_origin":"...","log_number":1}`
 ///   - `{"op":"advance","expected":{...},"next_size":N,"next_root_b64":"..."}`
 ///   - `{"op":"advance_landmark","expected":{...},"next_landmark_number":K,"next_landmark_tree_size":N}`
+///   - `{"op":"advance_bundle_sequence","expected":{...},"next_bundle_sequence":S}`
 /// - Response:
 ///   - `{"status":"ok","hwm":{...}}` (or `"hwm":null` for `read` when absent)
 ///   - `{"status":"fenced"}` -> [`HwmError::Fenced`]
@@ -821,6 +1074,10 @@ enum HwmCmdRequest<'a> {
         expected: WireHwm,
         next_landmark_number: u64,
         next_landmark_tree_size: u64,
+    },
+    AdvanceBundleSequence {
+        expected: WireHwm,
+        next_bundle_sequence: u64,
     },
 }
 
@@ -1051,6 +1308,7 @@ impl HighWaterMarkStore for CommandHighWaterMarkStore {
                     || parsed.root != next_root
                     || parsed.landmark_number != expected.landmark_number
                     || parsed.landmark_tree_size != expected.landmark_tree_size
+                    || parsed.bundle_sequence != expected.bundle_sequence
                     || parsed.version <= expected.version
                 {
                     return Err(HwmError::InvalidState(
@@ -1097,6 +1355,7 @@ impl HighWaterMarkStore for CommandHighWaterMarkStore {
                     || parsed.root != expected.root
                     || parsed.landmark_number != next_landmark_number
                     || parsed.landmark_tree_size != next_landmark_tree_size
+                    || parsed.bundle_sequence != expected.bundle_sequence
                     || parsed.version <= expected.version
                 {
                     return Err(HwmError::InvalidState(
@@ -1108,6 +1367,46 @@ impl HighWaterMarkStore for CommandHighWaterMarkStore {
             HwmCmdResponse::Ok { hwm: None } => {
                 Err(HwmError::InvalidState("HWM advance_landmark returned null"))
             }
+            HwmCmdResponse::Fenced => Err(HwmError::Fenced),
+            HwmCmdResponse::Conflict => Err(HwmError::Conflict),
+            HwmCmdResponse::Rollback => Err(HwmError::Rollback),
+            HwmCmdResponse::Error { message } => Err(HwmError::Backend(message)),
+        }
+    }
+
+    fn advance_bundle_sequence(
+        &self,
+        expected: &HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        if next_bundle_sequence <= expected.bundle_sequence {
+            return Err(HwmError::Rollback);
+        }
+        match self.invoke(&HwmCmdRequest::AdvanceBundleSequence {
+            expected: WireHwm::from_hwm(expected),
+            next_bundle_sequence,
+        })? {
+            HwmCmdResponse::Ok { hwm: Some(wire) } => {
+                let parsed = wire.into_hwm()?;
+                if parsed.log_origin != expected.log_origin
+                    || parsed.log_number != expected.log_number
+                    || parsed.fencing_token != expected.fencing_token
+                    || parsed.size != expected.size
+                    || parsed.root != expected.root
+                    || parsed.landmark_number != expected.landmark_number
+                    || parsed.landmark_tree_size != expected.landmark_tree_size
+                    || parsed.bundle_sequence != next_bundle_sequence
+                    || parsed.version <= expected.version
+                {
+                    return Err(HwmError::InvalidState(
+                        "HWM advance_bundle_sequence response violated CAS invariants",
+                    ));
+                }
+                Ok(parsed)
+            }
+            HwmCmdResponse::Ok { hwm: None } => Err(HwmError::InvalidState(
+                "HWM advance_bundle_sequence returned null",
+            )),
             HwmCmdResponse::Fenced => Err(HwmError::Fenced),
             HwmCmdResponse::Conflict => Err(HwmError::Conflict),
             HwmCmdResponse::Rollback => Err(HwmError::Rollback),
@@ -1210,5 +1509,76 @@ mod tests {
 
         let outside = FileHighWaterMarkStore::new(dir.path().join("hwm.json")).expect("store");
         assert!(outside.ensure_outside_dir(&log_dir).is_ok());
+    }
+
+    #[test]
+    fn file_hwm_tracks_bundle_sequence_and_loads_legacy_json_without_field() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hwm_path = dir.path().join("legacy-hwm.json");
+        // Write a pre-bundle_sequence HWM JSON file (no `bundle_sequence` key).
+        let legacy_json = serde_json::json!({
+            "version_schema": 1,
+            "log_origin": ORIGIN,
+            "log_number": 1,
+            "size": 4,
+            "root_b64": STANDARD.encode([0x44u8; 32]),
+            "landmark_number": 1,
+            "landmark_tree_size": 4,
+            "fencing_token": 2,
+            "version": 5
+        });
+        std::fs::write(
+            &hwm_path,
+            serde_json::to_vec_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy");
+
+        let store = FileHighWaterMarkStore::new(&hwm_path).expect("store");
+        let loaded = store.read(ORIGIN, 1).expect("read").expect("present");
+        assert_eq!(loaded.bundle_sequence, 0);
+        assert_eq!(loaded.size, 4);
+        assert_eq!(loaded.landmark_number, 1);
+
+        // Writer 1 acquires fence 3 and advances bundle_sequence monotonically.
+        let lease1 = store.acquire_fence(ORIGIN, 1).expect("fence");
+        assert_eq!(lease1.fencing_token, 3);
+        assert_eq!(lease1.bundle_sequence, 0);
+
+        // Zero or non-increasing sequence fails closed with Rollback.
+        assert!(matches!(
+            store.advance_bundle_sequence(&lease1, 0),
+            Err(HwmError::Rollback)
+        ));
+        let b1 = store
+            .advance_bundle_sequence(&lease1, 100)
+            .expect("advance bseq 100");
+        assert_eq!(b1.bundle_sequence, 100);
+        assert_eq!(b1.size, 4);
+        assert_eq!(b1.landmark_number, 1);
+        assert!(matches!(
+            store.advance_bundle_sequence(&b1, 100),
+            Err(HwmError::Rollback)
+        ));
+        assert!(matches!(
+            store.advance_bundle_sequence(&b1, 99),
+            Err(HwmError::Rollback)
+        ));
+
+        // Checkpoint/landmark advances preserve bundle_sequence.
+        let after5 = store.advance(&b1, 5, [0x55u8; 32]).expect("advance 5");
+        assert_eq!(after5.bundle_sequence, 100);
+
+        // Writer 2 acquires fence 4 -> preserves bundle_sequence and fences Writer 1.
+        let lease2 = store.acquire_fence(ORIGIN, 1).expect("fence 4");
+        assert_eq!(lease2.fencing_token, 4);
+        assert_eq!(lease2.bundle_sequence, 100);
+        assert!(matches!(
+            store.advance_bundle_sequence(&after5, 101),
+            Err(HwmError::Fenced)
+        ));
+        let b2 = store
+            .advance_bundle_sequence(&lease2, 101)
+            .expect("writer 2 advance bseq");
+        assert_eq!(b2.bundle_sequence, 101);
     }
 }

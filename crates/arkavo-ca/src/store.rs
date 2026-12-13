@@ -582,6 +582,36 @@ impl HttpStore {
         u64::try_from(sequence).map_err(|_| IssueError::Encoding)
     }
 
+    /// Reads the highest locally recorded bundle sequence (`0` if none yet).
+    pub(crate) fn current_bundle_sequence(&self) -> Result<u64, IssueError> {
+        let sequence: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT sequence FROM bundle_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match sequence {
+            Some(value) => u64::try_from(value).map_err(|_| IssueError::Encoding),
+            None => Ok(0),
+        }
+    }
+
+    /// Mirrors an externally reserved (HWM-authoritative) bundle sequence into
+    /// SQLite `bundle_state` as a local monotonic cache/floor.
+    pub(crate) fn mirror_bundle_sequence(&self, sequence: u64) -> Result<(), IssueError> {
+        let seq = i64::try_from(sequence.max(1)).map_err(|_| IssueError::Encoding)?;
+        self.conn.execute(
+            "INSERT INTO bundle_state (singleton, sequence) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE
+             SET sequence = max(bundle_state.sequence, excluded.sequence)",
+            [seq],
+        )?;
+        restrict_private(&self.path)?;
+        Ok(())
+    }
+
     pub(crate) fn load_active_replays(
         &self,
         now: u64,

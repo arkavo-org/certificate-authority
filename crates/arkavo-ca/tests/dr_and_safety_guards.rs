@@ -570,6 +570,20 @@ elif op == 'advance_landmark':
         with open(STATE, 'w') as f:
             json.dump(cur, f)
         print(json.dumps({{'status': 'ok', 'hwm': cur}}))
+elif op == 'advance_bundle_sequence':
+    exp = req['expected']
+    if cur is None or cur['fencing_token'] != exp['fencing_token']:
+        print(json.dumps({{'status': 'fenced'}}))
+    elif cur['version'] != exp['version']:
+        print(json.dumps({{'status': 'conflict'}}))
+    elif req['next_bundle_sequence'] <= cur.get('bundle_sequence', 0):
+        print(json.dumps({{'status': 'rollback'}}))
+    else:
+        cur['bundle_sequence'] = req['next_bundle_sequence']
+        cur['version'] += 1
+        with open(STATE, 'w') as f:
+            json.dump(cur, f)
+        print(json.dumps({{'status': 'ok', 'hwm': cur}}))
 elif op == 'advance':
     exp = req['expected']
     if cur is None or cur['fencing_token'] != exp['fencing_token']:
@@ -619,12 +633,29 @@ elif op == 'advance':
         .expect("advance landmark");
     assert_eq!(lm.landmark_number, 1);
     assert_eq!(lm.landmark_tree_size, 3);
+    let bseq = store
+        .advance_bundle_sequence(&lm, 77)
+        .expect("advance bundle sequence");
+    assert_eq!(bseq.bundle_sequence, 77);
+    assert!(matches!(
+        store.advance_bundle_sequence(&bseq, 77),
+        Err(HwmError::Rollback)
+    ));
     let lease2 = store.acquire_fence(origin, 1).expect("fence 2");
     assert_eq!(lease2.fencing_token, 2);
+    assert_eq!(lease2.bundle_sequence, 77);
     assert!(matches!(
-        store.advance(&lm, 4, [0x44u8; 32]),
+        store.advance(&bseq, 4, [0x44u8; 32]),
         Err(HwmError::Fenced)
     ));
+    assert!(matches!(
+        store.advance_bundle_sequence(&bseq, 78),
+        Err(HwmError::Fenced)
+    ));
+    let bseq2 = store
+        .advance_bundle_sequence(&lease2, 78)
+        .expect("lease 2 advance bundle sequence");
+    assert_eq!(bseq2.bundle_sequence, 78);
 }
 
 // ---------------------------------------------------------------------------
@@ -2693,6 +2724,7 @@ struct CommitThenTimeoutHwmStore {
     inner: InMemoryHighWaterMarkStore,
     fail_next_advance: std::sync::atomic::AtomicBool,
     fail_next_advance_landmark: std::sync::atomic::AtomicBool,
+    fail_next_advance_bundle_sequence: std::sync::atomic::AtomicBool,
 }
 
 impl CommitThenTimeoutHwmStore {
@@ -2701,6 +2733,7 @@ impl CommitThenTimeoutHwmStore {
             inner: InMemoryHighWaterMarkStore::new(),
             fail_next_advance: std::sync::atomic::AtomicBool::new(false),
             fail_next_advance_landmark: std::sync::atomic::AtomicBool::new(false),
+            fail_next_advance_bundle_sequence: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -2755,6 +2788,25 @@ impl HighWaterMarkStore for CommitThenTimeoutHwmStore {
         {
             return Err(HwmError::Backend(
                 "simulated landmark helper timeout after commit".to_owned(),
+            ));
+        }
+        Ok(updated)
+    }
+
+    fn advance_bundle_sequence(
+        &self,
+        expected: &arkavo_ca::HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<arkavo_ca::HighWaterMark, HwmError> {
+        let updated = self
+            .inner
+            .advance_bundle_sequence(expected, next_bundle_sequence)?;
+        if self
+            .fail_next_advance_bundle_sequence
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(HwmError::Backend(
+                "simulated bundle sequence helper timeout after commit".to_owned(),
             ));
         }
         Ok(updated)
@@ -2879,6 +2931,82 @@ fn hwm_post_commit_timeout_recovers_cleanly_on_checkpoint_and_landmark_retries()
     assert_eq!(reopened.log().landmarks().len(), 2);
     assert_eq!(reopened.log().landmarks()[0].tree_size, 2);
     assert_eq!(reopened.log().landmarks()[1].tree_size, 3);
+}
+
+#[test]
+fn hwm_post_commit_timeout_recovers_cleanly_on_bundle_sequence_and_checkpoint_interleaving() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signer = open_software_signer(dir.path(), "ca.pem", SignerRole::CaCosigner);
+    let identity = CaIdentity::documentation_default();
+    let flaky = Arc::new(CommitThenTimeoutHwmStore::new());
+    let hwm_store: Arc<dyn HighWaterMarkStore> = Arc::clone(&flaky) as Arc<dyn HighWaterMarkStore>;
+    let log_dir = dir.path().join("log");
+
+    {
+        let mut log = IssuanceLog::open_with_identity_and_hwm(
+            &log_dir,
+            signer.as_ref(),
+            identity.clone(),
+            Some(Arc::clone(&hwm_store)),
+        )
+        .expect("open log");
+
+        // 1. Bundle sequence `advance_bundle_sequence` commits 500 in HWM then times out (`Backend`).
+        flaky
+            .fail_next_advance_bundle_sequence
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = log
+            .advance_bundle_sequence(500)
+            .expect_err("simulated bundle sequence timeout");
+        assert!(err.to_string().contains("timeout"));
+        assert!(!log.is_poisoned());
+
+        // 2. Retry resyncs own-fence conflict and advances strictly past 500 -> 501.
+        let seq = log
+            .advance_bundle_sequence(400)
+            .expect("bundle sequence retry resyncs cleanly")
+            .expect("hwm present");
+        assert_eq!(seq, 501);
+        assert!(!log.is_poisoned());
+
+        // 3. Another bundle_sequence post-commit timeout (502), followed by a checkpoint
+        //    before bundle_sequence retries -> checkpoint must resync own fence and preserve 502!
+        flaky
+            .fail_next_advance_bundle_sequence
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(log.advance_bundle_sequence(502).is_err());
+        let entry = MtcLogEntry {
+            extensions: Vec::new(),
+            body: MtcLogEntryBody::Null,
+        };
+        let _ = log.append(&entry).expect("append");
+        let cp = log
+            .checkpoint(signer.as_ref())
+            .expect("checkpoint resyncs past timed-out bundle_sequence commit");
+        assert_eq!(cp.size, 1);
+        assert_eq!(log.high_water_mark().expect("hwm").bundle_sequence, 502);
+
+        // 4. Subsequent bundle sequence advances cleanly to 503.
+        let seq2 = log
+            .advance_bundle_sequence(1)
+            .expect("next bundle sequence after checkpoint")
+            .expect("hwm present");
+        assert_eq!(seq2, 503);
+    }
+
+    // 5. Reopen against the same HWM store preserves both tree size and bundle_sequence.
+    let reopened = IssuanceLog::open_with_identity_and_hwm(
+        &log_dir,
+        signer.as_ref(),
+        identity,
+        Some(hwm_store),
+    )
+    .expect("reopen after timeout recovery");
+    assert_eq!(reopened.size(), 1);
+    assert_eq!(
+        reopened.high_water_mark().expect("hwm").bundle_sequence,
+        503
+    );
 }
 
 // Keep unused imports check clean if needed.

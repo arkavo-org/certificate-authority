@@ -33,7 +33,7 @@ const MAX_FENCE_ACQUIRE_RETRIES: usize = 8;
 
 /// Data attribute names managed by this store (a custom `partition_key_attr`
 /// must never collide with any of these).
-const RESERVED_DATA_ATTRS: [&str; 9] = [
+const RESERVED_DATA_ATTRS: [&str; 10] = [
     "version_schema",
     "log_origin",
     "log_number",
@@ -41,6 +41,7 @@ const RESERVED_DATA_ATTRS: [&str; 9] = [
     "root_b64",
     "landmark_number",
     "landmark_tree_size",
+    "bundle_sequence",
     "fencing_token",
     "version",
 ];
@@ -244,12 +245,30 @@ impl DynamoDbHwmStore {
             || old.size < expected.size
             || old.landmark_number < expected.landmark_number
             || old.landmark_tree_size < expected.landmark_tree_size
+            || old.bundle_sequence < expected.bundle_sequence
         {
             return Err(HwmError::InvalidState(
                 "DynamoDB HWM rolled back behind expected state",
             ));
         }
         Err(HwmError::Conflict)
+    }
+
+    fn cas_condition_expression(expected: &HighWaterMark) -> String {
+        if expected.bundle_sequence == 0 {
+            // Backwards-compatible with pre-bundle_sequence DynamoDB items where
+            // the `bundle_sequence` attribute does not exist yet.
+            "attribute_exists(#pk) AND #ft = :exp_fence \
+             AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
+             AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz \
+             AND (attribute_not_exists(#bseq) OR #bseq = :exp_bseq)"
+                .to_owned()
+        } else {
+            "attribute_exists(#pk) AND #ft = :exp_fence \
+             AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
+             AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz AND #bseq = :exp_bseq"
+                .to_owned()
+        }
     }
 }
 
@@ -273,6 +292,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                     names.insert("#root".to_owned(), "root_b64".to_owned());
                     names.insert("#lmn".to_owned(), "landmark_number".to_owned());
                     names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+                    names.insert("#bseq".to_owned(), "bundle_sequence".to_owned());
                     names.insert("#ft".to_owned(), "fencing_token".to_owned());
                     names.insert("#ver".to_owned(), "version".to_owned());
 
@@ -292,7 +312,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                         key: self.key_map(log_origin, log_number),
                         update_expression: "SET #vs = :schema, #orig = :origin, #lnum = :log_num, \
                             #sz = :zero, #root = :zero_root, #lmn = :zero, #lmsz = :zero, \
-                            #ft = :one, #ver = :one"
+                            #bseq = :zero, #ft = :one, #ver = :one"
                             .to_owned(),
                         condition_expression: "attribute_not_exists(#pk)".to_owned(),
                         expression_attribute_names: names,
@@ -310,6 +330,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                             if hwm.fencing_token != 1
                                 || hwm.version != 1
                                 || hwm.size != 0
+                                || hwm.bundle_sequence != 0
                                 || hwm.log_origin != log_origin
                                 || hwm.log_number != log_number
                             {
@@ -412,6 +433,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
         names.insert("#root".to_owned(), "root_b64".to_owned());
         names.insert("#lmn".to_owned(), "landmark_number".to_owned());
         names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+        names.insert("#bseq".to_owned(), "bundle_sequence".to_owned());
         names.insert("#ft".to_owned(), "fencing_token".to_owned());
         names.insert("#ver".to_owned(), "version".to_owned());
 
@@ -428,6 +450,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             ":exp_lm_sz".to_owned(),
             dynamo_u64(expected.landmark_tree_size),
         );
+        values.insert(":exp_bseq".to_owned(), dynamo_u64(expected.bundle_sequence));
         values.insert(":next_size".to_owned(), dynamo_u64(next_size));
         values.insert(
             ":next_root".to_owned(),
@@ -440,10 +463,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             key: self.key_map(&expected.log_origin, expected.log_number),
             update_expression: "SET #sz = :next_size, #root = :next_root, #ver = :next_ver"
                 .to_owned(),
-            condition_expression: "attribute_exists(#pk) AND #ft = :exp_fence \
-                AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
-                AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz"
-                .to_owned(),
+            condition_expression: Self::cas_condition_expression(expected),
             expression_attribute_names: names,
             expression_attribute_values: values,
             return_values: "ALL_NEW",
@@ -514,6 +534,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
         names.insert("#root".to_owned(), "root_b64".to_owned());
         names.insert("#lmn".to_owned(), "landmark_number".to_owned());
         names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+        names.insert("#bseq".to_owned(), "bundle_sequence".to_owned());
         names.insert("#ft".to_owned(), "fencing_token".to_owned());
         names.insert("#ver".to_owned(), "version".to_owned());
 
@@ -530,6 +551,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             ":exp_lm_sz".to_owned(),
             dynamo_u64(expected.landmark_tree_size),
         );
+        values.insert(":exp_bseq".to_owned(), dynamo_u64(expected.bundle_sequence));
         values.insert(":next_lm".to_owned(), dynamo_u64(next_landmark_number));
         values.insert(
             ":next_lm_sz".to_owned(),
@@ -542,10 +564,7 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
             key: self.key_map(&expected.log_origin, expected.log_number),
             update_expression: "SET #lmn = :next_lm, #lmsz = :next_lm_sz, #ver = :next_ver"
                 .to_owned(),
-            condition_expression: "attribute_exists(#pk) AND #ft = :exp_fence \
-                AND #ver = :exp_ver AND #sz = :exp_size AND #root = :exp_root \
-                AND #lmn = :exp_lm AND #lmsz = :exp_lm_sz"
-                .to_owned(),
+            condition_expression: Self::cas_condition_expression(expected),
             expression_attribute_names: names,
             expression_attribute_values: values,
             return_values: "ALL_NEW",
@@ -562,6 +581,83 @@ impl HighWaterMarkStore for DynamoDbHwmStore {
                 if updated != intended {
                     return Err(HwmError::InvalidState(
                         "DynamoDB advance_landmark returned unexpected post-state",
+                    ));
+                }
+                Ok(updated)
+            }
+            DynamoUpdateOutcome::ConditionalCheckFailed(old_item) => {
+                Self::classify_cas_failure_atomic(expected, &intended, old_item)
+            }
+        }
+    }
+
+    fn advance_bundle_sequence(
+        &self,
+        expected: &HighWaterMark,
+        next_bundle_sequence: u64,
+    ) -> Result<HighWaterMark, HwmError> {
+        if next_bundle_sequence <= expected.bundle_sequence {
+            return Err(HwmError::Rollback);
+        }
+        let next_version = expected
+            .version
+            .checked_add(1)
+            .ok_or(HwmError::InvalidState("HWM version overflow"))?;
+
+        let intended = HighWaterMark {
+            bundle_sequence: next_bundle_sequence,
+            version: next_version,
+            ..expected.clone()
+        };
+
+        let mut names = BTreeMap::new();
+        names.insert("#pk".to_owned(), self.pk_attr.clone());
+        names.insert("#sz".to_owned(), "size".to_owned());
+        names.insert("#root".to_owned(), "root_b64".to_owned());
+        names.insert("#lmn".to_owned(), "landmark_number".to_owned());
+        names.insert("#lmsz".to_owned(), "landmark_tree_size".to_owned());
+        names.insert("#bseq".to_owned(), "bundle_sequence".to_owned());
+        names.insert("#ft".to_owned(), "fencing_token".to_owned());
+        names.insert("#ver".to_owned(), "version".to_owned());
+
+        let mut values = BTreeMap::new();
+        values.insert(":exp_fence".to_owned(), dynamo_u64(expected.fencing_token));
+        values.insert(":exp_ver".to_owned(), dynamo_u64(expected.version));
+        values.insert(":exp_size".to_owned(), dynamo_u64(expected.size));
+        values.insert(
+            ":exp_root".to_owned(),
+            dynamo_str(&STANDARD.encode(expected.root)),
+        );
+        values.insert(":exp_lm".to_owned(), dynamo_u64(expected.landmark_number));
+        values.insert(
+            ":exp_lm_sz".to_owned(),
+            dynamo_u64(expected.landmark_tree_size),
+        );
+        values.insert(":exp_bseq".to_owned(), dynamo_u64(expected.bundle_sequence));
+        values.insert(":next_bseq".to_owned(), dynamo_u64(next_bundle_sequence));
+        values.insert(":next_ver".to_owned(), dynamo_u64(next_version));
+
+        let req = DynamoUpdateRequest {
+            table_name: self.table_name.clone(),
+            key: self.key_map(&expected.log_origin, expected.log_number),
+            update_expression: "SET #bseq = :next_bseq, #ver = :next_ver".to_owned(),
+            condition_expression: Self::cas_condition_expression(expected),
+            expression_attribute_names: names,
+            expression_attribute_values: values,
+            return_values: "ALL_NEW",
+            return_values_on_condition_check_failure: Some("ALL_OLD"),
+        };
+
+        match self
+            .client
+            .update_item(&req)
+            .map_err(|err| HwmError::Backend(err.to_string()))?
+        {
+            DynamoUpdateOutcome::Updated(attrs) => {
+                let updated = parse_item(&attrs)?;
+                if updated != intended {
+                    return Err(HwmError::InvalidState(
+                        "DynamoDB advance_bundle_sequence returned unexpected post-state",
                     ));
                 }
                 Ok(updated)
@@ -599,6 +695,12 @@ fn parse_item(item: &DynamoItem) -> Result<HighWaterMark, HwmError> {
         .ok_or(HwmError::InvalidState("missing HWM landmark_number"))?;
     let landmark_tree_size = get_dynamo_u64(item, "landmark_tree_size")
         .ok_or(HwmError::InvalidState("missing HWM landmark_tree_size"))?;
+    let bundle_sequence = if item.contains_key("bundle_sequence") {
+        get_dynamo_u64(item, "bundle_sequence")
+            .ok_or(HwmError::InvalidState("invalid HWM bundle_sequence"))?
+    } else {
+        0
+    };
     let fencing_token = get_dynamo_u64(item, "fencing_token")
         .ok_or(HwmError::InvalidState("missing HWM fencing_token"))?;
     let version =
@@ -626,6 +728,7 @@ fn parse_item(item: &DynamoItem) -> Result<HighWaterMark, HwmError> {
         root,
         landmark_number,
         landmark_tree_size,
+        bundle_sequence,
         fencing_token,
         version,
     })
@@ -710,28 +813,37 @@ mod tests {
                             .to_owned()
                     };
 
-                    let mut guard = self.items.lock().expect("lock");
-                    let existing = guard.get(&pk);
-                    let ok = cond.split(" AND ").all(|clause| {
-                        let c = clause.trim();
+                    let eval_atom = |atom: &str, existing: Option<&DynamoItem>| -> bool {
+                        let c = atom.trim();
                         if let Some(inner) = c
                             .strip_prefix("attribute_not_exists(")
                             .and_then(|s| s.strip_suffix(')'))
                         {
-                            let _ = resolve_attr(inner.trim());
-                            existing.is_none()
+                            let attr = resolve_attr(inner.trim());
+                            existing.is_none_or(|it| !it.contains_key(&attr))
                         } else if let Some(inner) = c
                             .strip_prefix("attribute_exists(")
                             .and_then(|s| s.strip_suffix(')'))
                         {
-                            let _ = resolve_attr(inner.trim());
-                            existing.is_some()
+                            let attr = resolve_attr(inner.trim());
+                            existing.is_some_and(|it| it.contains_key(&attr))
                         } else if let Some((lhs, rhs)) = c.split_once(" = ") {
                             let attr = resolve_attr(lhs.trim());
                             let exp_val = vals.get(rhs.trim()).expect("val");
                             existing.and_then(|it| it.get(&attr)) == Some(exp_val)
                         } else {
                             false
+                        }
+                    };
+
+                    let mut guard = self.items.lock().expect("lock");
+                    let existing = guard.get(&pk);
+                    let ok = cond.split(" AND ").all(|clause| {
+                        let c = clause.trim();
+                        if let Some(inner) = c.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                            inner.split(" OR ").any(|alt| eval_atom(alt, existing))
+                        } else {
+                            eval_atom(c, existing)
                         }
                     });
                     if !ok {
@@ -789,6 +901,14 @@ mod tests {
             DynamoDbHwmStore::with_client(
                 "mtc-hwm",
                 Some("version"),
+                DynamoDbClient::with_transport(mock.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            DynamoDbHwmStore::with_client(
+                "mtc-hwm",
+                Some("bundle_sequence"),
                 DynamoDbClient::with_transport(mock)
             )
             .is_err()
@@ -945,5 +1065,136 @@ mod tests {
         assert!(
             IssuanceLog::open_with_identity_and_hwm(&log_dir, &signer, id, Some(store)).is_err()
         );
+    }
+
+    #[test]
+    fn dynamodb_hwm_advances_bundle_sequence_and_upgrades_legacy_items() {
+        let mock = Arc::new(MockDynamoTransport::new());
+        let store = DynamoDbHwmStore::with_client(
+            "mtc-hwm",
+            None,
+            DynamoDbClient::with_transport(mock.clone()),
+        )
+        .expect("store");
+        let origin = "oid/1.3.6.1.4.1.55555.1001.0.1";
+        let pk = DynamoDbHwmStore::partition_key_value(origin, 1);
+
+        // Seed a legacy DynamoDB item WITHOUT the `bundle_sequence` attribute.
+        let mut legacy = DynamoItem::new();
+        legacy.insert("pk".to_owned(), dynamo_str(&pk));
+        legacy.insert("version_schema".to_owned(), dynamo_u64(1));
+        legacy.insert("log_origin".to_owned(), dynamo_str(origin));
+        legacy.insert("log_number".to_owned(), dynamo_u64(1));
+        legacy.insert("size".to_owned(), dynamo_u64(3));
+        legacy.insert(
+            "root_b64".to_owned(),
+            dynamo_str(&STANDARD.encode([0x33u8; 32])),
+        );
+        legacy.insert("landmark_number".to_owned(), dynamo_u64(1));
+        legacy.insert("landmark_tree_size".to_owned(), dynamo_u64(3));
+        legacy.insert("fencing_token".to_owned(), dynamo_u64(1));
+        legacy.insert("version".to_owned(), dynamo_u64(4));
+        mock.overwrite_item(&pk, legacy);
+
+        // Legacy item reads cleanly with bundle_sequence == 0.
+        let read = store.read(origin, 1).expect("read").expect("present");
+        assert_eq!(read.bundle_sequence, 0);
+
+        // acquire_fence, advance, and advance_landmark all work on legacy items lacking `bundle_sequence`.
+        let w1 = store.acquire_fence(origin, 1).expect("fence");
+        assert_eq!(w1.fencing_token, 2);
+        assert_eq!(w1.bundle_sequence, 0);
+        let w1 = store.advance(&w1, 4, [0x44u8; 32]).expect("advance legacy");
+        assert_eq!(w1.bundle_sequence, 0);
+        let w1 = store
+            .advance_landmark(&w1, 2, 4)
+            .expect("advance_landmark legacy");
+        assert_eq!(w1.bundle_sequence, 0);
+
+        // First advance_bundle_sequence upgrades the legacy item in place.
+        assert!(matches!(
+            store.advance_bundle_sequence(&w1, 0),
+            Err(HwmError::Rollback)
+        ));
+        let before_bseq = w1.clone();
+        let w1 = store
+            .advance_bundle_sequence(&w1, 500)
+            .expect("advance bseq 500");
+        assert_eq!(w1.bundle_sequence, 500);
+
+        // Replaying the exact intended advance_bundle_sequence succeeds idempotently via ALL_OLD.
+        let replay = store
+            .advance_bundle_sequence(&before_bseq, 500)
+            .expect("idempotent replay");
+        assert_eq!(replay, w1);
+
+        // Non-increasing sequence fails closed with Rollback.
+        assert!(matches!(
+            store.advance_bundle_sequence(&w1, 500),
+            Err(HwmError::Rollback)
+        ));
+        assert!(matches!(
+            store.advance_bundle_sequence(&w1, 499),
+            Err(HwmError::Rollback)
+        ));
+
+        // New writer inherits bundle_sequence and fences out writer 1.
+        let w2 = store.acquire_fence(origin, 1).expect("fence 3");
+        assert_eq!(w2.fencing_token, 3);
+        assert_eq!(w2.bundle_sequence, 500);
+        assert!(matches!(
+            store.advance_bundle_sequence(&w1, 501),
+            Err(HwmError::Fenced)
+        ));
+
+        // Writer 2 advances cleanly.
+        let w2 = store
+            .advance_bundle_sequence(&w2, 501)
+            .expect("w2 advance bseq");
+        assert_eq!(w2.bundle_sequence, 501);
+
+        // PITR rollback of bundle_sequence under the same fence is detected as InvalidState.
+        let mut rolled_back = DynamoItem::new();
+        rolled_back.insert("pk".to_owned(), dynamo_str(&pk));
+        rolled_back.insert("version_schema".to_owned(), dynamo_u64(1));
+        rolled_back.insert("log_origin".to_owned(), dynamo_str(origin));
+        rolled_back.insert("log_number".to_owned(), dynamo_u64(1));
+        rolled_back.insert("size".to_owned(), dynamo_u64(4));
+        rolled_back.insert(
+            "root_b64".to_owned(),
+            dynamo_str(&STANDARD.encode([0x44u8; 32])),
+        );
+        rolled_back.insert("landmark_number".to_owned(), dynamo_u64(2));
+        rolled_back.insert("landmark_tree_size".to_owned(), dynamo_u64(4));
+        rolled_back.insert("bundle_sequence".to_owned(), dynamo_u64(400));
+        rolled_back.insert("fencing_token".to_owned(), dynamo_u64(w2.fencing_token));
+        rolled_back.insert("version".to_owned(), dynamo_u64(w2.version));
+        mock.overwrite_item(&pk, rolled_back);
+        assert!(matches!(
+            store.advance_bundle_sequence(&w2, 502),
+            Err(HwmError::InvalidState(_))
+        ));
+
+        // Corrupt non-numeric bundle_sequence attribute fails closed on read.
+        let mut corrupt = DynamoItem::new();
+        corrupt.insert("pk".to_owned(), dynamo_str(&pk));
+        corrupt.insert("version_schema".to_owned(), dynamo_u64(1));
+        corrupt.insert("log_origin".to_owned(), dynamo_str(origin));
+        corrupt.insert("log_number".to_owned(), dynamo_u64(1));
+        corrupt.insert("size".to_owned(), dynamo_u64(4));
+        corrupt.insert(
+            "root_b64".to_owned(),
+            dynamo_str(&STANDARD.encode([0x44u8; 32])),
+        );
+        corrupt.insert("landmark_number".to_owned(), dynamo_u64(2));
+        corrupt.insert("landmark_tree_size".to_owned(), dynamo_u64(4));
+        corrupt.insert("bundle_sequence".to_owned(), dynamo_str("not-a-u64"));
+        corrupt.insert("fencing_token".to_owned(), dynamo_u64(w2.fencing_token));
+        corrupt.insert("version".to_owned(), dynamo_u64(w2.version));
+        mock.overwrite_item(&pk, corrupt);
+        assert!(matches!(
+            store.read(origin, 1),
+            Err(HwmError::InvalidState(_))
+        ));
     }
 }
