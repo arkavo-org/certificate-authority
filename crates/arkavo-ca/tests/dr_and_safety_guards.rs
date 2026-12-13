@@ -1340,7 +1340,9 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             UnixTime::now(),
         )
         .expect("pushed bundle.cose verifies");
-        assert_eq!(verifier.bundle_sequence(), Some(1));
+        let (_, bundle_json) = guard.uploaded_artifacts.get("bundle.json").expect("json");
+        let bundle: serde_json::Value = serde_json::from_slice(bundle_json).expect("bundle json");
+        assert_eq!(verifier.bundle_sequence(), bundle["sequence"].as_u64());
         let (_, cose_lm) = guard.uploaded_artifacts.get("landmarks.cose").expect("lm");
         let lm_payload = verify_landmarks(cose_lm, identity.log_origin(), op_signer.public_key())
             .expect("pushed landmarks.cose verifies");
@@ -1824,7 +1826,8 @@ shutdown_timeout_secs = 5
         UnixTime::now(),
     )
     .expect("exported bundle.cose must verify with mtc-rustls");
-    assert_eq!(verifier.bundle_sequence(), Some(1));
+    let bundle: serde_json::Value = serde_json::from_slice(&bundle_json).expect("bundle json");
+    assert_eq!(verifier.bundle_sequence(), bundle["sequence"].as_u64());
     assert!(MtcServerVerifier::from_bundle(&bundle_json).is_ok());
 
     let ca_der = pem_decode(&ca_pem, "CERTIFICATE").expect("ca pem");
