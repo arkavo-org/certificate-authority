@@ -760,6 +760,7 @@ pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlE
     if let Some(p) = &args.mirror_client_auth_root {
         let pem = fs::read_to_string(p)?;
         let pub_key = load_cert_public_key_from_pem(&pem, Some(MlDsaLevel::L87), Some(true))?;
+        validate_mirror_client_auth_root_eku(&pem)?;
         record_role_identity(
             &mut entries,
             "mirror-client-auth-root",
@@ -1489,6 +1490,32 @@ fn load_cert_public_key_from_pem(
     Ok(pub_key)
 }
 
+/// Applies `activity-mtcd`'s rule for `--submit-client-auth-root`, so a root that
+/// the mirror would refuse at startup fails here first: an `ExtendedKeyUsage`, if
+/// present, must allow `clientAuth` without `serverAuth` or `anyExtendedKeyUsage`.
+fn validate_mirror_client_auth_root_eku(pem: &str) -> Result<(), CtlError> {
+    let der_bytes = pem_decode(pem, "CERTIFICATE")?;
+    let cert = x509_cert::Certificate::from_der(&der_bytes)?;
+    let eku_oid = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.37");
+    let client_auth = der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2");
+    let refused = [
+        der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1"),
+        der::asn1::ObjectIdentifier::new_unwrap("2.5.29.37.0"),
+    ];
+    for ext in cert.tbs_certificate().extensions().into_iter().flatten() {
+        if ext.extn_id == eku_oid {
+            let eku = X509ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())?;
+            if !eku.0.contains(&client_auth) || eku.0.iter().any(|oid| refused.contains(oid)) {
+                return Err(CtlError::Validation(
+                    "mirror-client-auth-root ExtendedKeyUsage must allow clientAuth without serverAuth or anyExtendedKeyUsage"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_client_auth_eku_from_pem(pem: &str) -> Result<(), CtlError> {
     let der_bytes = pem_decode(pem, "CERTIFICATE")?;
     let cert = x509_cert::Certificate::from_der(&der_bytes)?;
@@ -1877,5 +1904,27 @@ pinned_spki_sha256 = "{mirror_pin}"
             })
             .is_err()
         );
+    }
+    #[test]
+    fn mirror_client_auth_root_eku_matches_the_mirror_rule() {
+        use rcgen::ExtendedKeyUsagePurpose::{Any, ClientAuth, ServerAuth};
+        for (ekus, accepted) in [
+            (vec![], true),
+            (vec![ClientAuth], true),
+            (vec![ServerAuth], false),
+            (vec![ClientAuth, ServerAuth], false),
+            (vec![ClientAuth, Any], false),
+        ] {
+            let key = KeyPair::generate_for(&PKCS_ML_DSA_87).expect("key");
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+            params.extended_key_usages.clone_from(&ekus);
+            let pem = params.self_signed(&key).expect("root").pem();
+            assert_eq!(
+                validate_mirror_client_auth_root_eku(&pem).is_ok(),
+                accepted,
+                "{ekus:?}"
+            );
+        }
     }
 }

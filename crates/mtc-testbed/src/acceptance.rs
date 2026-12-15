@@ -50,6 +50,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use webpki::aws_lc_rs::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
 
+mod dr;
+
 const ORIGIN: &str = "oid/1.3.6.1.4.1.32473.1001.0.1";
 const CA_NAME: &str = "oid/1.3.6.1.4.1.32473.1001";
 const MIRROR_NAME: &str = "oid/1.3.6.1.4.1.32473.1002";
@@ -74,6 +76,28 @@ impl Drop for Proc {
     }
 }
 
+/// `SIGKILL`s running daemons together, and checks that each was alive until then
+/// and died of that signal rather than of an unrelated crash.
+fn crash(mut procs: Vec<(&str, Proc)>) {
+    use std::os::unix::process::ExitStatusExt as _;
+    for (name, proc) in &mut procs {
+        let status = proc.child.try_wait().expect("try_wait");
+        assert!(
+            status.is_none(),
+            "{name} exited before the kill: {status:?}"
+        );
+    }
+    for (name, proc) in &mut procs {
+        proc.child
+            .kill()
+            .unwrap_or_else(|err| panic!("kill {name}: {err}"));
+    }
+    for (name, proc) in &mut procs {
+        let status = proc.child.wait().expect("wait");
+        assert_eq!(status.signal(), Some(9), "{name} ended with {status}");
+    }
+}
+
 struct Logs {
     activity: Arc<Mutex<String>>,
     ca: Arc<Mutex<String>>,
@@ -82,6 +106,7 @@ struct Logs {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mtc_example_test_enrollment() {
+    let _stack = stack_lock();
     let _ = rustls_aws::default_provider().install_default();
     let root = repo_root();
     let activity_bin = build_bin(
@@ -116,65 +141,17 @@ async fn mtc_example_test_enrollment() {
         ca: Arc::new(Mutex::new(String::new())),
         ra: Arc::new(Mutex::new(String::new())),
     };
+    let activity_argv = activity_args(&pki);
     let mut activity = spawn(
         &activity_bin,
-        &[
-            "--dir",
-            path_str(&pki.activity_dir),
-            "--mirror-seed",
-            path_str(&pki.mirror_seed),
-            "--ca-public",
-            path_str(&pki.ca_public),
-            "--listen",
-            "127.0.0.1:8701",
-            "--public-listen",
-            "127.0.0.1:8700",
-            "--tls-cert",
-            path_str(&pki.activity_cert),
-            "--tls-key",
-            path_str(&pki.activity_key),
-        ],
+        &activity_argv.iter().map(String::as_str).collect::<Vec<_>>(),
         Arc::clone(&logs.activity),
     );
     wait_tcp("127.0.0.1:8700", &mut activity, "activity", &logs.activity).await;
     wait_tcp("127.0.0.1:8701", &mut activity, "activity", &logs.activity).await;
 
     let client_root_arg = path_str(&pki.client_root).to_owned();
-    let ca_args = vec![
-        "--log-dir".to_owned(),
-        pki.ca_log.display().to_string(),
-        "--sqlite".to_owned(),
-        pki.ca_sqlite.display().to_string(),
-        "--ca-cosigner".to_owned(),
-        pki.cosigner.display().to_string(),
-        "--mirror-spki".to_owned(),
-        pki.mirror_spki.display().to_string(),
-        "--ra-client-spki".to_owned(),
-        pki.cose_spki.display().to_string(),
-        "--bundle-signer".to_owned(),
-        pki.log_operator.display().to_string(),
-        "--restricted-listen".to_owned(),
-        "127.0.0.1:8445".to_owned(),
-        "--public-listen".to_owned(),
-        "127.0.0.1:8443".to_owned(),
-        "--restricted-cert".to_owned(),
-        pki.ca_restricted_cert.display().to_string(),
-        "--restricted-key".to_owned(),
-        pki.ca_restricted_key.display().to_string(),
-        "--public-cert".to_owned(),
-        pki.ca_public_cert.display().to_string(),
-        "--public-key".to_owned(),
-        pki.ca_public_key.display().to_string(),
-        "--client-auth-root".to_owned(),
-        client_root_arg.clone(),
-        "--mirror-url".to_owned(),
-        "https://127.0.0.1:8701".to_owned(),
-        "--mirror-root".to_owned(),
-        pki.server_root.display().to_string(),
-        "--landmark-interval-secs".to_owned(),
-        "2".to_owned(),
-        "--allow-short-landmark-interval".to_owned(),
-    ];
+    let ca_args = ca_args(&pki, 2);
     assert_eq!(flag(&ca_args, "--client-auth-root"), client_root_arg);
     assert_eq!(
         std::fs::read_to_string(&pki.client_root).expect("client root"),
@@ -217,6 +194,7 @@ async fn mtc_example_test_enrollment() {
     wait_tcp("127.0.0.1:8444", &mut ra, "ra", &logs.ra).await;
 
     let http = infra_client(&pki.server_root_pem);
+    verify_mirror_submit_mtls(&pki, &logs).await;
     let (account, creds) = Account::builder_with_http(Box::new(PqHttp {
         client: http.clone(),
     }))
@@ -539,11 +517,27 @@ async fn verify_landmarks_and_p1_dcv(
     assert!(landmarks_doc.latest_landmark >= 1);
     assert!(landmarks_doc.entries[0].tree_size >= 3);
 
-    // Check activity-mtcd's /landmarks endpoint strictly conforms to mtc-tlog@v0.2.0.
-    let mirror_landmarks =
-        get_bytes(http, "https://127.0.0.1:8700/mtc/ca/32473.1001/1/landmarks").await;
-    let _ = mtc::LandmarkDocument::parse(&mirror_landmarks, verify_now.as_secs())
-        .expect("activity /landmarks conforms to mtc-tlog@v0.2.0");
+    // activity-mtcd must serve the landmarks the CA signed and uploaded, in strict
+    // mtc-tlog@v0.2.0 form. It starts with a valid empty document, and the CA only
+    // logs a failed upload, so parsing alone would not notice a broken upload.
+    let mut published = false;
+    for _ in 0..60 {
+        let mirror = get_bytes(http, "https://127.0.0.1:8700/mtc/ca/32473.1001/1/landmarks").await;
+        let doc = mtc::LandmarkDocument::parse(&mirror, verify_now.as_secs())
+            .expect("activity /landmarks conforms to mtc-tlog@v0.2.0");
+        if doc.latest_landmark >= 1
+            && mirror == get_bytes(http, "https://127.0.0.1:8443/trust/landmarks").await
+        {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        published,
+        "the mirror never served the CA's landmarks\n{}",
+        log_text(logs)
+    );
 
     // Verify landmark subtrees via PLANTS-09 §7.4 against live activity-mtcd checkpoint + tiles.
     let ca_checkpoint = get_bytes(
@@ -607,6 +601,176 @@ async fn verify_landmarks_and_p1_dcv(
     }
 }
 
+/// CA -> mirror submission listener (`:8701`) must demand a client certificate
+/// chaining to the dedicated `mirror-client-auth-root`: no certificate and the
+/// RA's `client-auth-root` leaf are both refused, the CA's mirror leaf is not.
+async fn verify_mirror_submit_mtls(pki: &Material, logs: &Logs) {
+    let anonymous = infra_client(&pki.server_root_pem);
+    let err = submit_probe(Arc::clone(&anonymous.tls))
+        .await
+        .expect_err("mirror submit must refuse a client without a certificate");
+    assert!(
+        err.contains("CertificateRequired"),
+        "anonymous mirror submit: {err}\n{}",
+        log_text(logs)
+    );
+
+    let ra_leaf = infra_mtls_client(
+        &pki.server_root_pem,
+        &pki.ra_client_cert,
+        &pki.ra_client_key,
+    );
+    let err = submit_probe(Arc::clone(&ra_leaf.tls))
+        .await
+        .expect_err("mirror submit must refuse a leaf from the RA client-auth-root");
+    assert!(
+        err.contains("UnknownCA") || err.contains("BadCertificate"),
+        "RA-root leaf on mirror submit: {err}\n{}",
+        log_text(logs)
+    );
+
+    let ca_leaf = infra_mtls_client(
+        &pki.server_root_pem,
+        &pki.ca_mirror_client_cert,
+        &pki.ca_mirror_client_key,
+    );
+    submit_probe(Arc::clone(&ca_leaf.tls))
+        .await
+        .unwrap_or_else(|err| panic!("CA mirror leaf on mirror submit: {err}\n{}", log_text(logs)));
+}
+
+/// One raw TLS 1.3 exchange with the mirror submission listener. A client
+/// certificate rejection arrives as an alert on the first read, after the
+/// client-side handshake has completed, so read the response before deciding.
+async fn submit_probe(config: Arc<ClientConfig>) -> Result<(), String> {
+    let tcp = TcpStream::connect("127.0.0.1:8701")
+        .await
+        .map_err(|err| error_chain(&err))?;
+    let name = ServerName::try_from("127.0.0.1").expect("server name");
+    let mut tls = tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .map_err(|err| error_chain(&err))?;
+    // A TLS 1.3 server rejects the client certificate after `connect` returns, and
+    // says so unprompted. Listen first: writing to a closed connection can replace
+    // the alert with a reset. Silence means that it is waiting for the request.
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(1), tls.read(&mut byte)).await {
+        Ok(Err(err)) => return Err(error_chain(&err)),
+        Ok(Ok(_)) => return Err("closed or answered before the request".to_owned()),
+        Err(_) => {}
+    }
+    tls.write_all(b"GET /checkpoint HTTP/1.1\r\nHost: 127.0.0.1:8701\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|err| error_chain(&err))?;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "timeout reading mirror submit response".to_owned())?;
+    if buf.starts_with(b"HTTP/1.") {
+        return Ok(());
+    }
+    match read {
+        Err(err) => Err(error_chain(&err)),
+        Ok(_) => Err(format!(
+            "no HTTP response: {:?}",
+            String::from_utf8_lossy(&buf)
+        )),
+    }
+}
+
+fn activity_args(pki: &Material) -> Vec<String> {
+    vec![
+        "--dir".to_owned(),
+        path_str(&pki.activity_dir).to_owned(),
+        "--private-state-dir".to_owned(),
+        path_str(&pki.activity_private_dir).to_owned(),
+        // Production-mode startup checks with explicit opt-ins, not --dev-mode.
+        "--allow-documentation-pen".to_owned(),
+        "--allow-software-signer-in-production".to_owned(),
+        "--log-operator-spki".to_owned(),
+        path_str(&pki.log_operator_spki_path).to_owned(),
+        "--mirror-seed".to_owned(),
+        path_str(&pki.mirror_seed).to_owned(),
+        "--ca-public".to_owned(),
+        path_str(&pki.ca_public).to_owned(),
+        "--listen".to_owned(),
+        "127.0.0.1:8701".to_owned(),
+        "--public-listen".to_owned(),
+        "127.0.0.1:8700".to_owned(),
+        "--submit-cert".to_owned(),
+        path_str(&pki.activity_submit_cert).to_owned(),
+        "--submit-key".to_owned(),
+        path_str(&pki.activity_submit_key).to_owned(),
+        "--submit-client-auth-root".to_owned(),
+        path_str(&pki.mirror_client_root).to_owned(),
+        "--public-cert".to_owned(),
+        path_str(&pki.activity_public_cert).to_owned(),
+        "--public-key".to_owned(),
+        path_str(&pki.activity_public_key).to_owned(),
+    ]
+}
+
+/// Base `arkavo-ca` arguments: production-mode listeners with RA -> CA mTLS
+/// and CA -> mirror mTLS on the dedicated mirror client-auth root.
+fn ca_args(pki: &Material, landmark_interval_secs: u64) -> Vec<String> {
+    vec![
+        "--log-dir".to_owned(),
+        pki.ca_log.display().to_string(),
+        "--sqlite".to_owned(),
+        pki.ca_sqlite.display().to_string(),
+        "--ca-cosigner".to_owned(),
+        pki.cosigner.display().to_string(),
+        "--mirror-spki".to_owned(),
+        pki.mirror_spki.display().to_string(),
+        "--ra-client-spki".to_owned(),
+        pki.cose_spki.display().to_string(),
+        "--bundle-signer".to_owned(),
+        pki.log_operator.display().to_string(),
+        "--restricted-listen".to_owned(),
+        "127.0.0.1:8445".to_owned(),
+        "--public-listen".to_owned(),
+        "127.0.0.1:8443".to_owned(),
+        "--restricted-cert".to_owned(),
+        pki.ca_restricted_cert.display().to_string(),
+        "--restricted-key".to_owned(),
+        pki.ca_restricted_key.display().to_string(),
+        "--public-cert".to_owned(),
+        pki.ca_public_cert.display().to_string(),
+        "--public-key".to_owned(),
+        pki.ca_public_key.display().to_string(),
+        "--client-auth-root".to_owned(),
+        pki.client_root.display().to_string(),
+        "--mirror-url".to_owned(),
+        "https://127.0.0.1:8701".to_owned(),
+        "--mirror-root".to_owned(),
+        pki.server_root.display().to_string(),
+        "--mirror-client-cert".to_owned(),
+        pki.ca_mirror_client_cert.display().to_string(),
+        "--mirror-client-key".to_owned(),
+        pki.ca_mirror_client_key.display().to_string(),
+        "--landmark-interval-secs".to_owned(),
+        landmark_interval_secs.to_string(),
+        "--allow-short-landmark-interval".to_owned(),
+    ]
+}
+
+/// The testbed binds fixed loopback ports (8443/8444/8445/8700/8701 and 80),
+/// so suites that start daemons run one at a time. An advisory file lock covers
+/// other test processes too (a second `cargo test`, or `cargo nextest`). It is
+/// released when the returned handle is dropped.
+fn stack_lock() -> std::fs::File {
+    let path = std::env::temp_dir().join("arkavo-mtc-testbed.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+    file.lock().expect("lock the testbed ports");
+    file
+}
+
 fn infra_mtls_client(
     server_root_pem: &str,
     client_cert: &Path,
@@ -630,9 +794,15 @@ struct Material {
     server_root_pem: String,
     client_root: PathBuf,
     client_root_pem: String,
-    activity_cert: PathBuf,
-    activity_key: PathBuf,
+    mirror_client_root: PathBuf,
+    activity_submit_cert: PathBuf,
+    activity_submit_key: PathBuf,
+    activity_public_cert: PathBuf,
+    activity_public_key: PathBuf,
+    ca_mirror_client_cert: PathBuf,
+    ca_mirror_client_key: PathBuf,
     activity_dir: PathBuf,
+    activity_private_dir: PathBuf,
     mirror_seed: PathBuf,
     mirror_spki: PathBuf,
     ca_public: PathBuf,
@@ -641,6 +811,7 @@ struct Material {
     cosigner: PathBuf,
     log_operator: PathBuf,
     log_operator_spki: Vec<u8>,
+    log_operator_spki_path: PathBuf,
     ca_restricted_cert: PathBuf,
     ca_restricted_key: PathBuf,
     ca_public_cert: PathBuf,
@@ -697,6 +868,26 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
         ],
     );
 
+    // Dedicated CA -> mirror mTLS root, distinct from the RA -> CA client-auth-root.
+    let mirror_pki = dir.join("mirror-pki");
+    std::fs::create_dir_all(&mirror_pki).expect("mkdir");
+    run_ctl(
+        ctl_bin,
+        &[
+            "init-internal-pki",
+            "--out-dir",
+            path_str(&mirror_pki),
+            "--validity-days",
+            "1",
+            "--server-cn",
+            "arkavo-testbed-mirror-unused-server-root",
+            "--client-cn",
+            "arkavo-testbed-mirror-client-auth-root",
+        ],
+    );
+    let mirror_client_root = mirror_pki.join("client-auth-root.pem");
+    let mirror_client_root_key = mirror_pki.join("client-auth-root.key");
+
     let server_root = pki.join("server-root.pem");
     let server_root_key = pki.join("server-root.key");
     let client_root = pki.join("client-auth-root.pem");
@@ -710,8 +901,12 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
     let ca_public_key_path = pki.join("ca-public.key");
     let ca_restricted_cert_path = pki.join("ca-restricted.pem");
     let ca_restricted_key_path = pki.join("ca-restricted.key");
-    let activity_cert_path = pki.join("activity.pem");
-    let activity_key_path = pki.join("activity.key");
+    let activity_submit_cert_path = pki.join("activity-submit.pem");
+    let activity_submit_key_path = pki.join("activity-submit.key");
+    let activity_public_cert_path = pki.join("activity-public.pem");
+    let activity_public_key_path = pki.join("activity-public.key");
+    let ca_mirror_client_cert_path = pki.join("ca-mirror-client.pem");
+    let ca_mirror_client_key_path = pki.join("ca-mirror-client.key");
     let ra_client_cert_path = pki.join("ra-client.pem");
     let ra_client_key_path = pki.join("ra-client.key");
 
@@ -728,9 +923,14 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
             &ca_restricted_key_path,
         ),
         (
-            "arkavo-testbed-activity",
-            &activity_cert_path,
-            &activity_key_path,
+            "arkavo-testbed-activity-submit",
+            &activity_submit_cert_path,
+            &activity_submit_key_path,
+        ),
+        (
+            "arkavo-testbed-activity-public",
+            &activity_public_cert_path,
+            &activity_public_key_path,
         ),
     ] {
         run_ctl(
@@ -773,6 +973,27 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
             path_str(&ra_client_cert_path),
             "--key-out",
             path_str(&ra_client_key_path),
+            "--validity-hours",
+            "2",
+        ],
+    );
+
+    run_ctl(
+        ctl_bin,
+        &[
+            "issue-service-cert",
+            "--ca-cert",
+            path_str(&mirror_client_root),
+            "--ca-key",
+            path_str(&mirror_client_root_key),
+            "--role",
+            "client",
+            "--cn",
+            "arkavo-testbed-ca-mirror-client",
+            "--cert-out",
+            path_str(&ca_mirror_client_cert_path),
+            "--key-out",
+            path_str(&ca_mirror_client_key_path),
             "--validity-hours",
             "2",
         ],
@@ -864,6 +1085,8 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
             path_str(&server_root),
             "--client-auth-root",
             path_str(&client_root),
+            "--mirror-client-auth-root",
+            path_str(&mirror_client_root),
             "--service-cert",
             path_str(&ra_cert_path),
             "--service-cert",
@@ -871,9 +1094,13 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
             "--service-cert",
             path_str(&ca_restricted_cert_path),
             "--service-cert",
-            path_str(&activity_cert_path),
+            path_str(&activity_submit_cert_path),
+            "--service-cert",
+            path_str(&activity_public_cert_path),
             "--service-cert",
             path_str(&ra_client_cert_path),
+            "--service-cert",
+            path_str(&ca_mirror_client_cert_path),
             "--service-key",
             path_str(&ra_key_path),
             "--service-key",
@@ -881,9 +1108,13 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
             "--service-key",
             path_str(&ca_restricted_key_path),
             "--service-key",
-            path_str(&activity_key_path),
+            path_str(&activity_submit_key_path),
+            "--service-key",
+            path_str(&activity_public_key_path),
             "--service-key",
             path_str(&ra_client_key_path),
+            "--service-key",
+            path_str(&ca_mirror_client_key_path),
         ],
     );
 
@@ -905,17 +1136,24 @@ fn bootstrap(ctl_bin: &Path, dir: &Path) -> Material {
         server_root_pem,
         client_root,
         client_root_pem,
-        activity_cert: activity_cert_path,
-        activity_key: activity_key_path,
+        mirror_client_root,
+        activity_submit_cert: activity_submit_cert_path,
+        activity_submit_key: activity_submit_key_path,
+        activity_public_cert: activity_public_cert_path,
+        activity_public_key: activity_public_key_path,
+        ca_mirror_client_cert: ca_mirror_client_cert_path,
+        ca_mirror_client_key: ca_mirror_client_key_path,
         activity_dir: activity.join("data"),
+        activity_private_dir: activity.join("private"),
         mirror_seed,
         mirror_spki,
-        ca_public: ca_public_raw,
+        ca_public: cosigner_spki_path,
         ca_log: ca_dir.join("log"),
         ca_sqlite: ca_dir.join("index.sqlite"),
         cosigner: cosigner_path,
         log_operator: log_operator_path,
         log_operator_spki,
+        log_operator_spki_path,
         ca_restricted_cert: ca_restricted_cert_path,
         ca_restricted_key: ca_restricted_key_path,
         ca_public_cert: ca_public_cert_path,
