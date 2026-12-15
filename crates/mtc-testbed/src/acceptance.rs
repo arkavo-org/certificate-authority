@@ -76,6 +76,28 @@ impl Drop for Proc {
     }
 }
 
+/// `SIGKILL`s running daemons together, and checks that each was alive until then
+/// and died of that signal rather than of an unrelated crash.
+fn crash(mut procs: Vec<(&str, Proc)>) {
+    use std::os::unix::process::ExitStatusExt as _;
+    for (name, proc) in &mut procs {
+        let status = proc.child.try_wait().expect("try_wait");
+        assert!(
+            status.is_none(),
+            "{name} exited before the kill: {status:?}"
+        );
+    }
+    for (name, proc) in &mut procs {
+        proc.child
+            .kill()
+            .unwrap_or_else(|err| panic!("kill {name}: {err}"));
+    }
+    for (name, proc) in &mut procs {
+        let status = proc.child.wait().expect("wait");
+        assert_eq!(status.signal(), Some(9), "{name} ended with {status}");
+    }
+}
+
 struct Logs {
     activity: Arc<Mutex<String>>,
     ca: Arc<Mutex<String>>,
@@ -83,7 +105,6 @@ struct Logs {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)]
 async fn mtc_example_test_enrollment() {
     let _stack = stack_lock();
     let _ = rustls_aws::default_provider().install_default();
@@ -130,7 +151,7 @@ async fn mtc_example_test_enrollment() {
     wait_tcp("127.0.0.1:8701", &mut activity, "activity", &logs.activity).await;
 
     let client_root_arg = path_str(&pki.client_root).to_owned();
-    let ca_args = ca_args(&pki);
+    let ca_args = ca_args(&pki, 2);
     assert_eq!(flag(&ca_args, "--client-auth-root"), client_root_arg);
     assert_eq!(
         std::fs::read_to_string(&pki.client_root).expect("client root"),
@@ -496,11 +517,27 @@ async fn verify_landmarks_and_p1_dcv(
     assert!(landmarks_doc.latest_landmark >= 1);
     assert!(landmarks_doc.entries[0].tree_size >= 3);
 
-    // Check activity-mtcd's /landmarks endpoint strictly conforms to mtc-tlog@v0.2.0.
-    let mirror_landmarks =
-        get_bytes(http, "https://127.0.0.1:8700/mtc/ca/32473.1001/1/landmarks").await;
-    let _ = mtc::LandmarkDocument::parse(&mirror_landmarks, verify_now.as_secs())
-        .expect("activity /landmarks conforms to mtc-tlog@v0.2.0");
+    // activity-mtcd must serve the landmarks the CA signed and uploaded, in strict
+    // mtc-tlog@v0.2.0 form. It starts with a valid empty document, and the CA only
+    // logs a failed upload, so parsing alone would not notice a broken upload.
+    let mut published = false;
+    for _ in 0..60 {
+        let mirror = get_bytes(http, "https://127.0.0.1:8700/mtc/ca/32473.1001/1/landmarks").await;
+        let doc = mtc::LandmarkDocument::parse(&mirror, verify_now.as_secs())
+            .expect("activity /landmarks conforms to mtc-tlog@v0.2.0");
+        if doc.latest_landmark >= 1
+            && mirror == get_bytes(http, "https://127.0.0.1:8443/trust/landmarks").await
+        {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        published,
+        "the mirror never served the CA's landmarks\n{}",
+        log_text(logs)
+    );
 
     // Verify landmark subtrees via PLANTS-09 §7.4 against live activity-mtcd checkpoint + tiles.
     let ca_checkpoint = get_bytes(
@@ -614,6 +651,15 @@ async fn submit_probe(config: Arc<ClientConfig>) -> Result<(), String> {
         .connect(name, tcp)
         .await
         .map_err(|err| error_chain(&err))?;
+    // A TLS 1.3 server rejects the client certificate after `connect` returns, and
+    // says so unprompted. Listen first: writing to a closed connection can replace
+    // the alert with a reset. Silence means that it is waiting for the request.
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(1), tls.read(&mut byte)).await {
+        Ok(Err(err)) => return Err(error_chain(&err)),
+        Ok(Ok(_)) => return Err("closed or answered before the request".to_owned()),
+        Err(_) => {}
+    }
     tls.write_all(b"GET /checkpoint HTTP/1.1\r\nHost: 127.0.0.1:8701\r\nConnection: close\r\n\r\n")
         .await
         .map_err(|err| error_chain(&err))?;
@@ -667,7 +713,7 @@ fn activity_args(pki: &Material) -> Vec<String> {
 
 /// Base `arkavo-ca` arguments: production-mode listeners with RA -> CA mTLS
 /// and CA -> mirror mTLS on the dedicated mirror client-auth root.
-fn ca_args(pki: &Material) -> Vec<String> {
+fn ca_args(pki: &Material, landmark_interval_secs: u64) -> Vec<String> {
     vec![
         "--log-dir".to_owned(),
         pki.ca_log.display().to_string(),
@@ -704,19 +750,25 @@ fn ca_args(pki: &Material) -> Vec<String> {
         "--mirror-client-key".to_owned(),
         pki.ca_mirror_client_key.display().to_string(),
         "--landmark-interval-secs".to_owned(),
-        "2".to_owned(),
+        landmark_interval_secs.to_string(),
         "--allow-short-landmark-interval".to_owned(),
     ]
 }
 
 /// The testbed binds fixed loopback ports (8443/8444/8445/8700/8701 and 80),
-/// so suites that start daemons run one at a time.
-static STACK_LOCK: Mutex<()> = Mutex::new(());
-
-fn stack_lock() -> std::sync::MutexGuard<'static, ()> {
-    STACK_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// so suites that start daemons run one at a time. An advisory file lock covers
+/// other test processes too (a second `cargo test`, or `cargo nextest`). It is
+/// released when the returned handle is dropped.
+fn stack_lock() -> std::fs::File {
+    let path = std::env::temp_dir().join("arkavo-mtc-testbed.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+    file.lock().expect("lock the testbed ports");
+    file
 }
 
 fn infra_mtls_client(

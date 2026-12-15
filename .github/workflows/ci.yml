@@ -20,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Nightly, manual and push runs on main must not replace each other while queued.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ra_ref }}-${{ inputs.activity_ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -75,6 +76,9 @@ jobs:
     name: Cross-repo acceptance and DR suites (mtc-testbed)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # For every step: the cache key and `cargo metadata` must use this toolchain too.
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,7 +110,7 @@ jobs:
       - name: Fetch dependencies (the testbed builds the daemons with cargo --offline)
         run: |
           for dir in certificate-authority registration-authority activity/mtc; do
-            (cd "${dir}" && cargo +1.100.1 fetch --locked)
+            (cd "${dir}" && cargo fetch --locked)
           done
       - name: Record the commits under test
         run: |
@@ -115,6 +119,4 @@ jobs:
           done
       - name: Acceptance, stale-snapshot and SIGKILL suites
         working-directory: certificate-authority
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.1
         run: cargo test -p mtc-testbed --locked -- --test-threads=1
