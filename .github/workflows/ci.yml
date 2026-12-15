@@ -4,7 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly: catches cross-repo drift (a sibling CLI or wire change) between CA PRs.
+    - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      ra_ref:
+        description: registration-authority ref for the cross-repo testbed
+        default: main
+      activity_ref:
+        description: activity ref for the cross-repo testbed
+        default: main
 
 permissions:
   contents: read
@@ -60,3 +70,51 @@ jobs:
       - run: cargo +1.100 install --locked cargo-audit cargo-deny
       - run: cargo audit
       - run: cargo deny check
+
+  testbed:
+    name: Cross-repo acceptance and DR suites (mtc-testbed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: certificate-authority
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: arkavo-org/registration-authority
+          ref: ${{ inputs.ra_ref || 'main' }}
+          path: registration-authority
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: arkavo-org/activity
+          ref: ${{ inputs.activity_ref || 'main' }}
+          path: activity
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: testbed-1.100.1
+          workspaces: |
+            certificate-authority -> target
+            certificate-authority -> target-e2e
+            registration-authority -> target
+            activity/mtc -> target
+      - name: Let the http-01 responder bind port 80 without root
+        run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+      - name: Fetch dependencies (the testbed builds the daemons with cargo --offline)
+        run: |
+          for dir in certificate-authority registration-authority activity/mtc; do
+            (cd "${dir}" && cargo +1.100.1 fetch --locked)
+          done
+      - name: Record the commits under test
+        run: |
+          for dir in certificate-authority registration-authority activity; do
+            echo "${dir} $(git -C "${dir}" rev-parse HEAD)" | tee -a "${GITHUB_STEP_SUMMARY}"
+          done
+      - name: Acceptance, stale-snapshot and SIGKILL suites
+        working-directory: certificate-authority
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: cargo test -p mtc-testbed --locked -- --test-threads=1
