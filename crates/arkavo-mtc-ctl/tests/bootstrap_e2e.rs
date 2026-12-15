@@ -673,7 +673,7 @@ private_namespace = true
     if !ca_exe.exists() {
         // Ensure arkavo-ca binary is built when running `cargo test -p arkavo-mtc-ctl` standalone.
         let status = Command::new("cargo")
-            .args(["build", "--offline", "--locked", "--bin", "arkavo-ca"])
+            .args(["build", "--offline", "--locked", "-p", "arkavo-ca"])
             .status()
             .expect("build arkavo-ca");
         assert!(status.success(), "building arkavo-ca failed");
@@ -993,6 +993,18 @@ mirror_client_key = "{mk}"
             .expect("str"),
     ]);
     assert!(!wrong_root.status.success());
+
+    // 3b. A serverAuth root is refused for its ExtendedKeyUsage, as the mirror would.
+    let server_root = run_ctl(&[
+        "verify-wiring",
+        "--ca-config",
+        good_cfg.to_str().expect("str"),
+        "--mirror-client-auth-root",
+        other_pki_dir.join("server-root.pem").to_str().expect("str"),
+    ]);
+    assert!(!server_root.status.success());
+    let stderr = String::from_utf8_lossy(&server_root.stderr);
+    assert!(stderr.contains("clientAuth without serverAuth"), "{stderr}");
 
     // 4. mirror_client_cert issued by RA->CA client_auth_root fails closed.
     let bad_issuer_cfg = write_cfg(
