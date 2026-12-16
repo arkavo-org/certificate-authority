@@ -26,6 +26,7 @@ const STARTUP_SELF_TEST_PREFIX: &[u8] = b"arkavo-ca-pkcs11-startup-self-test-v1\
 #[serde(deny_unknown_fields)]
 pub struct Pkcs11Config {
     /// Path to the PKCS#11 provider shared library (e.g., `/usr/lib/softhsm/libsofthsm2.so`).
+    /// The CA user must not be able to change it, its directory, or a symlink to it.
     pub module_path: PathBuf,
     /// Optional numeric slot ID (alternative to `token_label`).
     #[serde(default)]
@@ -380,6 +381,7 @@ mod cryptoki_driver {
     use super::{
         Pkcs11Config, Pkcs11Session, PrivateKeyAttributes, validate_private_key_attributes,
     };
+    use crate::fs_guard::check_hardened_library;
     use crate::signer::{SignerError, SignerRole};
 
     /// Shared initialized `Pkcs11` module contexts keyed by canonical module path
@@ -393,8 +395,11 @@ mod cryptoki_driver {
                 "PKCS#11 module_path must be an absolute path",
             ));
         }
-        let canonical = std::fs::canonicalize(module_path)
-            .map_err(|_| SignerError::Backend("PKCS#11 module_path not found"))?;
+        // The module runs inside this process and sees the PIN.
+        let canonical = check_hardened_library(module_path).map_err(|err| {
+            tracing::error!(path = %module_path.display(), error = %err.message(), "pkcs11.module_rejected");
+            SignerError::Backend(err.message())
+        })?;
         let registry = SHARED_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = registry
             .lock()
@@ -823,6 +828,23 @@ mod tests {
         };
         let err = Pkcs11Signer::open(SignerRole::CaCosigner, &cfg).expect_err("relative path");
         assert!(matches!(err, SignerError::Backend(_)));
+    }
+
+    #[cfg(all(unix, feature = "pkcs11"))]
+    #[test]
+    fn pkcs11_refuses_a_module_that_others_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let module = dir.path().join("libhsm.so");
+        std::fs::write(&module, b"not a library").expect("write");
+        std::fs::set_permissions(&module, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        let err = cryptoki_driver::shared_pkcs11_context(&module).expect_err("writable module");
+        // Refused by the permission check, before anything tries to load it.
+        assert!(
+            matches!(err, SignerError::Backend(reason) if reason.contains("must not be")),
+            "unexpected error: {err}"
+        );
     }
 
     #[cfg(feature = "pkcs11")]

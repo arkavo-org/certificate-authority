@@ -25,8 +25,9 @@ use signed_note::{
 use tlog_checkpoint::CheckpointText;
 use tlog_core::Subtree;
 use tlog_core::{
-    Hash, HashReader, TlogError, node_hash, record_hash, stored_hash_index, stored_hashes,
-    subtree_hash, subtree_inclusion_proof, tree_hash,
+    EMPTY_HASH, Hash, HashReader, TlogError, consistency_proof, node_hash, record_hash,
+    stored_hash_index, stored_hashes, subtree_hash, subtree_inclusion_proof, tree_hash,
+    tree_hash_indexes, verify_consistency_proof,
 };
 use tlog_cosignature::subtree_v1::{
     SubtreeV1NoteVerifier, build_cosigned_message, checkpoint_cosignature,
@@ -365,6 +366,91 @@ impl HashReader for SimulatedTailHashes<'_> {
     }
 }
 
+/// The hashes needed to extend the last signed tree, kept in memory.
+///
+/// Tile files can change while the CA runs, so nothing the CA signs is hashed
+/// from them. This starts from hashes that reproduce the last signed root and
+/// grows only by entries the CA appended itself.
+struct SignedTail {
+    signed_size: u64,
+    signed_root: Hash,
+    hashes: HashMap<u64, Hash>,
+}
+
+impl HashReader for SignedTail {
+    fn read_hashes(&self, indexes: &[u64]) -> Result<Vec<Hash>, TlogError> {
+        indexes
+            .iter()
+            .map(|index| {
+                self.hashes
+                    .get(index)
+                    .copied()
+                    .ok_or(TlogError::IndexesNotInTree)
+            })
+            .collect()
+    }
+}
+
+impl SignedTail {
+    /// Reads the signed tree's hashes once from `reader` and requires them to
+    /// reproduce `signed_root`.
+    fn load<R: HashReader>(
+        signed_size: u64,
+        signed_root: Hash,
+        reader: &R,
+    ) -> Result<Self, LogError> {
+        let mut tail = Self {
+            signed_size,
+            signed_root,
+            hashes: HashMap::new(),
+        };
+        if signed_size > 0 {
+            let indexes = tree_hash_indexes(signed_size).map_err(|_| LogError::Diverged)?;
+            let hashes = reader
+                .read_hashes(&indexes)
+                .map_err(|_| LogError::Diverged)?;
+            tail.hashes = indexes.into_iter().zip(hashes).collect();
+        }
+        if tree_hash(signed_size, &tail).map_err(|_| LogError::Diverged)? != signed_root {
+            return Err(LogError::Diverged);
+        }
+        Ok(tail)
+    }
+
+    /// The hashes that appending `bytes` at `index` completes.
+    fn plan(&self, index: u64, bytes: &[u8]) -> Result<Vec<Hash>, LogError> {
+        stored_hashes(index, bytes, self).map_err(|_| LogError::Diverged)
+    }
+
+    fn extend(&mut self, index: u64, fresh: Vec<Hash>) {
+        self.hashes
+            .extend((stored_hash_index(0, index)..).zip(fresh));
+    }
+
+    /// Root of the first `size` entries, proven to extend the last signed tree.
+    fn extended_root(&self, size: u64) -> Result<Hash, LogError> {
+        let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
+        let proof =
+            consistency_proof(size, self.signed_size, self).map_err(|_| LogError::Diverged)?;
+        verify_consistency_proof(&proof, size, root, self.signed_size, self.signed_root)
+            .map_err(|_| LogError::Diverged)?;
+        Ok(root)
+    }
+
+    /// Makes `(size, root)` the signed tree and drops hashes it no longer needs.
+    fn rebase(&mut self, size: u64, root: Hash) -> Result<(), LogError> {
+        *self = Self::load(size, root, self)?;
+        Ok(())
+    }
+}
+
+/// Hashes for the next checkpoint, taken from [`SignedTail`] only.
+struct VerifiedExtension {
+    root: Hash,
+    left: Hash,
+    right: Hash,
+}
+
 /// The CA's authoritative issuance log.
 #[must_use]
 pub struct IssuanceLog {
@@ -373,6 +459,7 @@ pub struct IssuanceLog {
     identity: CaIdentity,
     public: MlDsaPublicKey,
     size: u64,
+    tail: SignedTail,
     entry_cache: BTreeMap<u64, Vec<u8>>,
     interval_index: Vec<IntervalMeta>,
     recent_intervals: VecDeque<Interval>,
@@ -487,12 +574,14 @@ impl IssuanceLog {
         let loaded = load_checkpoint(&dir, signer.public_key(), &identity, size)?;
         let landmarks = load_landmarks(&dir, size)?;
         let pending_landmark = load_landmark_intent(&dir, &landmarks, size)?;
+        let tail = load_signed_tail(&dir, size, &loaded)?;
         Ok(Self {
             dir,
             _lock: lock,
             identity,
             public: signer.public_key().clone(),
             size,
+            tail,
             entry_cache: BTreeMap::new(),
             interval_index: loaded.interval_index,
             recent_intervals: loaded.recent_intervals,
@@ -962,8 +1051,10 @@ impl IssuanceLog {
         for entry in &decoded_entries {
             self.append(entry)?;
         }
-        let rebuilt_root = tree_hash(mirror_size, self).map_err(|_| LogError::Diverged)?;
-        if rebuilt_root != mirror_root {
+        let (left, right) = Subtree::split_interval(self.checkpoint_size(), mirror_size)
+            .map_err(|_| LogError::Diverged)?;
+        let next = self.verified_extension(&left, &right)?;
+        if next.root != mirror_root {
             self.poison();
             return Err(LogError::RollbackDetected(
                 "rebuilt local tail root does not match verified mirror checkpoint",
@@ -994,10 +1085,8 @@ impl IssuanceLog {
                     }
                 }
             }
-            let (left, right) =
-                Subtree::split_interval(lo, mirror_size).map_err(|_| LogError::Diverged)?;
-            let left_signed = self.sign_half(signer, &left)?;
-            let right_signed = self.sign_half(signer, &right)?;
+            let left_signed = self.sign_half(signer, &left, next.left)?;
+            let right_signed = self.sign_half(signer, &right, next.right)?;
             let interval = Interval {
                 lo,
                 hi: mirror_size,
@@ -1022,6 +1111,7 @@ impl IssuanceLog {
             self.cache_interval(interval);
             self.note = mirror_ca_note.to_vec();
             self.timestamp = Some(note_ts);
+            self.rebase_tail(mirror_size, mirror_root)?;
         }
         Ok(())
     }
@@ -1123,7 +1213,7 @@ impl IssuanceLog {
         let index = self.size;
         let serial =
             pack_serial(self.identity.log_number(), index).map_err(|_| LogError::Serial)?;
-        let fresh = self.plan_hashes(index, &bytes)?;
+        let fresh = self.tail.plan(index, &bytes)?;
         self.write_bundle(index, &bytes)?;
         let written_tiles = self.write_hash_tiles(index, &fresh)?;
         let new_size = index.checked_add(1).ok_or(LogError::Serial)?;
@@ -1137,6 +1227,7 @@ impl IssuanceLog {
             return Err(err.into());
         }
         self.size = new_size;
+        self.tail.extend(index, fresh);
         self.cache_entry(index, bytes);
         self.prune_superseded_partials(index, &written_tiles);
         Ok(Appended { index, serial })
@@ -1182,12 +1273,24 @@ impl IssuanceLog {
             return Err(LogError::Timestamp);
         }
         let (left, right) = Subtree::split_interval(lo, size).map_err(|_| LogError::Diverged)?;
-        let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
+        let next = self.verified_extension(&left, &right)?;
+        let root = next.root;
         // Durably advance the external fenced high-water mark BEFORE emitting any
         // CA subtree or checkpoint signature; fail closed if fencing or CAS fails.
         if let Some(hwm) = self.hwm.as_ref() {
             let mut guard = hwm.lock().map_err(|()| LogError::Diverged)?;
             if guard.poisoned {
+                drop(guard);
+                self.poisoned = true;
+                return Err(LogError::Diverged);
+            }
+            // The mark can be ahead of the last checkpoint after a crash; the new
+            // tree must extend it too.
+            if guard.current.size > 0
+                && !tree_hash(guard.current.size, &self.tail)
+                    .is_ok_and(|hash| hash.0 == guard.current.root)
+            {
+                guard.poisoned = true;
                 drop(guard);
                 self.poisoned = true;
                 return Err(LogError::Diverged);
@@ -1225,14 +1328,8 @@ impl IssuanceLog {
                                 && fresh.landmark_tree_size == current_hwm.landmark_tree_size
                                 && fresh.bundle_sequence >= current_hwm.bundle_sequence
                                 && (fresh.size == 0
-                                    || tree_hash(
-                                        fresh.size,
-                                        &DiskHashes {
-                                            dir: &self.dir,
-                                            size: self.size,
-                                        },
-                                    )
-                                    .is_ok_and(|h| h.0 == fresh.root)) =>
+                                    || tree_hash(fresh.size, &self.tail)
+                                        .is_ok_and(|h| h.0 == fresh.root)) =>
                         {
                             match store.advance(&fresh, size, root.0) {
                                 Ok(updated) => *current_hwm = updated,
@@ -1267,8 +1364,8 @@ impl IssuanceLog {
                 }
             }
         }
-        let left_signed = self.sign_half(signer, &left)?;
-        let right_signed = self.sign_half(signer, &right)?;
+        let left_signed = self.sign_half(signer, &left, next.left)?;
+        let right_signed = self.sign_half(signer, &right, next.right)?;
         let note = sign_checkpoint_note(signer, &self.identity, timestamp, size, root)?;
         let interval = Interval {
             lo,
@@ -1295,6 +1392,7 @@ impl IssuanceLog {
         self.cache_interval(interval);
         self.note = note;
         self.timestamp = Some(timestamp);
+        self.rebase_tail(size, root)?;
         self.checkpoint_view(timestamp, lo, size, root, left_signed, right_signed)
     }
 
@@ -1675,12 +1773,22 @@ impl IssuanceLog {
         Ok(max_na)
     }
 
-    fn batch_not_before_window(&self, lo: u64, hi: u64) -> Result<(u64, Option<u64>), LogError> {
+    /// `notBefore` limits of the unsigned entries `lo..hi`, which must still be
+    /// the entries that were appended.
+    fn batch_not_before_window(
+        &mut self,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(u64, Option<u64>), LogError> {
         const MAX_CHECKPOINT_DELAY_SECS: u64 = 86_400;
         let mut floor = 0u64;
         let mut ceiling: Option<u64> = None;
         for index in lo..hi {
             let raw = self.entry(index)?;
+            if self.tail.hashes.get(&stored_hash_index(0, index)) != Some(&record_hash(&raw)) {
+                self.poison();
+                return Err(LogError::Diverged);
+            }
             let entry = MtcLogEntry::decode(&raw).map_err(|_| LogError::Diverged)?;
             if let mtc::MtcLogEntryBody::Tbs(tbs) = entry.body {
                 let nb = tbs.validity.not_before.to_unix_duration().as_secs();
@@ -1700,8 +1808,40 @@ impl IssuanceLog {
         Ok(())
     }
 
-    fn plan_hashes(&self, index: u64, bytes: &[u8]) -> Result<Vec<Hash>, LogError> {
-        stored_hashes(index, bytes, self).map_err(|_| LogError::Diverged)
+    /// Hashes the next checkpoint may sign, or an error if the tree does not
+    /// extend the last signed one or the tiles on disk disagree with it.
+    ///
+    /// A disagreement stops the log: it must be reopened, which checks every
+    /// stored entry and tile.
+    fn verified_extension(
+        &mut self,
+        left: &Subtree,
+        right: &Subtree,
+    ) -> Result<VerifiedExtension, LogError> {
+        let next = VerifiedExtension {
+            root: self.tail.extended_root(self.size)?,
+            left: subtree_hash(left, &self.tail).map_err(|_| LogError::Diverged)?,
+            right: subtree_hash(right, &self.tail).map_err(|_| LogError::Diverged)?,
+        };
+        // Relying parties and the mirror read the tiles, so they must describe
+        // the tree that is about to be signed.
+        let stored = VerifiedExtension {
+            root: tree_hash(self.size, self).map_err(|_| LogError::Diverged)?,
+            left: subtree_hash(left, self).map_err(|_| LogError::Diverged)?,
+            right: subtree_hash(right, self).map_err(|_| LogError::Diverged)?,
+        };
+        if (stored.root, stored.left, stored.right) != (next.root, next.left, next.right) {
+            tracing::error!(size = self.size, "log.tiles_changed");
+            self.poison();
+            return Err(LogError::Diverged);
+        }
+        Ok(next)
+    }
+
+    fn rebase_tail(&mut self, size: u64, root: Hash) -> Result<(), LogError> {
+        self.tail.rebase(size, root).inspect_err(|_| {
+            self.poisoned = true;
+        })
     }
 
     fn write_bundle(&self, index: u64, bytes: &[u8]) -> Result<(), LogError> {
@@ -1790,11 +1930,11 @@ impl IssuanceLog {
         &self,
         signer: &dyn Signer,
         subtree: &Subtree,
+        hash: Hash,
     ) -> Result<Option<SignedSubtree>, LogError> {
         if subtree.lo() == subtree.hi() {
             return Ok(None);
         }
-        let hash = subtree_hash(subtree, self).map_err(|_| LogError::Diverged)?;
         let signature = sign_subtree(signer, &self.identity, subtree.lo(), subtree.hi(), &hash)?;
         Ok(Some(SignedSubtree {
             start: subtree.lo(),
@@ -1804,9 +1944,13 @@ impl IssuanceLog {
         }))
     }
 
-    fn stored_checkpoint(&self, size: u64) -> Result<Checkpoint, LogError> {
+    fn stored_checkpoint(&mut self, size: u64) -> Result<Checkpoint, LogError> {
         let timestamp = self.timestamp.ok_or(LogError::Refused)?;
         let root = tree_hash(size, self).map_err(|_| LogError::Diverged)?;
+        if (size, root) != (self.tail.signed_size, self.tail.signed_root) {
+            self.poison();
+            return Err(LogError::Diverged);
+        }
         let last_meta = self
             .interval_index
             .last()
@@ -1832,7 +1976,7 @@ impl IssuanceLog {
     }
 
     fn checkpoint_view(
-        &self,
+        &mut self,
         timestamp: u64,
         lo: u64,
         size: u64,
@@ -1849,7 +1993,16 @@ impl IssuanceLog {
         }
         let mut inclusions = Vec::new();
         for index in lo..size {
-            inclusions.push(self.inclusion(index)?);
+            let inclusion = self.inclusion(index)?;
+            // `inclusion` reads tiles again, so match it to what was signed.
+            if !subtrees.iter().any(|half| {
+                (half.start, half.end, half.hash)
+                    == (inclusion.start, inclusion.end, inclusion.hash)
+            }) {
+                self.poison();
+                return Err(LogError::Diverged);
+            }
+            inclusions.push(inclusion);
         }
         Ok(Checkpoint {
             timestamp,
@@ -2120,10 +2273,38 @@ fn full_tile_root(data: &[u8]) -> Result<Hash, LogError> {
 
 struct LoadedCheckpoint {
     note: Vec<u8>,
+    size: u64,
+    root: Hash,
     timestamp: Option<u64>,
     interval_index: Vec<IntervalMeta>,
     recent_intervals: VecDeque<Interval>,
     coverage_len: u64,
+}
+
+/// Rebuilds [`SignedTail`] when a log is opened: the signed tree must match the
+/// verified checkpoint, and entries after it are hashed from the entry bundles.
+fn load_signed_tail(
+    dir: &Path,
+    size: u64,
+    loaded: &LoadedCheckpoint,
+) -> Result<SignedTail, LogError> {
+    let mut tail = SignedTail::load(loaded.size, loaded.root, &DiskHashes { dir, size })?;
+    let full = u64::from(TlogTile::FULL_WIDTH);
+    let mut index = loaded.size;
+    while index < size {
+        let tile_index = index / full;
+        let base = tile_index * full;
+        let width = u32::try_from((size - base).min(full)).map_err(|_| LogError::Diverged)?;
+        let data = read_exact(&dir.join(tiles::bundle_path(tile_index, width)))?;
+        let parsed = tiles::decode_bundle_exact(&data, width).map_err(|_| LogError::Diverged)?;
+        let skip = usize::try_from(index - base).map_err(|_| LogError::Diverged)?;
+        for bytes in &parsed[skip..] {
+            let fresh = tail.plan(index, bytes)?;
+            tail.extend(index, fresh);
+            index += 1;
+        }
+    }
+    Ok(tail)
 }
 
 fn legacy_coverage_path(dir: &Path, size: u64) -> PathBuf {
@@ -2182,6 +2363,8 @@ fn load_checkpoint(
         {
             return Ok(LoadedCheckpoint {
                 note: Vec::new(),
+                size: 0,
+                root: EMPTY_HASH,
                 timestamp: None,
                 interval_index: Vec::new(),
                 recent_intervals: VecDeque::new(),
@@ -2217,6 +2400,8 @@ fn load_checkpoint(
     verify_recent_interval_sigs(public, identity, &reader, &recent_intervals)?;
     Ok(LoadedCheckpoint {
         note,
+        size: checkpoint_size,
+        root,
         timestamp: Some(timestamp),
         interval_index,
         recent_intervals,
@@ -3113,5 +3298,208 @@ mod tests {
             lock_dir(dir.path()).expect("WriterLock::drop must unlock before close even if dup'd");
         assert!(matches!(lock_dir(dir.path()), Err(LogError::Locked)));
         drop(relocked);
+    }
+
+    /// Signs like the CA cosigner, keeps every message, and can change the last
+    /// hash in a tile just before its first signature.
+    struct RecordingSigner {
+        inner: SoftwareSigner,
+        messages: std::sync::Mutex<Vec<Vec<u8>>>,
+        change_on_first_sign: std::sync::Mutex<Option<PathBuf>>,
+    }
+
+    impl RecordingSigner {
+        fn at(dir: &Path) -> Self {
+            Self {
+                inner: signer_at(dir),
+                messages: std::sync::Mutex::new(Vec::new()),
+                change_on_first_sign: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn take_messages(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut *self.messages.lock().expect("messages"))
+        }
+    }
+
+    impl Signer for RecordingSigner {
+        fn role(&self) -> SignerRole {
+            self.inner.role()
+        }
+        fn public_key(&self) -> &MlDsaPublicKey {
+            self.inner.public_key()
+        }
+        fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, crate::SignerError> {
+            if let Some(path) = self.change_on_first_sign.lock().expect("change").take() {
+                let last = fs::metadata(&path).expect("tile").len() - 1;
+                flip_byte(&path, usize::try_from(last).expect("offset"));
+            }
+            self.messages.lock().expect("messages").push(msg.to_vec());
+            self.inner.sign(msg)
+        }
+    }
+
+    fn flip_byte(path: &Path, at: usize) {
+        let mut bytes = fs::read(path).expect("read tile");
+        bytes[at] ^= 0xff;
+        fs::write(path, &bytes).expect("change tile");
+    }
+
+    fn level_tile(log_dir: &Path, level: u8, index: u64, width: u32) -> PathBuf {
+        log_dir.join(TlogTile::new(level, index, width, None).path())
+    }
+
+    /// Signs at `signed` entries, appends up to `total`, changes `tile`, and
+    /// expects the next checkpoint to sign nothing and advance nothing.
+    fn assert_changed_tile_is_never_signed(signed: u64, total: u64, level: u8, width: u32) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = RecordingSigner::at(dir.path());
+        let log_dir = dir.path().join("log");
+        let store: Arc<dyn HighWaterMarkStore> = Arc::new(
+            crate::hwm::FileHighWaterMarkStore::new(dir.path().join("hwm.json")).expect("hwm"),
+        );
+        let mut log = IssuanceLog::open_with_identity_and_hwm(
+            &log_dir,
+            &signer,
+            CaIdentity::documentation_default(),
+            Some(Arc::clone(&store)),
+        )
+        .expect("open");
+        for _ in 0..signed {
+            log.append(&entry()).expect("signed entry");
+        }
+        log.checkpoint_at(&signer, 1_700_000_000)
+            .expect("first checkpoint");
+        for _ in signed..total {
+            log.append(&entry()).expect("new entry");
+        }
+        signer.take_messages();
+        let note = fs::read(log_dir.join(CHECKPOINT_FILE)).expect("note");
+        let mark = log.high_water_mark().expect("mark");
+        flip_byte(&level_tile(&log_dir, level, 0, width), 0);
+
+        let result = log.checkpoint_at(&signer, 1_700_000_001);
+        assert!(
+            matches!(result, Err(LogError::Diverged)),
+            "signed={signed} total={total} level={level}: {result:?}"
+        );
+        assert!(signer.take_messages().is_empty(), "nothing may be signed");
+        assert!(log.is_poisoned(), "the log must stop");
+        assert_eq!(fs::read(log_dir.join(CHECKPOINT_FILE)).expect("note"), note);
+        let stored = store
+            .read(log.log_origin(), log.log_number())
+            .expect("read")
+            .expect("record");
+        assert_eq!((stored.size, stored.root), (mark.size, mark.root));
+        assert!(matches!(log.append(&entry()), Err(LogError::Diverged)));
+    }
+
+    #[test]
+    fn checkpoint_refuses_a_signed_entry_hash_changed_while_running() {
+        assert_changed_tile_is_never_signed(3, 4, 0, 4);
+    }
+
+    #[test]
+    fn checkpoint_refuses_a_new_entry_hash_changed_while_running() {
+        // The level-0 tile holds only entry 0, which no checkpoint covers yet.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = RecordingSigner::at(dir.path());
+        let log_dir = dir.path().join("log");
+        let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+        log.append(&entry()).expect("append");
+        flip_byte(&level_tile(&log_dir, 0, 0, 1), 0);
+        assert!(matches!(
+            log.checkpoint_at(&signer, 1_700_000_000),
+            Err(LogError::Diverged)
+        ));
+        assert!(signer.take_messages().is_empty());
+        assert!(log.is_poisoned());
+        assert!(!log_dir.join(CHECKPOINT_FILE).exists());
+    }
+
+    #[test]
+    fn checkpoint_refuses_an_upper_level_hash_changed_while_running() {
+        assert_changed_tile_is_never_signed(256, 258, 1, 1);
+    }
+
+    #[test]
+    fn checkpoint_refuses_a_new_entry_changed_while_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = RecordingSigner::at(dir.path());
+        let log_dir = dir.path().join("log");
+        let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+        log.append(&entry()).expect("append");
+        // Entries are read back from disk once they leave the cache.
+        log.entry_cache.clear();
+        let bundle = log_dir.join(tiles::bundle_path(0, 1));
+        let last = fs::metadata(&bundle).expect("bundle").len() - 1;
+        flip_byte(&bundle, usize::try_from(last).expect("offset"));
+        assert!(matches!(
+            log.checkpoint_at(&signer, 1_700_000_000),
+            Err(LogError::Diverged)
+        ));
+        assert!(signer.take_messages().is_empty());
+        assert!(log.is_poisoned());
+    }
+
+    #[test]
+    fn tile_changed_during_signing_never_reaches_a_signature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = RecordingSigner::at(dir.path());
+        // Same entries, key and timestamps, with nothing changed on disk.
+        let twin_dir = dir.path().join("twin");
+        let mut twin = IssuanceLog::open(&twin_dir, &signer).expect("open twin");
+        let log_dir = dir.path().join("log");
+        let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+        for at in [1_700_000_000, 1_700_000_001] {
+            for _ in 0..3 {
+                twin.append(&entry()).expect("append twin");
+                log.append(&entry()).expect("append");
+            }
+            signer.take_messages();
+            twin.checkpoint_at(&signer, at).expect("twin checkpoint");
+            let expected = signer.take_messages();
+            if at == 1_700_000_001 {
+                *signer.change_on_first_sign.lock().expect("change") =
+                    Some(level_tile(&log_dir, 0, 0, 6));
+                assert!(matches!(
+                    log.checkpoint_at(&signer, at),
+                    Err(LogError::Diverged)
+                ));
+                assert!(log.is_poisoned(), "the log must stop");
+            } else {
+                log.checkpoint_at(&signer, at).expect("clean checkpoint");
+            }
+            assert_eq!(signer.take_messages(), expected);
+        }
+    }
+
+    #[test]
+    fn reopened_log_with_unsigned_entries_signs_the_same_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = signer_at(dir.path());
+        for (signed, total) in [(0, 1), (5, 7), (250, 258)] {
+            let log_dir = dir.path().join(format!("log-{signed}-{total}"));
+            let mut log = IssuanceLog::open(&log_dir, &signer).expect("open");
+            for _ in 0..signed {
+                log.append(&entry()).expect("append");
+            }
+            if signed > 0 {
+                log.checkpoint_at(&signer, 1_700_000_000).expect("first");
+            }
+            for _ in signed..total {
+                log.append(&entry()).expect("append");
+            }
+            drop(log);
+            let mut log = IssuanceLog::open(&log_dir, &signer).expect("reopen");
+            log.append(&entry()).expect("append after reopen");
+            let cp = log.checkpoint_at(&signer, 1_700_000_001).expect("second");
+            let root = tree_hash(total + 1, &log).expect("disk root");
+            assert_eq!((cp.size, cp.hash), (total + 1, root));
+            for half in &cp.subtrees {
+                let subtree = Subtree::new(half.start, half.end).expect("subtree");
+                assert_eq!(half.hash, subtree_hash(&subtree, &log).expect("half"));
+            }
+        }
     }
 }

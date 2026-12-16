@@ -2,16 +2,16 @@
 //! optional loopback/admin HTTP (`/healthz`, `/readyz`, `/metrics`) via `--admin-listen`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arkavo_ca::caa::{CaaResolver, DnsCaaResolver};
 use arkavo_ca::config::{CaFileConfig, ConfigError, RaClientFileConfig};
 use arkavo_ca::http::{
-    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
+    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, ConnectionLimits, MAX_ADMIN_CONNECTIONS,
     MAX_RESTRICTED_CONNECTIONS, RaClientRegistration, admin_router, public_router,
-    restricted_router, serve_http_until, serve_tls_until_with_drain,
+    restricted_router, serve_http_until, serve_tls_until_with_drain, serve_tls_with_limits,
 };
 use arkavo_ca::hwm::{
     CommandHighWaterMarkStore, FileHighWaterMarkStore, HighWaterMarkStore, HwmCommandConfig,
@@ -23,13 +23,13 @@ use arkavo_ca::identity::{
 };
 use arkavo_ca::mirror::{MirrorClient, MirrorError, MirrorStartupCheck};
 use arkavo_ca::policy::{
-    namespace_bypasses_caa, namespace_is_test, validate_issuer_domain,
+    namespace_bypasses_caa, namespace_is_test, require_production_hwm, validate_issuer_domain,
     validate_namespace_suffix_with_private,
 };
 use arkavo_ca::signer::{
     KmsEnvelopeConfig, SignerBackend, SignerConfig, open_signer, require_distinct_spkis,
 };
-use arkavo_ca::{AwsKmsConfig, DynamoDbHwmConfig, DynamoDbHwmStore};
+use arkavo_ca::{AwsKmsConfig, DynamoDbHwmConfig, DynamoDbHwmStore, check_hardened_file};
 use arkavo_ca::{IssueError, SignerError, SignerRole, ValidationMethod};
 use arkavo_ca_api::keys::pem_decode;
 use arkavo_ca_api::pqtls::{self, TlsError};
@@ -104,6 +104,10 @@ struct Args {
     /// Explicit opt-in required to run with `SignerBackend::Software` outside `.test`.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     allow_software_signer_in_production: Option<bool>,
+    /// UNSAFE: run outside `.test` without an external high-water mark. A log directory
+    /// restored from an older copy is then not detected at startup.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    allow_missing_hwm_in_production: Option<bool>,
 
     /// CA cosigner backend (`software` | `pkcs11` | `kms-envelope`).
     #[arg(long)]
@@ -266,6 +270,7 @@ struct ResolvedConfig {
     issues_outside_test: bool,
     allow_documentation_pen: bool,
     allow_software_signer_in_production: bool,
+    allow_missing_hwm_in_production: bool,
     allow_hwm_bootstrap: bool,
     recover_tail_from_mirror: bool,
     ca_signer: SignerConfig,
@@ -300,6 +305,30 @@ struct ResolvedConfig {
     hwm_command: Option<HwmCommandConfig>,
     hwm_dynamodb: Option<DynamoDbHwmConfig>,
     caa: Option<(String, Vec<SocketAddr>)>,
+}
+
+impl ResolvedConfig {
+    /// The files in use that [`CaFileConfig::trust_files`] describes, wherever they were set.
+    fn trust_files(&self) -> Vec<(&'static str, &Path)> {
+        let ra_clients = self.ra_clients.iter().map(|ra| &ra.spki_path);
+        ra_clients
+            .map(|path| ("RA client SPKI", path))
+            .chain([
+                ("client_auth_root", &self.client_auth_root),
+                ("mirror_spki", &self.mirror_spki),
+            ])
+            .chain(
+                [
+                    ("mirror_root", &self.mirror_root),
+                    ("mirror_monitor_root", &self.mirror_monitor_root),
+                    ("trust_publish_root", &self.trust_publish_root),
+                ]
+                .into_iter()
+                .filter_map(|(name, path)| Some((name, path.as_ref()?))),
+            )
+            .map(|(name, path)| (name, path.as_path()))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,6 +416,10 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
     let allow_software_signer_in_production = args
         .allow_software_signer_in_production
         .or(file.allow_software_signer_in_production)
+        .unwrap_or(false);
+    let allow_missing_hwm_in_production = args
+        .allow_missing_hwm_in_production
+        .or(file.allow_missing_hwm_in_production)
         .unwrap_or(false);
     let allow_hwm_bootstrap = args.allow_hwm_bootstrap;
     let recover_tail_from_mirror = args.recover_tail_from_mirror;
@@ -595,6 +628,12 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
             "cannot configure more than one of hwm_file, [hwm_command], and [hwm_dynamodb]",
         ));
     }
+    require_production_hwm(
+        issues_outside_test,
+        hwm_count > 0,
+        allow_missing_hwm_in_production,
+    )
+    .map_err(StartupError::Message)?;
     if let Some(ref path) = hwm_file {
         let store = FileHighWaterMarkStore::new(path)?;
         store.ensure_outside_dir(&log_dir)?;
@@ -686,6 +725,7 @@ fn resolve_config(args: &Args, file: &CaFileConfig) -> Result<ResolvedConfig, St
         issues_outside_test,
         allow_documentation_pen,
         allow_software_signer_in_production,
+        allow_missing_hwm_in_production,
         allow_hwm_bootstrap,
         recover_tail_from_mirror,
         ca_signer,
@@ -985,6 +1025,27 @@ async fn main() -> Result<(), StartupError> {
         None => CaFileConfig::default(),
     };
     let cfg = resolve_config(&args, &file_cfg)?;
+    // `load` judges the file by its own contents; the namespace can also come from
+    // the command line.
+    if cfg.issues_outside_test
+        && let Some(path) = &args.config
+        && let Err(err) = check_hardened_file(path, false)
+    {
+        tracing::error!(path = %path.display(), error = %err.message(), "config_file.rejected");
+        return Err(StartupError::Message(
+            "outside .test, the CA user must not be able to change the config file or its directory",
+        ));
+    }
+    if cfg.issues_outside_test {
+        for (setting, path) in cfg.trust_files() {
+            if let Err(err) = check_hardened_file(path, false) {
+                tracing::error!(setting, path = %path.display(), error = %err.message(), "trust_file.rejected");
+                return Err(StartupError::Message(
+                    "outside .test, the CA user must not be able to change the RA client keys, the mirror key, or the root certificates the CA trusts, or any directory above them",
+                ));
+            }
+        }
+    }
 
     let caa = match cfg.caa {
         Some((issuer_domain, servers)) => {
@@ -1277,6 +1338,11 @@ async fn main() -> Result<(), StartupError> {
         _ => None,
     };
 
+    if cfg.issues_outside_test && hwm_store.is_none() {
+        tracing::warn!(
+            "UNSAFE: --allow-missing-hwm-in-production is set and no external high-water mark is configured; a log directory restored from an older copy will not be detected at startup"
+        );
+    }
     if cfg.allow_hwm_bootstrap {
         tracing::warn!(
             "--allow-hwm-bootstrap is enabled; use ONLY for one-time migration onto a brand-new external HWM store and remove it before steady-state operation"
@@ -1289,6 +1355,7 @@ async fn main() -> Result<(), StartupError> {
         identity: cfg.identity.clone(),
         allow_documentation_pen: cfg.allow_documentation_pen,
         allow_software_signer_in_production: cfg.allow_software_signer_in_production,
+        allow_missing_hwm_in_production: cfg.allow_missing_hwm_in_production,
         signer,
         mirror,
         clients: client_registrations,
@@ -1549,11 +1616,11 @@ async fn main() -> Result<(), StartupError> {
                     .and_then(|runtime| {
                         runtime.block_on(async move {
                             let listener = tokio::net::TcpListener::bind(public_listen).await?;
-                            serve_tls_until_with_drain(
+                            serve_tls_with_limits(
                                 listener,
                                 public_tls,
                                 public_router(public_state),
-                                MAX_PUBLIC_CONNECTIONS,
+                                ConnectionLimits::PUBLIC,
                                 drain_timeout,
                                 wait_shutdown(&mut public_shutdown),
                             )
@@ -1981,6 +2048,37 @@ mod tests {
             )
             .is_err()
         );
+        // Outside .test, a missing external high-water mark fails closed.
+        let outside_test = [
+            "--ca-trust-anchor-id",
+            "54321.1001",
+            "--mirror-trust-anchor-id",
+            "54321.1002",
+            "--log-prefix",
+            "https://ca.arkavo.net/mtc/ca/54321.1001",
+            "--allow-software-signer-in-production",
+            "--ra-namespace-suffix",
+            "arkavo.net",
+            "--caa-issuer-domain",
+            "ca.arkavo.net",
+        ];
+        let error = resolve_config(&parse(&outside_test), &CaFileConfig::default())
+            .err()
+            .expect("a missing high-water mark must be refused");
+        assert!(error.to_string().contains("high-water mark"), "{error}");
+        let error = resolve_config(
+            &parse(
+                &[
+                    &outside_test[..],
+                    &["--allow-missing-hwm-in-production=false"],
+                ]
+                .concat(),
+            ),
+            &CaFileConfig::from_toml_str("allow_missing_hwm_in_production = true").expect("toml"),
+        )
+        .err()
+        .expect("the command line overrides the file");
+        assert!(error.to_string().contains("high-water mark"), "{error}");
         // With non-32473 PEN, explicit --log-prefix, CAA issuer, and software-signer opt-in, succeeds.
         let cfg = resolve_config(
             &parse(&[
@@ -1993,6 +2091,7 @@ mod tests {
                 "--log-prefix",
                 "https://ca.arkavo.net/mtc/ca/54321.1001",
                 "--allow-software-signer-in-production",
+                "--allow-missing-hwm-in-production",
                 "--ra-namespace-suffix",
                 "arkavo.net",
                 "--caa-issuer-domain",
@@ -2020,6 +2119,7 @@ mod tests {
                 &parse(&[
                     "--allow-documentation-pen",
                     "--allow-software-signer-in-production",
+                    "--allow-missing-hwm-in-production",
                     "--log-prefix",
                     "https://ca.arkavo.net/mtc/ca/32473.1001",
                     "--ra-namespace-suffix",
@@ -2068,6 +2168,7 @@ mod tests {
                 "https://ca.corp.internal/mtc/ca/54321.1001",
                 "--allow-private-namespace",
                 "--allow-software-signer-in-production",
+                "--allow-missing-hwm-in-production",
                 "--ra-namespace-suffix",
                 ".corp.internal",
             ]),
@@ -2160,6 +2261,7 @@ client_auth_root = "/etc/ca/client-root.pem"
 log_prefix = "https://ca.arkavo.net/mtc/ca/32473.1001"
 allow_documentation_pen = true
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 caa_issuer_domain = "ca.arkavo.net"
 
 [[ra_clients]]

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use arkavo_ca::FileGuardPolicy;
 use arkavo_ca::config::CaFileConfig;
 use arkavo_ca::signer::{
     DEFAULT_PBKDF2_ITERATIONS, SignerBackend, SignerRole, require_distinct_spkis,
@@ -671,6 +672,10 @@ pub struct VerifyWiringArgs {
     pub service_certs: Vec<PathBuf>,
     /// Service TLS private key PEMs (`0600`, ML-DSA).
     pub service_keys: Vec<PathBuf>,
+    /// Namespace suffixes given to `arkavo-ca` as `--ra-namespace-suffix`. One outside
+    /// `.test` applies the CA's checks on the files it trusts, as a config file that
+    /// names such a namespace does.
+    pub ra_namespace_suffixes: Vec<String>,
 }
 
 /// Performs offline preflight verification that all configured identities across
@@ -682,14 +687,66 @@ pub struct VerifyWiringArgs {
 /// Fails closed on any key reuse, wrong ML-DSA parameter set, missing/invalid
 /// certificate, or overly permissive private key file.
 pub fn verify_wiring(args: &VerifyWiringArgs) -> Result<VerifyWiringReport, CtlError> {
+    verify_wiring_with(args, false)
+}
+
+/// [`verify_wiring`] for tests that can't create a config file owned by another user.
+#[doc(hidden)]
+pub fn verify_wiring_allowing_self_owned_for_tests(
+    args: &VerifyWiringArgs,
+) -> Result<VerifyWiringReport, CtlError> {
+    verify_wiring_with(args, true)
+}
+
+fn verify_wiring_with(
+    args: &VerifyWiringArgs,
+    allow_self_owned: bool,
+) -> Result<VerifyWiringReport, CtlError> {
     let mut entries: Vec<(String, MlDsaPublicKey, PathBuf)> = Vec::new();
     let mut kms_pins: Vec<(String, String, String, String)> = Vec::new();
 
+    let outside_test_by_flag = args
+        .ra_namespace_suffixes
+        .iter()
+        .any(|suffix| !arkavo_ca::policy::namespace_is_test(suffix));
+    let mut outside_test = outside_test_by_flag;
     let mut ca_mirror_client_cert_path: Option<PathBuf> = None;
     if let Some(cfg_path) = &args.ca_config {
-        let cfg = CaFileConfig::load(cfg_path)?;
+        let cfg = if allow_self_owned {
+            CaFileConfig::load_allowing_self_owned_for_tests(cfg_path)?
+        } else {
+            CaFileConfig::load(cfg_path)?
+        };
+        cfg.require_production_hwm()
+            .map_err(|message| CtlError::Validation(message.to_owned()))?;
+        if cfg.issues_outside_test() {
+            check_trust_files(&cfg, allow_self_owned)?;
+        }
         ca_mirror_client_cert_path.clone_from(&cfg.mirror_client_cert);
         collect_from_ca_config(&cfg, &mut entries, &mut kms_pins)?;
+        if outside_test_by_flag && !cfg.issues_outside_test() {
+            // `load` judged the file by its own contents, which don't name this namespace.
+            check_trust_file("--ca-config", cfg_path, allow_self_owned)?;
+            check_trust_files(&cfg, allow_self_owned)?;
+        }
+        outside_test |= cfg.issues_outside_test();
+    }
+
+    if outside_test {
+        // The files `arkavo-ca` trusts when they are given as flags instead of settings.
+        let ra_clients = args.ra_client_spkis.iter().map(|p| ("--ra-client-spki", p));
+        let roots = [
+            ("--client-auth-root", &args.client_auth_root),
+            ("--mirror-spki", &args.mirror_spki),
+            // The CA gets this root as `--mirror-root`.
+            ("--server-root", &args.server_root),
+        ];
+        let roots = roots
+            .into_iter()
+            .filter_map(|(flag, p)| Some((flag, p.as_ref()?)));
+        for (flag, path) in ra_clients.chain(roots) {
+            check_trust_file(flag, path, allow_self_owned)?;
+        }
     }
 
     if let Some(p) = &args.ca_cosigner {
@@ -904,6 +961,41 @@ fn validate_aws_kms_pin(section: &str, pin: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
+/// Applies the check that `arkavo-ca` makes on its trusted keys and roots outside `.test`.
+fn check_trust_files(cfg: &CaFileConfig, allow_self_owned: bool) -> Result<(), CtlError> {
+    for (setting, path) in cfg.trust_files() {
+        check_trust_file(setting, path, allow_self_owned)?;
+    }
+    Ok(())
+}
+
+/// The same check on one file, named by its setting or flag.
+fn check_trust_file(setting: &str, path: &Path, allow_self_owned: bool) -> Result<(), CtlError> {
+    let policy = FileGuardPolicy {
+        require_executable: false,
+        allow_self_owned,
+    };
+    arkavo_ca::check_hardened_file_with_policy(path, policy).map_err(|err| {
+        CtlError::Validation(format!("{setting} ({}): {}", path.display(), err.message()))
+    })
+}
+
+fn check_pkcs11_module(section: &str, module: &Path) -> Result<(), CtlError> {
+    if !module.is_absolute() {
+        return Err(CtlError::Validation(format!(
+            "{section}.module_path must be an absolute path"
+        )));
+    }
+    arkavo_ca::check_hardened_library(module).map_err(|err| {
+        CtlError::Validation(format!(
+            "{section}.module_path {}: {}",
+            module.display(),
+            err.message()
+        ))
+    })?;
+    Ok(())
+}
+
 fn collect_from_ca_config(
     cfg: &CaFileConfig,
     entries: &mut Vec<(String, MlDsaPublicKey, PathBuf)>,
@@ -964,6 +1056,7 @@ fn collect_from_ca_config(
         }
         SignerBackend::Pkcs11 => {
             if let Some(p11) = &cfg.ca_cosigner_pkcs11 {
+                check_pkcs11_module("ca_cosigner_pkcs11", &p11.module_path)?;
                 if let Some(pin_file) = &p11.pin_file {
                     check_private_permissions(pin_file)?;
                 }
@@ -1037,6 +1130,7 @@ fn collect_from_ca_config(
         }
         SignerBackend::Pkcs11 => {
             if let Some(p11) = &cfg.bundle_signer_pkcs11 {
+                check_pkcs11_module("bundle_signer_pkcs11", &p11.module_path)?;
                 if let Some(pin_file) = &p11.pin_file {
                     check_private_permissions(pin_file)?;
                 }
@@ -1762,7 +1856,147 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn verify_wiring_rejects_pkcs11_modules_and_configs_that_others_can_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let module = dir.path().join("libhsm.so");
+        fs::write(&module, b"not a library").expect("write module");
+        chmod(&module, 0o666);
+        let cfg = dir.path().join("ca.toml");
+        for section in ["ca_cosigner_pkcs11", "bundle_signer_pkcs11"] {
+            for (path, reason) in [
+                (module.to_str().expect("path"), "must not be"),
+                ("libhsm.so", "must be an absolute path"),
+            ] {
+                let _ = fs::remove_file(&cfg);
+                fs::write(
+                    &cfg,
+                    format!("[{section}]\nmodule_path = \"{path}\"\nkey_label = \"key\"\n"),
+                )
+                .expect("write config");
+                chmod(&cfg, 0o440);
+                let args = VerifyWiringArgs {
+                    ca_config: Some(cfg.clone()),
+                    ..VerifyWiringArgs::default()
+                };
+                let err = verify_wiring_allowing_self_owned_for_tests(&args)
+                    .expect_err("unsafe module")
+                    .to_string();
+                assert!(
+                    err.contains(&format!("{section}.module_path")) && err.contains(reason),
+                    "{err}"
+                );
+            }
+        }
+
+        // The config file itself is checked first, with the same rule as the CA.
+        chmod(dir.path(), 0o770);
+        let err = verify_wiring(&VerifyWiringArgs {
+            ca_config: Some(cfg),
+            ..VerifyWiringArgs::default()
+        })
+        .expect_err("unsafe config")
+        .to_string();
+        assert!(err.contains("unsafe config file permissions"), "{err}");
+    }
+
+    #[test]
+    fn verify_wiring_rejects_trust_files_that_others_can_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chmod = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let key = MlDsaKey::generate(MlDsaLevel::L87).expect("key");
+        let spki = dir.path().join("ra.spki.pem");
+        let pem = pem_encode("PUBLIC KEY", &key.public_key().spki_der());
+        fs::write(&spki, pem).expect("write spki");
+        let cfg = dir.path().join("ca.toml");
+        let verify = |suffix: &str| {
+            let _ = fs::remove_file(&cfg);
+            let spki = spki.display();
+            let text = format!(
+                "hwm_file = \"/hwm/ca.json\"\n[[ra_clients]]\nspki = \"{spki}\"\nnamespace_suffixes = [\"{suffix}\"]\nprivate_namespace = true\n"
+            );
+            fs::write(&cfg, text).expect("write config");
+            chmod(&cfg, 0o440);
+            verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+                ca_config: Some(cfg.clone()),
+                ..VerifyWiringArgs::default()
+            })
+        };
+        chmod(&spki, 0o444);
+        verify(".corp.internal").expect("protected key");
+        chmod(&spki, 0o664);
+        let err = verify(".corp.internal")
+            .expect_err("unsafe key")
+            .to_string();
+        assert!(
+            err.contains("ra_clients.spki") && err.contains("must not be group"),
+            "{err}"
+        );
+        verify(".corp.test").expect(".test is exempt");
+
+        // The CA can also take its namespace and its trusted files from the command line.
+        let outside = || vec![".corp.internal".to_owned()];
+        let err = verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+            ca_config: Some(cfg.clone()),
+            ra_namespace_suffixes: outside(),
+            ..VerifyWiringArgs::default()
+        })
+        .expect_err("namespace from the command line")
+        .to_string();
+        assert!(err.contains("ra_clients.spki"), "{err}");
+
+        chmod(&spki, 0o444);
+        let flag_key = MlDsaKey::generate(MlDsaLevel::L87).expect("key");
+        let flag_spki = dir.path().join("flag.spki.pem");
+        let pem = pem_encode("PUBLIC KEY", &flag_key.public_key().spki_der());
+        fs::write(&flag_spki, pem).expect("write spki");
+        let with_flag = |suffixes: Vec<String>| {
+            verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+                ra_client_spkis: vec![flag_spki.clone()],
+                ra_namespace_suffixes: suffixes,
+                ..VerifyWiringArgs::default()
+            })
+        };
+        chmod(&flag_spki, 0o664);
+        let err = with_flag(outside()).expect_err("unsafe key").to_string();
+        assert!(
+            err.contains("--ra-client-spki") && err.contains("must not be group"),
+            "{err}"
+        );
+        with_flag(vec![".corp.test".to_owned()]).expect(".test is exempt");
+        with_flag(Vec::new()).expect("no namespace named");
+        chmod(&flag_spki, 0o444);
+        with_flag(outside()).expect("protected key");
+
+        // `--server-root` is the root the CA gets as `--mirror-root`.
+        let root = dir.path().join("server-root.pem");
+        fs::write(&root, "not read before the check").expect("write root");
+        chmod(&root, 0o664);
+        let err = verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+            server_root: Some(root),
+            ra_namespace_suffixes: outside(),
+            ..VerifyWiringArgs::default()
+        })
+        .expect_err("unsafe root")
+        .to_string();
+        assert!(
+            err.contains("--server-root") && err.contains("must not be group"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn verify_wiring_rejects_duplicate_aws_kms_pins_and_mirror_collision() {
+        let verify = |config: PathBuf| {
+            verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+                ca_config: Some(config),
+                ..VerifyWiringArgs::default()
+            })
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let mirror_key = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror");
         let mirror_spki_path = dir.path().join("mirror.pub.pem");
@@ -1802,22 +2036,7 @@ pinned_spki_sha256 = "{distinct_pin_b}"
         )
         .expect("write ok");
         fs::set_permissions(&ok_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
-        let report = verify_wiring(&VerifyWiringArgs {
-            ca_config: Some(ok_cfg),
-            ca_cosigner: None,
-            ca_cosigner_spki: None,
-            log_operator: None,
-            log_operator_spki: None,
-            mirror_spki: None,
-            mirror_cosigner: None,
-            ra_client_spkis: Vec::new(),
-            server_root: None,
-            client_auth_root: None,
-            mirror_client_auth_root: None,
-            service_certs: Vec::new(),
-            service_keys: Vec::new(),
-        })
-        .expect("distinct aws-kms wiring must pass");
+        let report = verify(ok_cfg).expect("distinct aws-kms wiring must pass");
         assert!(report.ok);
         assert_eq!(report.identities.len(), 3);
 
@@ -1846,24 +2065,8 @@ pinned_spki_sha256 = "{distinct_pin_a}"
         )
         .expect("write dup");
         fs::set_permissions(&dup_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
-        assert!(
-            verify_wiring(&VerifyWiringArgs {
-                ca_config: Some(dup_cfg),
-                ca_cosigner: None,
-                ca_cosigner_spki: None,
-                log_operator: None,
-                log_operator_spki: None,
-                mirror_spki: None,
-                mirror_cosigner: None,
-                ra_client_spkis: Vec::new(),
-                server_root: None,
-                client_auth_root: None,
-                mirror_client_auth_root: None,
-                service_certs: Vec::new(),
-                service_keys: Vec::new(),
-            })
-            .is_err()
-        );
+        let err = verify(dup_cfg).expect_err("shared key").to_string();
+        assert!(err.contains("duplicate SPKI"), "{err}");
 
         // 3. Collision between ca-cosigner aws-kms pin and mirror_spki -> REFUSED
         let col_cfg = dir.path().join("col.toml");
@@ -1886,24 +2089,8 @@ pinned_spki_sha256 = "{mirror_pin}"
         )
         .expect("write col");
         fs::set_permissions(&col_cfg, fs::Permissions::from_mode(0o440)).expect("chmod");
-        assert!(
-            verify_wiring(&VerifyWiringArgs {
-                ca_config: Some(col_cfg),
-                ca_cosigner: None,
-                ca_cosigner_spki: None,
-                log_operator: None,
-                log_operator_spki: None,
-                mirror_spki: None,
-                mirror_cosigner: None,
-                ra_client_spkis: Vec::new(),
-                server_root: None,
-                client_auth_root: None,
-                mirror_client_auth_root: None,
-                service_certs: Vec::new(),
-                service_keys: Vec::new(),
-            })
-            .is_err()
-        );
+        let err = verify(col_cfg).expect_err("shared key").to_string();
+        assert!(err.contains("duplicate SPKI"), "{err}");
     }
     #[test]
     fn mirror_client_auth_root_eku_matches_the_mirror_rule() {
