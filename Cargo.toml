@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -21,11 +21,11 @@ tlog_cosignature = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v
 tlog_witness = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
 tlog_mirror = { git = "https://github.com/arkavo-org/azul", tag = "arkavo-v0.4.0-1", version = "0.4.0" }
 
-mtc = { path = "crates/mtc", version = "0.1.4" }
-mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.4" }
-arkavo-aws = { path = "crates/arkavo-aws", version = "0.1.4" }
-arkavo-ca-api = { path = "crates/ca-api", version = "0.1.4" }
-arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.4" }
+mtc = { path = "crates/mtc", version = "0.1.5" }
+mtc-rustls = { path = "crates/mtc-rustls", version = "0.1.5" }
+arkavo-aws = { path = "crates/arkavo-aws", version = "0.1.5" }
+arkavo-ca-api = { path = "crates/ca-api", version = "0.1.5" }
+arkavo-ca = { path = "crates/arkavo-ca", version = "0.1.5" }
 
 aws-lc-rs = "1.19"
 axum = { version = "0.8", default-features = false }
