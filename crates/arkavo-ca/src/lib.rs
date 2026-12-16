@@ -19,13 +19,14 @@ mod signer_pkcs11;
 pub use config::{CaFileConfig, ConfigError, RaClientFileConfig};
 pub use fs_guard::{
     FileGuardError, FileGuardPolicy, check_hardened_file, check_hardened_file_with_policy,
-    check_parent_directory,
+    check_hardened_library, check_parent_directory,
 };
 pub use http::{
-    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, MAX_ADMIN_CONNECTIONS, MAX_PUBLIC_CONNECTIONS,
-    MAX_RESTRICTED_CONNECTIONS, PublicTrustArtifacts, RaClientRegistration, admin_router,
-    public_router, restricted_router, serve_http_until, serve_tls, serve_tls_until,
-    serve_tls_until_with_drain,
+    CaHttp, CaHttpConfig, CaHttpError, CaaConfig, ConnectionLimits, MAX_ADMIN_CONNECTIONS,
+    MAX_PUBLIC_CONNECTIONS, MAX_PUBLIC_CONNECTIONS_PER_ADDRESS,
+    MAX_PUBLIC_CONNECTIONS_PER_ADDRESS_WHEN_BUSY, MAX_RESTRICTED_CONNECTIONS, PublicTrustArtifacts,
+    RaClientRegistration, admin_router, public_router, restricted_router, serve_http_until,
+    serve_tls, serve_tls_until, serve_tls_until_with_drain, serve_tls_with_limits,
 };
 pub use hwm::{
     CommandHighWaterMarkStore, DEFAULT_HWM_COMMAND_TIMEOUT, FileHighWaterMarkStore, HighWaterMark,
@@ -49,8 +50,8 @@ pub use log::{
 };
 pub use policy::{
     Client, IssuanceRecord, IssueError, Issuer, LandmarkState, LoggedIssuance, ValidationMethod,
-    namespace_bypasses_caa, namespace_is_private, namespace_is_test, validate_issuer_domain,
-    validate_namespace_suffix, validate_namespace_suffix_with_private,
+    namespace_bypasses_caa, namespace_is_private, namespace_is_test, require_production_hwm,
+    validate_issuer_domain, validate_namespace_suffix, validate_namespace_suffix_with_private,
 };
 pub use signer::{
     AwsKmsConfig, AwsKmsSigner, CommandKmsUnwrapper, EnvelopeSealedSigner, FileKekUnwrapper,

@@ -59,6 +59,10 @@ pub enum EnvelopeError {
     /// The `jti` was already used.
     #[error("replayed request")]
     Replay,
+    /// The request is new, but the replay guard can't remember it now. The same
+    /// request may be sent again later.
+    #[error("replay guard is full")]
+    ReplayCapacity,
     /// Signing failed.
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -208,8 +212,23 @@ impl ReplayGuard {
     /// Records `(kid, jti)`; returns `false` if it was already present or the
     /// guard is full/poisoned (fail closed).
     pub fn check_and_insert(&self, kid: &str, jti: &str, exp: u64, now: u64) -> bool {
+        self.try_insert(kid, jti, exp, now).is_ok()
+    }
+
+    /// Records `(kid, jti)` and says why it could not.
+    ///
+    /// # Errors
+    /// Returns [`EnvelopeError::Replay`] if the pair was already present, and
+    /// [`EnvelopeError::ReplayCapacity`] if the guard is full or poisoned.
+    pub fn try_insert(
+        &self,
+        kid: &str,
+        jti: &str,
+        exp: u64,
+        now: u64,
+    ) -> Result<(), EnvelopeError> {
         let Ok(mut state) = self.state.lock() else {
-            return false; // poisoned: fail closed
+            return Err(EnvelopeError::ReplayCapacity); // poisoned: fail closed
         };
         state.max_now = state.max_now.max(now);
         let cutoff = state.max_now;
@@ -231,17 +250,17 @@ impl ReplayGuard {
         }
         let key = (kid.to_string(), jti.to_string());
         if state.seen.contains_key(&key) {
-            return false;
+            return Err(EnvelopeError::Replay);
         }
         let kid_count = state.per_kid.get(kid).copied().unwrap_or(0);
         if kid_count >= self.max_entries_per_kid || state.seen.len() >= self.max_entries {
-            return false;
+            return Err(EnvelopeError::ReplayCapacity);
         }
         let retain_until = exp.saturating_add(self.grace_secs);
         state.seen.insert(key.clone(), retain_until);
         *state.per_kid.entry(kid.to_string()).or_insert(0) += 1;
         state.expiry.push(Reverse((retain_until, key)));
-        true
+        Ok(())
     }
 }
 
@@ -427,9 +446,7 @@ pub fn verify_request(
     {
         return Err(EnvelopeError::Rejected("jti"));
     }
-    if !guard.check_and_insert(&kid, &claims.jti, claims.exp, now) {
-        return Err(EnvelopeError::Replay);
-    }
+    guard.try_insert(&kid, &claims.jti, claims.exp, now)?;
     let d = digest::digest(&digest::SHA256, bytes);
     let mut request_sha256 = [0u8; 32];
     request_sha256.copy_from_slice(d.as_ref());
@@ -641,6 +658,34 @@ mod tests {
         assert!(!guard.check_and_insert("k", "jti-3", 1060, 1000));
         // After grace window expires (1060 + 60 = 1120), entries evict at 1121.
         assert!(guard.check_and_insert("k", "jti-3", 1181, 1121));
+    }
+
+    #[test]
+    fn full_replay_guard_is_not_reported_as_a_replay() -> Result<(), EnvelopeError> {
+        let (key, policy, _) = setup()?;
+        let pk = key.public_key().clone();
+        let kid = pk.key_id();
+        let lookup = |k: &str| (k == kid).then(|| pk.clone());
+        let body = StatusRequest {
+            issuance_id: "x".into(),
+        };
+        let op = Operation::IssueStatus;
+        let first = sign_request(&key, "ra-1", AUD, op, &body, 1000)?;
+        let second = sign_request(&key, "ra-1", AUD, op, &body, 1000)?;
+        let guard = ReplayGuard::with_limits(1, 60);
+        verify_request(&first, lookup, &policy, &guard, op, 1000)?;
+        assert!(matches!(
+            verify_request(&second, lookup, &policy, &guard, op, 1000),
+            Err(EnvelopeError::ReplayCapacity)
+        ));
+        assert!(matches!(
+            verify_request(&first, lookup, &policy, &guard, op, 1000),
+            Err(EnvelopeError::Replay)
+        ));
+        // The refused request was not recorded, so it works once there is room.
+        let roomy = ReplayGuard::with_limits(2, 60);
+        verify_request(&second, lookup, &policy, &roomy, op, 1000)?;
+        Ok(())
     }
 
     #[test]

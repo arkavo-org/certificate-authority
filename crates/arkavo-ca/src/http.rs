@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,7 +49,7 @@ use crate::mirror::{
     MirrorClient, MirrorStartupCheck, parse_https_base_url, sign_landmarks_document,
 };
 use crate::policy::{
-    RECOVERED_CLIENT_KID, caa_lookup_names, validate_issuer_domain,
+    RECOVERED_CLIENT_KID, caa_lookup_names, require_production_hwm, validate_issuer_domain,
     validate_namespace_suffix_with_private,
 };
 use crate::{
@@ -66,6 +67,11 @@ pub const MAX_RESTRICTED_CONNECTIONS: usize = 64;
 pub const MAX_PUBLIC_CONNECTIONS: usize = 128;
 /// Maximum concurrent plain-HTTP connections on the optional admin listener.
 pub const MAX_ADMIN_CONNECTIONS: usize = 32;
+/// Maximum concurrent connections from one source address on the public listener.
+pub const MAX_PUBLIC_CONNECTIONS_PER_ADDRESS: usize = 16;
+/// Replaces [`MAX_PUBLIC_CONNECTIONS_PER_ADDRESS`] while at least half of
+/// [`MAX_PUBLIC_CONNECTIONS`] are open, so a few addresses cannot hold every slot.
+pub const MAX_PUBLIC_CONNECTIONS_PER_ADDRESS_WHEN_BUSY: usize = 2;
 
 const DEFAULT_BUNDLE_LIFETIME_SECS: u64 = 7 * 86_400;
 const BUNDLE_RENEW_BEFORE_SECS: u64 = 86_400;
@@ -78,6 +84,10 @@ const PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a connection may stay open, however active it is.
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
+/// Time a request in progress gets to finish once its connection is too old.
+const CONNECTION_CLOSE_GRACE: Duration = Duration::from_secs(15);
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
@@ -91,6 +101,8 @@ const REPLAY: &str = "urn:arkavo:ca:error:replay";
 const MALFORMED: &str = "urn:arkavo:ca:error:malformed";
 const NOT_FOUND: &str = "urn:arkavo:ca:error:not-found";
 const OVERLOADED: &str = "urn:arkavo:ca:error:overloaded";
+/// Seconds a client should wait when the replay guard is full.
+const REPLAY_CAPACITY_RETRY_AFTER: &str = "5";
 const TIMEOUT: &str = "urn:arkavo:ca:error:timeout";
 const INTERNAL: &str = "urn:arkavo:ca:error:internal";
 const CACHE_CONTROL_PUBLIC: &str = "public, max-age=300";
@@ -160,6 +172,8 @@ pub struct CaHttpConfig {
     pub allow_documentation_pen: bool,
     /// Explicit opt-in required to run with [`SignerBackend::Software`] outside `.test`.
     pub allow_software_signer_in_production: bool,
+    /// Unsafe opt-in to run outside `.test` without [`Self::hwm_store`].
+    pub allow_missing_hwm_in_production: bool,
     /// CA cosigner. Signs log checkpoints and covering subtrees.
     pub signer: Arc<dyn Signer>,
     /// Mirror cosigner public key. Not wrapped in [`Signer`].
@@ -248,6 +262,8 @@ struct Inner {
     issuer: Arc<Mutex<Issuer>>,
     publish_lock: Mutex<()>,
     landmarks_cache: RwLock<LandmarksCache>,
+    /// Held while a request signs a changed landmark document.
+    landmarks_signing: Arc<Mutex<()>>,
     metrics: CaMetrics,
     signer: Arc<dyn Signer>,
     log_operator: Option<Arc<dyn Signer>>,
@@ -411,6 +427,13 @@ impl CaHttp {
             ));
         }
 
+        require_production_hwm(
+            issues_outside_test,
+            config.hwm_store.is_some(),
+            config.allow_missing_hwm_in_production,
+        )
+        .map_err(CaHttpError::Config)?;
+
         let log_prefix = match config.log_prefix_url.as_deref() {
             Some(url) => validate_log_prefix(url)?,
             None => {
@@ -513,6 +536,7 @@ impl CaHttp {
                     history: initial_landmarks,
                     signed: None,
                 }),
+                landmarks_signing: Arc::new(Mutex::new(())),
                 metrics: CaMetrics::new(),
                 signer: config.signer,
                 log_operator: config.bundle_signer,
@@ -829,6 +853,47 @@ impl CaHttp {
         }
     }
 
+    /// The landmark document as of now, and its signed form if that is cached.
+    fn cached_landmarks_cose(&self) -> Result<(String, Option<Vec<u8>>), CaHttpError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| CaHttpError::Config("system clock"))?
+            .as_secs();
+        let cache = self
+            .inner
+            .landmarks_cache
+            .read()
+            .map_err(|_| CaHttpError::Config("landmarks cache poisoned"))?;
+        let encoded = encode_cached_landmarks(&cache.history, now)
+            .ok_or(CaHttpError::Config("landmarks encode"))?;
+        let signed = cache
+            .signed
+            .as_ref()
+            .filter(|(text, _)| text == &encoded)
+            .map(|(_, cose)| cose.clone());
+        Ok((encoded, signed))
+    }
+
+    /// Returns the signed landmark document, signing it if an earlier caller has
+    /// not. Callers hold `landmarks_signing`.
+    fn sign_landmarks_cose(&self) -> Result<Vec<u8>, CaHttpError> {
+        let (encoded, signed) = self.cached_landmarks_cose()?;
+        if let Some(cose) = signed {
+            return Ok(cose);
+        }
+        let operator = self
+            .inner
+            .log_operator
+            .as_deref()
+            .ok_or(CaHttpError::Config("log operator signer"))?;
+        let cose = sign_landmarks_document(operator, self.inner.identity.log_origin(), &encoded)
+            .map_err(|_| CaHttpError::Config("landmarks sign"))?;
+        if let Ok(mut cache) = self.inner.landmarks_cache.write() {
+            cache.signed = Some((encoded, cose.clone()));
+        }
+        Ok(cose)
+    }
+
     async fn current_bundle(&self) -> Result<Arc<TrustBundle>, CaHttpError> {
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -1019,6 +1084,85 @@ impl CaHttp {
     }
 }
 
+/// Connection limits of one TLS listener.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionLimits {
+    max: usize,
+    per_address: usize,
+    /// Replaces `per_address` while at least half of `max` connections are open.
+    per_address_when_busy: usize,
+    lifetime: Duration,
+}
+
+impl ConnectionLimits {
+    /// Limits of the public trust listener.
+    pub const PUBLIC: Self = Self {
+        max: MAX_PUBLIC_CONNECTIONS,
+        per_address: MAX_PUBLIC_CONNECTIONS_PER_ADDRESS,
+        per_address_when_busy: MAX_PUBLIC_CONNECTIONS_PER_ADDRESS_WHEN_BUSY,
+        lifetime: MAX_CONNECTION_LIFETIME,
+    };
+
+    /// `max` connections in total, with no limit per address.
+    #[must_use]
+    pub const fn total(max: usize) -> Self {
+        Self {
+            max,
+            per_address: max,
+            per_address_when_busy: max,
+            lifetime: MAX_CONNECTION_LIFETIME,
+        }
+    }
+}
+
+/// Open connections per source address.
+#[derive(Clone, Default)]
+struct AddressCounts(Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>);
+
+/// Counts one open connection until dropped.
+struct AddressSlot {
+    counts: AddressCounts,
+    address: IpAddr,
+}
+
+impl AddressCounts {
+    fn try_open(&self, address: IpAddr, max: usize) -> Option<AddressSlot> {
+        let address = address_key(address);
+        let mut counts = self.0.lock().ok()?;
+        let open = counts.get(&address).copied().unwrap_or(0);
+        if open >= max {
+            return None;
+        }
+        counts.insert(address, open + 1);
+        Some(AddressSlot {
+            counts: self.clone(),
+            address,
+        })
+    }
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.0.lock()
+            && let Some(open) = counts.get_mut(&self.address)
+        {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
+}
+
+/// One IPv4 address, or one IPv6 /64, because an ordinary IPv6 network can use
+/// any address in its /64.
+fn address_key(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 /// Serves `router` over PQ-TLS on `listener` with a hard concurrent-connection
 /// cap, TLS handshake timeout, and HTTP/1.1-only header/buffer limits.
 ///
@@ -1088,8 +1232,37 @@ pub async fn serve_tls_until_with_drain<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_tls_with_limits(
+        listener,
+        tls,
+        router,
+        ConnectionLimits::total(max_connections),
+        drain_timeout,
+        shutdown,
+    )
+    .await
+}
+
+/// Same as [`serve_tls_until_with_drain`], with limits per source address.
+///
+/// # Errors
+///
+/// Returns an I/O error only if `listener.accept` fails with a fatal
+/// listener-invalidating error.
+pub async fn serve_tls_with_limits<F>(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    router: Router,
+    limits: ConnectionLimits,
+    drain_timeout: Duration,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     let acceptor = TlsAcceptor::from(tls);
-    let permits = Arc::new(Semaphore::new(max_connections));
+    let permits = Arc::new(Semaphore::new(limits.max));
+    let addresses = AddressCounts::default();
     let mut connections = tokio::task::JoinSet::new();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown = std::pin::pin!(shutdown);
@@ -1097,14 +1270,14 @@ where
     let mut last_accept_warn: Option<tokio::time::Instant> = None;
     let mut suppressed_accept_errors: u64 = 0;
     loop {
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             biased;
             () = &mut shutdown => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok(accepted) => {
                     accept_backoff = ACCEPT_BACKOFF_INITIAL;
-                    stream
+                    accepted
                 }
                 Err(err) if is_fatal_accept_error(&err) => {
                     drop(listener);
@@ -1138,6 +1311,15 @@ where
                 }
             },
         };
+        let max_for_address = if permits.available_permits() <= limits.max / 2 {
+            limits.per_address_when_busy
+        } else {
+            limits.per_address
+        };
+        let Some(address_slot) = addresses.try_open(peer.ip(), max_for_address) else {
+            drop(stream);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -1147,6 +1329,7 @@ where
         let mut conn_shutdown = shutdown_rx.clone();
         connections.spawn(async move {
             let _permit = permit;
+            let _address_slot = address_slot;
             let tls_stream = tokio::select! {
                 biased;
                 () = wait_shutdown(&mut conn_shutdown) => return,
@@ -1157,24 +1340,14 @@ where
                     tls_stream
                 }
             };
-            let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let service = hyper_util::service::TowerToHyperService::new(router);
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
-                .keep_alive(true)
-                .max_headers(HTTP1_MAX_HEADERS)
-                .max_buf_size(HTTP1_MAX_BUF_SIZE);
-            let mut conn = std::pin::pin!(builder.serve_connection(io, service));
-            tokio::select! {
-                biased;
-                () = wait_shutdown(&mut conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                }
-                _ = conn.as_mut() => {}
-            }
+            serve_http1_connection(
+                tls_stream,
+                router,
+                &mut conn_shutdown,
+                drain_timeout,
+                limits.lifetime,
+            )
+            .await;
         });
     }
     drop(listener);
@@ -1239,29 +1412,50 @@ where
         let mut conn_shutdown = shutdown_rx.clone();
         connections.spawn(async move {
             let _permit = permit;
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let service = hyper_util::service::TowerToHyperService::new(router);
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
-                .keep_alive(true)
-                .max_headers(HTTP1_MAX_HEADERS)
-                .max_buf_size(HTTP1_MAX_BUF_SIZE);
-            let mut conn = std::pin::pin!(builder.serve_connection(io, service));
-            tokio::select! {
-                biased;
-                () = wait_shutdown(&mut conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                }
-                _ = conn.as_mut() => {}
-            }
+            serve_http1_connection(
+                stream,
+                router,
+                &mut conn_shutdown,
+                drain_timeout,
+                MAX_CONNECTION_LIFETIME,
+            )
+            .await;
         });
     }
     drop(listener);
     shutdown_connections(&shutdown_tx, &mut connections, drain_timeout).await;
     Ok(())
+}
+
+/// Serves one HTTP/1.1 connection until the client closes it, shutdown starts or
+/// `lifetime` is over. A request in progress may still finish.
+async fn serve_http1_connection<S>(
+    stream: S,
+    router: Router,
+    conn_shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+    lifetime: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let service = hyper_util::service::TowerToHyperService::new(router);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT)
+        .keep_alive(true)
+        .max_headers(HTTP1_MAX_HEADERS)
+        .max_buf_size(HTTP1_MAX_BUF_SIZE);
+    let mut conn = std::pin::pin!(builder.serve_connection(io, service));
+    let grace = tokio::select! {
+        biased;
+        () = wait_shutdown(conn_shutdown) => drain_timeout,
+        () = tokio::time::sleep(lifetime) => CONNECTION_CLOSE_GRACE,
+        _ = conn.as_mut() => return,
+    };
+    conn.as_mut().graceful_shutdown();
+    let _ = tokio::time::timeout(grace, conn).await;
 }
 
 async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1680,40 +1874,31 @@ async fn landmarks_text(State(state): State<CaHttp>) -> axum::response::Response
 }
 
 async fn landmarks_cose(State(state): State<CaHttp>) -> axum::response::Response {
-    let Some(operator) = state.inner.log_operator.as_deref() else {
+    if state.inner.log_operator.is_none() {
         return problem(StatusCode::NOT_FOUND, NOT_FOUND, None);
-    };
-    let now = match unix_now() {
-        Ok(now) => now,
-        Err(response) => return response,
-    };
+    }
     // Serve from the isolated landmark cache without acquiring `issuer`, and
     // cache the signed COSE_Sign1 envelope keyed by exact encoded document text
     // so unauthenticated public GETs cannot trigger per-request ML-DSA signing.
-    let encoded = {
-        let Ok(cache) = state.inner.landmarks_cache.read() else {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
-        };
-        let Some(encoded) = encode_cached_landmarks(&cache.history, now) else {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
-        };
-        if let Some((cached_text, cached_cose)) = &cache.signed
-            && cached_text == &encoded
-        {
-            return cose_landmarks_response(cached_cose.clone());
-        }
-        encoded
-    };
-    let Ok(cose) = sign_landmarks_document(operator, state.inner.identity.log_origin(), &encoded)
-    else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None);
-    };
-    if let Ok(mut cache) = state.inner.landmarks_cache.write()
-        && encode_cached_landmarks(&cache.history, now).as_deref() == Some(encoded.as_str())
-    {
-        cache.signed = Some((encoded, cose.clone()));
+    match state.cached_landmarks_cose() {
+        Ok((_, Some(cose))) => return cose_landmarks_response(cose),
+        Ok((_, None)) => {}
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
     }
-    cose_landmarks_response(cose)
+    // The document changed. One request signs it while the others wait here. The
+    // task owns the lock, so a client that disconnects can't start another one.
+    let signing = Arc::clone(&state.inner.landmarks_signing)
+        .lock_owned()
+        .await;
+    let signed = tokio::task::spawn_blocking(move || {
+        let _signing = signing;
+        state.sign_landmarks_cose()
+    })
+    .await;
+    match signed {
+        Ok(Ok(cose)) => cose_landmarks_response(cose),
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, None),
+    }
 }
 
 fn cose_landmarks_response(cose: Vec<u8>) -> axum::response::Response {
@@ -2048,6 +2233,20 @@ fn envelope_problem(
             metrics.inc_envelope_rejected("replay");
             problem(StatusCode::UNAUTHORIZED, REPLAY, Some("replay"))
         }
+        EnvelopeError::ReplayCapacity => {
+            tracing::warn!(op = op, "auth.guard_full");
+            metrics.inc_envelope_rejected("replay-capacity");
+            let mut response = problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                OVERLOADED,
+                Some("replay-capacity"),
+            );
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(REPLAY_CAPACITY_RETRY_AFTER),
+            );
+            response
+        }
         EnvelopeError::Malformed(reason) => {
             tracing::warn!(op = op, reason = *reason, "auth.failed");
             metrics.inc_envelope_rejected("malformed");
@@ -2180,6 +2379,7 @@ fn problem_title(status: StatusCode) -> &'static str {
         404 => "Not Found",
         408 => "Request Timeout",
         409 => "Conflict",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -2627,6 +2827,7 @@ mod tests {
             identity: CaIdentity::documentation_default(),
             allow_documentation_pen: true,
             allow_software_signer_in_production: true,
+            allow_missing_hwm_in_production: true,
             signer: Arc::new(signer),
             mirror,
             clients: vec![RaClientRegistration {
@@ -3066,6 +3267,9 @@ mod tests {
             assert_eq!(auth_resp.status(), StatusCode::UNAUTHORIZED);
             let replay_resp = envelope_problem("issue", &EnvelopeError::Replay, &metrics);
             assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+            let full_resp = envelope_problem("issue", &EnvelopeError::ReplayCapacity, &metrics);
+            assert_eq!(full_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(full_resp.headers().contains_key(header::RETRY_AFTER));
         });
         let logged = String::from_utf8(
             buf.0
@@ -3757,6 +3961,179 @@ mod tests {
         }
     }
 
+    #[test]
+    fn public_connections_are_counted_by_ipv4_address_or_ipv6_network() {
+        let ip = |text: &str| text.parse::<IpAddr>().expect("ip");
+        let counts = AddressCounts::default();
+        let held = counts.try_open(ip("2001:db8:1:2::1"), 1);
+        assert!(held.is_some());
+        assert!(counts.try_open(ip("2001:db8:1:2:ffff::9"), 1).is_none());
+        let other = counts.try_open(ip("2001:db8:1:3::1"), 1);
+        assert!(other.is_some());
+        drop(held);
+        let mapped = counts.try_open(ip("::ffff:192.0.2.7"), 1);
+        assert!(mapped.is_some());
+        assert!(counts.try_open(ip("192.0.2.7"), 1).is_none());
+        assert!(counts.try_open(ip("2001:db8:1:2::2"), 1).is_some());
+        drop((other, mapped));
+        assert!(counts.0.lock().expect("counts").is_empty());
+    }
+
+    type ClientStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    /// Serves the public router with `limits` and returns a TLS client for it.
+    async fn serve_public(
+        app: CaHttp,
+        limits: ConnectionLimits,
+    ) -> (std::net::SocketAddr, tokio_rustls::TlsConnector) {
+        let now = test_time();
+        let root = root_issuer("arkavo-testbed-limits-root", now);
+        let public = leaf(
+            "arkavo-testbed-limits-public",
+            &root,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &["127.0.0.1"],
+            now,
+        );
+        let tls = server_config(vec![cert_der(&public.cert)], key_der(&public.key), None)
+            .expect("public tls");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(serve_tls_with_limits(
+            listener,
+            Arc::new(tls),
+            public_router(app),
+            limits,
+            Duration::from_secs(1),
+            std::future::pending(),
+        ));
+        let roots = root_store(&[cert_der(root.as_ref())]).expect("roots");
+        let client = client_config(roots, None).expect("client tls");
+        (addr, tokio_rustls::TlsConnector::from(Arc::new(client)))
+    }
+
+    /// Opens a connection that served one request, or `None` if it was refused.
+    async fn open_public(
+        (addr, tls): &(std::net::SocketAddr, tokio_rustls::TlsConnector),
+    ) -> Option<ClientStream> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let name = ServerName::try_from("127.0.0.1").expect("name");
+        let mut stream = tls.connect(name, tcp).await.ok()?;
+        request_on(&mut stream).await.then_some(stream)
+    }
+
+    /// Sends one small request. `false` once the server closed the connection.
+    async fn request_on(stream: &mut ClientStream) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = b"GET /missing HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+        let mut response = [0_u8; 4096];
+        stream.write_all(request).await.is_ok()
+            && stream.read(&mut response).await.is_ok_and(|read| read > 0)
+    }
+
+    #[tokio::test]
+    async fn active_connection_is_closed_after_its_lifetime() {
+        let fixture = fixture();
+        let server = serve_public(
+            fixture.app.clone(),
+            ConnectionLimits {
+                lifetime: Duration::from_millis(500),
+                ..ConnectionLimits::PUBLIC
+            },
+        )
+        .await;
+        let mut stream = open_public(&server).await.expect("connection");
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while request_on(&mut stream).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(closed.await.is_ok(), "the connection stayed open");
+        assert!(open_public(&server).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn one_address_cannot_hold_every_public_connection() {
+        let fixture = fixture();
+        for (limits, allowed) in [
+            // Stopped by the limit per address.
+            ((8, 3, 3), 3),
+            // Stopped by the lower limit once half of all slots are used.
+            ((8, 8, 2), 4),
+        ] {
+            let (max, per_address, per_address_when_busy) = limits;
+            let server = serve_public(
+                fixture.app.clone(),
+                ConnectionLimits {
+                    max,
+                    per_address,
+                    per_address_when_busy,
+                    lifetime: Duration::from_secs(60),
+                },
+            )
+            .await;
+            let mut held = Vec::new();
+            for _ in 0..allowed {
+                held.push(open_public(&server).await.expect("connection"));
+            }
+            assert!(open_public(&server).await.is_none());
+        }
+    }
+
+    struct CountingSigner {
+        inner: SoftwareSigner,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Signer for CountingSigner {
+        fn role(&self) -> SignerRole {
+            self.inner.role()
+        }
+        fn public_key(&self) -> &MlDsaPublicKey {
+            self.inner.public_key()
+        }
+        fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, crate::SignerError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Long enough for the other requests to find the cache empty too.
+            thread::sleep(Duration::from_millis(100));
+            self.inner.sign(msg)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_sign_a_landmark_document_once() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let operator: OperatorWrap = Box::new(move |inner| {
+            Arc::new(CountingSigner {
+                inner,
+                calls: counter,
+            })
+        });
+        let f = fixture_full(None, None, Some(operator), None).expect("CA");
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            requests.spawn(oneshot(
+                public_router(f.app.clone()),
+                "GET",
+                "/trust/landmarks.cose",
+                None,
+                Vec::new(),
+            ));
+        }
+        let mut bodies = Vec::new();
+        while let Some(response) = requests.join_next().await {
+            let (status, _, body) = response.expect("request");
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(body);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
     #[tokio::test]
     async fn serve_tls_until_stops_keep_alive_connections_on_shutdown() {
         use http_body_util::{BodyExt, Empty};
@@ -4168,6 +4545,7 @@ mod tests {
             identity: CaIdentity::documentation_default(),
             allow_documentation_pen: true,
             allow_software_signer_in_production: true,
+            allow_missing_hwm_in_production: true,
             signer: Arc::new(signer),
             mirror,
             clients: vec![RaClientRegistration::default_for_key(ra_pub)],

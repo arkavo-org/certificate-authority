@@ -471,6 +471,7 @@ async fn non_32473_pen_with_pkcs11_and_envelope_signers_verifies_with_mtc_rustls
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&cosigner),
         mirror: mirror_pub.clone(),
         clients: vec![RaClientRegistration::default_for_key(
@@ -757,6 +758,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror: mirror.clone(),
         clients: vec![
@@ -798,6 +800,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         identity: CaIdentity::documentation_default(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: true,
+        allow_missing_hwm_in_production: true,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration {
@@ -853,6 +856,7 @@ async fn multi_ra_isolation_key_rotation_and_private_enterprise_namespaces() {
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: true,
+        allow_missing_hwm_in_production: true,
         signer: Arc::clone(&signer) as Arc<dyn Signer>,
         mirror,
         clients: vec![
@@ -1316,6 +1320,7 @@ mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 ca_cosigner = "{cosigner}"
 mirror_spki = "{mirror_spki}"
 restricted_listen = "127.0.0.1:{restricted_port}"
@@ -1331,8 +1336,7 @@ shutdown_timeout_secs = 5
 [[ra_clients]]
 kid = "ra-prod-1"
 spki = "{ra_spki}"
-namespace_suffixes = [".corp.internal"]
-private_namespace = true
+namespace_suffixes = [".corp.test"]
 "#,
         log_dir = log_dir.display(),
         sqlite = sqlite_path.display(),
@@ -1344,6 +1348,95 @@ private_namespace = true
         public_key = public_key.display(),
         client_root = client_root.display(),
         ra_spki = ra_spki_path.display(),
+    );
+    // The same CA outside `.test` refuses a config file that its own user can change,
+    // whether the namespace comes from the file or the command line. The mode is checked
+    // too, so this also holds for root.
+    let refused = |text: Option<&str>, args: &[&str]| {
+        use std::os::unix::fs::PermissionsExt;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_arkavo-ca"));
+        if let Some(text) = text {
+            let path = dir.path().join("refused.toml");
+            std::fs::write(&path, text).expect("write toml");
+            command.arg("--config").arg(&path);
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775))
+            .expect("chmod");
+        let mut child = command
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn arkavo-ca");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait().expect("wait").is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().expect("output");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let production = toml_text.replace("[\".corp.test\"]", "[\".corp.internal\"]");
+    let stderr = refused(
+        Some(&format!("{production}private_namespace = true\n")),
+        &[],
+    );
+    assert!(stderr.contains("parent directory must not be"), "{stderr}");
+    let without_clients = toml_text.split("[[ra_clients]]").next().expect("settings");
+    let stderr = refused(
+        Some(&format!(
+            "{without_clients}ra_client_spki = \"{}\"\n",
+            ra_spki_path.display()
+        )),
+        &[
+            "--ra-namespace-suffix",
+            ".corp.internal",
+            "--allow-private-namespace",
+        ],
+    );
+    assert!(
+        stderr.contains("must not be able to change the config file"),
+        "{stderr}"
+    );
+    // So are the keys and roots it trusts, even without a config file.
+    let production_args = [
+        ("--log-dir", log_dir.as_path()),
+        ("--sqlite", &sqlite_path),
+        ("--ca-cosigner", &cosigner_path),
+        ("--mirror-spki", &mirror_spki_path),
+        ("--ra-client-spki", &ra_spki_path),
+        ("--client-auth-root", &client_root),
+        ("--restricted-cert", &restricted_cert),
+        ("--restricted-key", &restricted_key),
+        ("--public-cert", &public_cert),
+        ("--public-key", &public_key),
+    ];
+    let mut args: Vec<&str> = production_args
+        .iter()
+        .flat_map(|(flag, path)| [*flag, path.to_str().expect("path")])
+        .collect();
+    args.extend([
+        "--ca-trust-anchor-id",
+        "54321.1001",
+        "--mirror-trust-anchor-id",
+        "54321.1002",
+        "--log-prefix",
+        "https://ca.corp.internal/mtc/ca/54321.1001",
+        "--allow-software-signer-in-production",
+        "--allow-missing-hwm-in-production",
+        "--ra-namespace-suffix",
+        ".corp.internal",
+        "--allow-private-namespace",
+    ]);
+    let stderr = refused(None, &args);
+    assert!(
+        stderr.contains("must not be able to change the RA client keys"),
+        "{stderr}"
     );
     std::fs::write(&config_path, toml_text).expect("write toml");
 
@@ -1456,6 +1549,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         identity: CaIdentity::new("54321.1001", "54321.1002", 1).expect("id"),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&signer),
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration::default_for_key(ra.clone())],
@@ -1480,6 +1574,7 @@ fn missing_log_prefix_is_refused_for_non_doc_pen_or_non_test_namespace() {
         identity: CaIdentity::documentation_default(),
         allow_documentation_pen: true,
         allow_software_signer_in_production: true,
+        allow_missing_hwm_in_production: true,
         signer,
         mirror,
         clients: vec![RaClientRegistration {
@@ -1627,6 +1722,7 @@ mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 ca_cosigner = "{cosigner}"
 mirror_spki = "{mirror_spki}"
 mirror_url = "https://{mirror_addr}"
@@ -1644,8 +1740,7 @@ shutdown_timeout_secs = 3
 [[ra_clients]]
 kid = "ra-stall"
 spki = "{ra_spki}"
-namespace_suffixes = [".corp.internal"]
-private_namespace = true
+namespace_suffixes = [".corp.test"]
 "#,
             log_dir = log_dir.display(),
             sqlite = sqlite_path.display(),
@@ -1703,7 +1798,7 @@ private_namespace = true
         pqtls::client_config(roots, Some((client_chain, client_key))).expect("client tls"),
     );
     let now = now_secs();
-    let (req_body, _) = issue_req("stall-test-1", "svc.corp.internal", "dns-01", now);
+    let (req_body, _) = issue_req("stall-test-1", "svc.corp.test", "dns-01", now);
     let cose = sign_request_with_kid(
         &ra_key,
         "ra-stall",
@@ -2016,6 +2111,7 @@ mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001/1"
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 ca_cosigner = "{cosigner}"
 bundle_signer = "{log_op}"
 mirror_spki = "{mirror_spki}"
@@ -2033,8 +2129,7 @@ shutdown_timeout_secs = 3
 
 [[ra_clients]]
 spki = "{ra_spki}"
-namespace_suffixes = [".corp.internal"]
-private_namespace = true
+namespace_suffixes = [".corp.test"]
 "#,
                 log_dir = log_dir.display(),
                 sqlite = sqlite.display(),
@@ -2153,4 +2248,66 @@ private_namespace = true
         "expected mirror_mtls=true in startup log: {logs}"
     );
     mirror_task.abort();
+}
+
+#[test]
+fn ca_outside_test_refuses_to_open_without_a_high_water_mark() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cosigner = dir.path().join("cosigner.pem");
+    MlDsaKey::generate(MlDsaLevel::L44)
+        .expect("ca")
+        .write_pem_file(&cosigner)
+        .expect("write");
+    let signer: Arc<dyn Signer> =
+        Arc::new(SoftwareSigner::open(SignerRole::CaCosigner, &cosigner).expect("open"));
+    let mirror = MlDsaKey::generate(MlDsaLevel::L44).expect("mirror");
+    let ra = MlDsaKey::generate(MlDsaLevel::L87).expect("ra");
+    let open = |name: &str, suffix: &str, with_mark: bool, allow_missing: bool| {
+        let store: Option<Arc<dyn arkavo_ca::HighWaterMarkStore>> = with_mark.then(|| {
+            Arc::new(
+                arkavo_ca::FileHighWaterMarkStore::new(dir.path().join(format!("{name}.hwm")))
+                    .expect("store"),
+            ) as Arc<dyn arkavo_ca::HighWaterMarkStore>
+        });
+        CaHttp::open(CaHttpConfig {
+            log_dir: dir.path().join(name),
+            database: dir.path().join(format!("{name}.db")),
+            identity: CaIdentity::new("54321.1001", "54321.1002", 1).expect("id"),
+            allow_documentation_pen: false,
+            allow_software_signer_in_production: true,
+            allow_missing_hwm_in_production: allow_missing,
+            signer: Arc::clone(&signer),
+            mirror: mirror.public_key().clone(),
+            clients: vec![RaClientRegistration {
+                kid: Some("ra".to_owned()),
+                public_key: ra.public_key().clone(),
+                profiles: None,
+                namespace_suffixes: Some(vec![suffix.to_owned()]),
+                allowed_validation_methods: None,
+                private_namespace: suffix == ".corp.internal",
+            }],
+            public_origin: "https://127.0.0.1:8443".to_owned(),
+            bundle_signer: None,
+            log_prefix_url: Some("https://ca.corp.internal/mtc/ca/54321.1001".to_owned()),
+            ca_validity: None,
+            blocked_spkis: Vec::new(),
+            max_active_landmarks: None,
+            caa: None,
+            max_mirror_lag: None,
+            hwm_store: store,
+            allow_hwm_bootstrap: false,
+            mirror_checkpoint: None,
+        })
+    };
+    let Err(CaHttpError::Config(message)) = open("refused", ".corp.internal", false, false) else {
+        panic!("a missing high-water mark must be refused");
+    };
+    assert!(message.contains("high-water mark"), "{message}");
+    assert!(
+        !dir.path().join("refused").exists(),
+        "no log may be created"
+    );
+    open("marked", ".corp.internal", true, false).expect("with a mark");
+    open("unsafe", ".corp.internal", false, true).expect("explicit unsafe opt-in");
+    open("lab", ".lab.test", false, false).expect(".test needs no mark");
 }

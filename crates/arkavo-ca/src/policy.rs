@@ -1674,6 +1674,26 @@ pub fn namespace_is_test(suffix: &str) -> bool {
     apex == "test" || apex.ends_with(".test")
 }
 
+/// Requires an external high-water mark for a CA that issues outside `.test`.
+///
+/// Without one, a log directory restored from an older copy is accepted at
+/// startup, and the CA can then sign a second, conflicting view of the log.
+///
+/// # Errors
+/// Returns the startup error text when the mark is missing without the opt-in.
+pub fn require_production_hwm(
+    issues_outside_test: bool,
+    has_hwm: bool,
+    allow_missing: bool,
+) -> Result<(), &'static str> {
+    if issues_outside_test && !has_hwm && !allow_missing {
+        return Err(
+            "an external high-water mark (hwm_file, [hwm_command] or [hwm_dynamodb]) is required outside .test; --allow-missing-hwm-in-production overrides this and is unsafe",
+        );
+    }
+    Ok(())
+}
+
 /// Whether a suffix or DNS name is under an ICANN/IETF private-enterprise namespace
 /// (`.internal`, `.alt`, `.local`, or `.home.arpa`).
 #[must_use]

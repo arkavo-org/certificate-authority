@@ -20,6 +20,7 @@ use arkavo_ca_api::{
     COSE_SIGN1_MEDIA_TYPE, Identifier, IssueRequest, IssueResponse, Operation, Profile, Validation,
     ValidityHint,
 };
+use arkavo_mtc_ctl::{VerifyWiringArgs, verify_wiring_allowing_self_owned_for_tests};
 use der::Decode;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -136,7 +137,7 @@ fn ctl_ceremony_no_overwrite_rotation_ekus_and_verify_wiring() {
             "--cn",
             name,
             "--san-dns",
-            &format!("{name}.corp.internal"),
+            &format!("{name}.corp.test"),
             "--san-ip",
             "127.0.0.1",
             "--cert-out",
@@ -301,6 +302,7 @@ mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"
@@ -314,8 +316,7 @@ mirror_root = "{server_root}"
 [[ra_clients]]
 kid = "ra-1"
 spki = "{ra_pub}"
-namespace_suffixes = [".corp.internal"]
-private_namespace = true
+namespace_suffixes = [".corp.test"]
 "#,
             log = dir.path().join("log").display(),
             db = dir.path().join("index.sqlite").display(),
@@ -626,6 +627,7 @@ mirror_trust_anchor_id = "54321.1002"
 log_number = 1
 log_prefix = "https://ca.corp.internal/mtc/ca/54321.1001"
 allow_software_signer_in_production = true
+allow_missing_hwm_in_production = true
 ca_cosigner = "{ca_priv}"
 bundle_signer = "{op_priv}"
 mirror_spki = "{mirror_pub}"
@@ -642,8 +644,7 @@ shutdown_timeout_secs = 5
 [[ra_clients]]
 kid = "ra-ctl-1"
 spki = "{ra_pub}"
-namespace_suffixes = [".corp.internal"]
-private_namespace = true
+namespace_suffixes = [".corp.test"]
 "#,
             log = dir.path().join("log").display(),
             db = dir.path().join("index.sqlite").display(),
@@ -659,6 +660,26 @@ private_namespace = true
         ),
     )
     .expect("write ca.toml");
+
+    // Outside `.test`, the same file is refused for its missing high-water mark. The test can't
+    // create a config file owned by another user, so it calls the library.
+    let no_mark = dir.path().join("ca-no-mark.toml");
+    let text = std::fs::read_to_string(&ca_toml)
+        .expect("read ca.toml")
+        .replace("allow_missing_hwm_in_production = true\n", "")
+        .replace(
+            "namespace_suffixes = [\".corp.test\"]",
+            "namespace_suffixes = [\".corp.internal\"]\nprivate_namespace = true",
+        );
+    std::fs::write(&no_mark, text).expect("write ca-no-mark.toml");
+    std::fs::set_permissions(&no_mark, std::fs::Permissions::from_mode(0o440)).expect("chmod");
+    let err = verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+        ca_config: Some(no_mark),
+        ..VerifyWiringArgs::default()
+    })
+    .expect_err("no high-water mark")
+    .to_string();
+    assert!(err.contains("high-water mark"), "{err}");
 
     // Preflight wiring verification succeeds before launching daemon.
     assert_ok(&[
@@ -719,7 +740,7 @@ private_namespace = true
     let ra_cose_key = MlDsaKey::load_pem_file(&keys_dir.join("ra-cose.pem")).expect("ra cose");
     let sub_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("sub key");
     let mut csr_params =
-        rcgen::CertificateParams::new(vec!["app.corp.internal".into()]).expect("params");
+        rcgen::CertificateParams::new(vec!["app.corp.test".into()]).expect("params");
     csr_params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = csr_params.serialize_request(&sub_key).expect("csr");
     let now = SystemTime::now()
@@ -739,7 +760,7 @@ private_namespace = true
             .to_owned(),
         identifiers: vec![Identifier {
             kind: "dns".to_owned(),
-            value: "app.corp.internal".to_owned(),
+            value: "app.corp.test".to_owned(),
             validation: Validation {
                 method: "dns-01".to_owned(),
                 validated_at: now,
@@ -1037,7 +1058,17 @@ mirror_client_key = "{mk}"
 fn inferred_aws_kms_signers_match_explicit_wiring() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("ca.toml");
-    let args = ["verify-wiring", "--ca-config", cfg.to_str().unwrap()];
+    // The test can't create a config file owned by another user, so it calls the library.
+    let verify = |text: &str| {
+        let _ = std::fs::remove_file(&cfg);
+        std::fs::write(&cfg, text).unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o440)).unwrap();
+        verify_wiring_allowing_self_owned_for_tests(&VerifyWiringArgs {
+            ca_config: Some(cfg.clone()),
+            ..VerifyWiringArgs::default()
+        })
+        .map(|report| serde_json::to_value(report).unwrap())
+    };
     let tables = format!(
         r#"
 [ca_cosigner_aws_kms]
@@ -1053,10 +1084,8 @@ pinned_spki_sha256 = "{}"
         "b".repeat(64)
     );
     let explicit = "ca_cosigner_backend = 'aws-kms'\nbundle_signer_backend = 'aws-kms'\n";
-    std::fs::write(&cfg, format!("{explicit}{tables}")).unwrap();
-    let expected = assert_ok(&args);
-    std::fs::write(&cfg, &tables).unwrap();
-    assert_eq!(assert_ok(&args), expected);
-    std::fs::write(&cfg, tables.replace(&"b".repeat(64), &"a".repeat(64))).unwrap();
-    assert!(!run_ctl(&args).status.success());
+    let expected = verify(&format!("{explicit}{tables}")).unwrap();
+    assert_eq!(verify(&tables).unwrap(), expected);
+    let err = verify(&tables.replace(&"b".repeat(64), &"a".repeat(64))).unwrap_err();
+    assert!(err.to_string().contains("duplicate SPKI"), "{err}");
 }

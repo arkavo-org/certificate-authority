@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_guard::{
-    check_open_file_metadata, check_parent_directory, is_file_on_readonly_mount,
+    check_directories_above, check_open_file_metadata, check_parent_directory,
+    is_file_on_readonly_mount,
 };
 use crate::hwm::HwmCommandConfig;
 use crate::hwm_dynamodb::DynamoDbHwmConfig;
+use crate::policy::{namespace_is_test, require_production_hwm};
 use crate::signer::{AwsKmsConfig, KmsEnvelopeConfig, Pkcs11Config, SignerBackend};
 
 /// Maximum TOML configuration file size accepted on startup.
@@ -95,6 +97,9 @@ pub struct CaFileConfig {
     /// Explicit opt-in required to run with `SignerBackend::Software` outside `.test`.
     #[serde(default)]
     pub allow_software_signer_in_production: Option<bool>,
+    /// Unsafe opt-in to run outside `.test` without an external high-water mark.
+    #[serde(default)]
+    pub allow_missing_hwm_in_production: Option<bool>,
     /// HTTPS CA log prefix URL embedded in the CA certificate and trust bundle.
     #[serde(default)]
     pub log_prefix: Option<String>,
@@ -336,11 +341,10 @@ impl CaFileConfig {
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, "config is not UTF-8"),
         })?;
         let parsed = Self::from_toml_str(&text)?;
-        // When external command execution (`kms_command`, `hwm_command`), DynamoDB HWM
-        // (`hwm_dynamodb`), or custom AWS KMS endpoints/CA bundles are configured,
-        // additionally refuse config files and parent directories owned by or writable by
-        // the unprivileged CA user so a compromised CA process cannot redirect HWM/KMS
-        // endpoints or rewrite helper commands before restart. On a Linux kernel-enforced
+        // For every production setup (see `requires_hardened_config`), additionally refuse
+        // config files and parent directories owned by or writable by the unprivileged CA
+        // user so a compromised CA process cannot redirect HWM/KMS endpoints, rewrite helper
+        // commands or modules, or add RA clients before restart. On a Linux kernel-enforced
         // read-only mount (`ro` in `/proc/self/mountinfo`, e.g. ECS Fargate `ReadOnly: true`
         // config volume staged by an initContainer), the kernel enforces EROFS on writes,
         // chmod, unlink, and rename even for the file owner.
@@ -350,8 +354,33 @@ impl CaFileConfig {
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
             check_open_file_metadata(&meta, false, !readonly_mount, allow_self_owned)
                 .map_err(|err| ConfigError::Permissions(err.message()))?;
+            if !allow_self_owned {
+                check_directories_above(path)
+                    .map_err(|err| ConfigError::Permissions(err.message()))?;
+            }
         }
         Ok(parsed)
+    }
+
+    /// Applies [`require_production_hwm`] to this file alone, for offline checks.
+    /// Command-line overrides are not visible here.
+    ///
+    /// # Errors
+    /// Returns the error `arkavo-ca` would give at startup.
+    pub fn require_production_hwm(&self) -> Result<(), &'static str> {
+        let issues_outside_test = self
+            .ra_clients
+            .iter()
+            .flatten()
+            .filter_map(|client| client.namespace_suffixes.as_ref())
+            .flatten()
+            .chain(&self.ra_namespace_suffix)
+            .any(|suffix| !namespace_is_test(suffix));
+        require_production_hwm(
+            issues_outside_test,
+            self.hwm_file.is_some() || self.hwm_command.is_some() || self.hwm_dynamodb.is_some(),
+            self.allow_missing_hwm_in_production.unwrap_or(false),
+        )
     }
 
     /// Returns `true` if this configuration invokes any external helper command
@@ -368,18 +397,54 @@ impl CaFileConfig {
             || self.hwm_command.is_some()
     }
 
-    /// Returns `true` if modifying this config file could redirect HWM rollback
-    /// protection, AWS endpoints/CA trust roots, or external command execution.
+    /// Returns `true` for every file that names a namespace outside `.test`, and for a
+    /// `.test` file that runs a helper, loads a PKCS#11 module, or uses AWS. Changing one
+    /// could redirect signing or rollback protection, run other code in or beside the CA,
+    /// or add an RA client for a real namespace.
     #[must_use]
     pub fn requires_hardened_config(&self) -> bool {
-        let aws_kms_has_override = |cfg: &Option<AwsKmsConfig>| {
-            cfg.as_ref()
-                .is_some_and(|k| k.endpoint_url.is_some() || k.ca_bundle.is_some())
-        };
-        self.uses_external_commands()
+        self.issues_outside_test()
+            || self.uses_external_commands()
             || self.hwm_dynamodb.is_some()
-            || aws_kms_has_override(&self.ca_cosigner_aws_kms)
-            || aws_kms_has_override(&self.bundle_signer_aws_kms)
+            || self.ca_cosigner_aws_kms.is_some()
+            || self.bundle_signer_aws_kms.is_some()
+            || self.ca_cosigner_pkcs11.is_some()
+            || self.bundle_signer_pkcs11.is_some()
+    }
+
+    /// Returns `true` if this file names a namespace outside `.test`.
+    #[must_use]
+    pub fn issues_outside_test(&self) -> bool {
+        self.ra_clients
+            .iter()
+            .flatten()
+            .flat_map(|client| client.namespace_suffixes.iter().flatten())
+            .chain(&self.ra_namespace_suffix)
+            .any(|suffix| !namespace_is_test(suffix))
+    }
+
+    /// Public keys and CA roots that decide whom the CA trusts, each with its setting.
+    /// Outside `.test`, they need the same protection as this file: whoever replaces an
+    /// RA client key can request certificates after the next restart.
+    #[must_use]
+    pub fn trust_files(&self) -> Vec<(&'static str, &Path)> {
+        let ra_clients = self.ra_clients.iter().flatten().map(|ra| &ra.spki);
+        ra_clients
+            .map(|path| ("ra_clients.spki", path))
+            .chain(
+                [
+                    ("ra_client_spki", &self.ra_client_spki),
+                    ("client_auth_root", &self.client_auth_root),
+                    ("mirror_spki", &self.mirror_spki),
+                    ("mirror_root", &self.mirror_root),
+                    ("mirror_monitor_root", &self.mirror_monitor_root),
+                    ("trust_publish_root", &self.trust_publish_root),
+                ]
+                .into_iter()
+                .filter_map(|(name, path)| Some((name, path.as_ref()?))),
+            )
+            .map(|(name, path)| (name, path.as_path()))
+            .collect()
     }
 }
 
@@ -387,6 +452,28 @@ impl CaFileConfig {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_outside_test_requires_a_high_water_mark() {
+        let check = |toml: &str| {
+            CaFileConfig::from_toml_str(toml)
+                .expect("toml")
+                .require_production_hwm()
+        };
+        let default_suffix = "ra_namespace_suffix = \".example.net\"\n";
+        let client = "[[ra_clients]]\nspki = \"/ra.pem\"\nnamespace_suffixes = [\".lab.test\", \".example.net\"]\n";
+        for outside in [default_suffix, client] {
+            let error = check(outside).expect_err("missing mark");
+            assert!(error.contains("high-water mark"), "{error}");
+            check(&format!("hwm_file = \"/hwm/ca.json\"\n{outside}")).expect("file mark");
+            check(&format!(
+                "allow_missing_hwm_in_production = true\n{outside}"
+            ))
+            .expect("unsafe opt-in");
+        }
+        check("").expect("default .test namespace");
+        check("ra_namespace_suffix = \".lab.test\"\n").expect(".test namespace");
+    }
 
     #[test]
     fn parses_full_production_toml_config() {
@@ -498,6 +585,11 @@ kms_command = "/usr/local/bin/kms-decrypt"
 "#,
         )
         .expect("write");
+        assert!(
+            CaFileConfig::from_toml_str("log_number = 1\nhwm_file = \"/hwm/mark\"\n")
+                .is_ok_and(|cfg| !cfg.requires_hardened_config()),
+            "a .test CA with software keys may use a file its own user can change"
+        );
         for bad_mode in [0o660, 0o640, 0o440] {
             std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(bad_mode))
                 .expect("chmod");
@@ -516,6 +608,61 @@ kms_command = "/usr/local/bin/kms-decrypt"
         ));
         std::fs::set_permissions(&exec_cfg, std::fs::Permissions::from_mode(0o440)).expect("chmod");
         assert!(CaFileConfig::load_allowing_self_owned_for_tests(&exec_cfg).is_ok());
+    }
+
+    #[test]
+    fn every_production_setup_requires_a_hardened_file() {
+        let pkcs11 = "module_path = \"/opt/pkcs11/lib.so\"\nkey_label = \"ca\"\n";
+        let kms = format!(
+            "region = \"us-east-1\"\nkey_id = \"key\"\npinned_spki_sha256 = \"{}\"\n",
+            "a".repeat(64)
+        );
+        let client = |suffix: &str| {
+            format!("[[ra_clients]]\nspki = \"/ra.pem\"\nnamespace_suffixes = [\"{suffix}\"]\n")
+        };
+        for (toml, required) in [
+            (String::new(), false),
+            ("ra_namespace_suffix = \".lab.test\"\n".to_owned(), false),
+            (client(".lab.test"), false),
+            (
+                "ra_namespace_suffix = \".corp.internal\"\n".to_owned(),
+                true,
+            ),
+            (client(".lab.test") + &client(".arkavo.net"), true),
+            (format!("[ca_cosigner_pkcs11]\n{pkcs11}"), true),
+            (format!("[bundle_signer_pkcs11]\n{pkcs11}"), true),
+            (format!("[ca_cosigner_aws_kms]\n{kms}"), true),
+            (format!("[bundle_signer_aws_kms]\n{kms}"), true),
+        ] {
+            let cfg = CaFileConfig::from_toml_str(&toml).expect("valid toml");
+            assert_eq!(cfg.requires_hardened_config(), required, "{toml}");
+        }
+    }
+
+    #[test]
+    fn every_key_and_root_the_ca_trusts_is_listed() {
+        let settings = [
+            "ra_client_spki",
+            "client_auth_root",
+            "mirror_spki",
+            "mirror_root",
+            "mirror_monitor_root",
+            "trust_publish_root",
+        ];
+        let toml: String = settings.map(|s| format!("{s} = \"/{s}\"\n")).concat();
+        let client = |path: &str| {
+            format!("[[ra_clients]]\nspki = \"{path}\"\nnamespace_suffixes = [\".lab.test\"]\n")
+        };
+        let cfg = CaFileConfig::from_toml_str(&(toml + &client("/east") + &client("/west")))
+            .expect("valid toml");
+        let mut expected = vec!["/east".to_owned(), "/west".to_owned()];
+        expected.extend(settings.map(|s| format!("/{s}")));
+        let listed: Vec<String> = cfg
+            .trust_files()
+            .iter()
+            .map(|(_, path)| path.display().to_string())
+            .collect();
+        assert_eq!(listed, expected);
     }
 
     #[test]

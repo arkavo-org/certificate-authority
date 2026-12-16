@@ -1070,6 +1070,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&signer),
         mirror: mirror_pub.clone(),
         clients: vec![RaClientRegistration::default_for_key(
@@ -1105,6 +1106,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&signer),
         mirror: mirror_pub.clone(),
         clients: vec![RaClientRegistration::default_for_key(
@@ -1140,6 +1142,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             identity: identity.clone(),
             allow_documentation_pen: false,
             allow_software_signer_in_production: false,
+            allow_missing_hwm_in_production: false,
             signer: Arc::clone(&signer),
             mirror: mirror_pub.clone(),
             clients: vec![RaClientRegistration::default_for_key(
@@ -1212,6 +1215,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
             identity: identity.clone(),
             allow_documentation_pen: false,
             allow_software_signer_in_production: false,
+            allow_missing_hwm_in_production: false,
             signer: Arc::clone(&signer),
             mirror: mirror_pub.clone(),
             clients: vec![RaClientRegistration::default_for_key(
@@ -1324,6 +1328,7 @@ async fn startup_mirror_reconciliation_and_verified_tail_rebuild_vs_log_escalati
         identity: identity.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&signer),
         mirror: mirror_pub,
         clients: vec![RaClientRegistration::default_for_key(
@@ -1407,6 +1412,7 @@ async fn replay_guard_persists_active_jtis_in_sqlite_across_restarts() {
             identity: identity.clone(),
             allow_documentation_pen: false,
             allow_software_signer_in_production: false,
+            allow_missing_hwm_in_production: false,
             signer: Arc::clone(&signer),
             mirror: mirror_pub.clone(),
             clients: vec![RaClientRegistration::default_for_key(
@@ -1589,6 +1595,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
         identity: prod_id.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&sw_ca),
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration {
@@ -1623,6 +1630,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
         identity: prod_id.clone(),
         allow_documentation_pen: false,
         allow_software_signer_in_production: false,
+        allow_missing_hwm_in_production: false,
         signer: Arc::clone(&pkcs11_ca),
         mirror: mirror.clone(),
         clients: vec![RaClientRegistration {
@@ -1658,6 +1666,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
             identity: prod_id.clone(),
             allow_documentation_pen: false,
             allow_software_signer_in_production: false,
+            allow_missing_hwm_in_production: true,
             signer: pkcs11_ca,
             mirror: mirror.clone(),
             clients: vec![RaClientRegistration {
@@ -1691,6 +1700,7 @@ fn software_signer_refused_outside_test_unless_explicit_opt_in() {
             identity: prod_id,
             allow_documentation_pen: false,
             allow_software_signer_in_production: true,
+            allow_missing_hwm_in_production: true,
             signer: sw_ca,
             mirror,
             clients: vec![RaClientRegistration {

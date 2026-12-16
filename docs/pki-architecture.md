@@ -453,6 +453,7 @@ The handler calls `verify_request` with `VerifierPolicy::new("oid/1.3.6.1.4.1.32
 |---|---|---|
 | Bad COSE, bad signature, unknown `kid`, wrong `aud` or `op`, time window, short `jti` | 401 | `urn:arkavo:ca:error:unauthorized` |
 | Replay | 401 | `urn:arkavo:ca:error:replay` |
+| Too many recent requests to remember for replay checks (`Retry-After`) | 429 | `urn:arkavo:ca:error:overloaded` |
 | Body does not match the op's schema | 400 | `urn:arkavo:ca:error:malformed` |
 | Policy refusal, including namespace, CAA, and PoP | 403 | `urn:arkavo:ca:error:policy` |
 | `x509-tls-server` | 403 | `urn:arkavo:ca:error:profile-unavailable` |

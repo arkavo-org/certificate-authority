@@ -170,6 +170,10 @@ enum Command {
         /// Service TLS private key PEM (0600, repeatable).
         #[arg(long = "service-key")]
         service_key: Vec<PathBuf>,
+        /// Namespace suffix passed to arkavo-ca as --ra-namespace-suffix (repeatable). One
+        /// outside .test applies the CA's checks on the files it trusts.
+        #[arg(long = "ra-namespace-suffix")]
+        ra_namespace_suffix: Vec<String>,
     },
     /// Copy mounted Secret files or ECS Secrets Manager JSON bundles into exact 0600 non-symlink files.
     StageKeys {
@@ -385,6 +389,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
             mirror_client_auth_root,
             service_cert,
             service_key,
+            ra_namespace_suffix,
         } => {
             let report = verify_wiring(&VerifyWiringArgs {
                 ca_config,
@@ -400,6 +405,7 @@ fn run(cli: Cli) -> Result<String, CtlError> {
                 mirror_client_auth_root,
                 service_certs: service_cert,
                 service_keys: service_key,
+                ra_namespace_suffixes: ra_namespace_suffix,
             })?;
             to_json(&report)
         }
