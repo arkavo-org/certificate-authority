@@ -588,6 +588,183 @@ fn verifier_is_not_webpki_and_client_is_pq_only() {
     );
 }
 
+/// The issuer Name of a certificate as DER, read without the `mtc` crate.
+fn issuer_der(certificate: &[u8]) -> Vec<u8> {
+    x509_cert::Certificate::from_der(certificate)
+        .expect("certificate")
+        .tbs_certificate()
+        .issuer()
+        .to_der()
+        .expect("issuer")
+}
+
+/// The `certificate_authorities` names in the ClientHello `config` sends.
+fn client_hello_authorities(config: rustls::ClientConfig) -> Option<Vec<Vec<u8>>> {
+    let name = ServerName::try_from(DNS_NAME).expect("dns name");
+    let mut client = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+    let mut wire = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut wire).expect("client hello");
+    }
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut reader = wire.as_slice();
+    while !reader.is_empty() {
+        acceptor.read_tls(&mut reader).expect("read");
+    }
+    let accepted = acceptor.accept().expect("accept").expect("whole hello");
+    accepted
+        .client_hello()
+        .certificate_authorities()
+        .map(|names| names.iter().map(|name| name.as_ref().to_vec()).collect())
+}
+
+#[test]
+fn issuer_hint_is_opt_in_and_equals_the_issuer_of_an_issued_certificate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fix = fixture();
+    let plain = MtcServerVerifier::from_bundle(&fix.bundle)?;
+    assert!(plain.root_hint_subjects().is_none());
+    assert_eq!(
+        client_hello_authorities(client_config(Arc::new(plain.clone()))?),
+        None
+    );
+
+    let hinted = plain.with_issuer_hint()?;
+    let expected = Some(vec![issuer_der(&fix.leaf)]);
+    assert_eq!(
+        client_hello_authorities(client_config(Arc::new(hinted.clone()))?),
+        expected
+    );
+    // It survives a landmark update, and it changes nothing about verification.
+    let refreshed = hinted.with_trusted_subtrees(Vec::new())?;
+    assert_eq!(
+        client_hello_authorities(client_config(Arc::new(refreshed))?),
+        expected
+    );
+    verify_at(&hinted, &fix.leaf, DNS_NAME, fix.now)?;
+    assert!(verify_at(&hinted, &fix.leaf, "other.example.test", fix.now).is_err());
+    Ok(())
+}
+
+/// Serves the MTC only to a client that names its issuer, and otherwise a
+/// certificate this client does not trust, the way a server with a classical
+/// default does (arkavo-rs#216).
+#[derive(Debug)]
+struct ByIssuer {
+    mtc: Arc<rustls::sign::CertifiedKey>,
+    issuer: Vec<u8>,
+    default: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl rustls::server::ResolvesServerCert for ByIssuer {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let named = hello
+            .certificate_authorities()
+            .is_some_and(|names| names.iter().any(|name| name.as_ref() == self.issuer));
+        Some(if named {
+            self.mtc.clone()
+        } else {
+            self.default.clone()
+        })
+    }
+}
+
+#[derive(Debug)]
+struct FixedTime(UnixTime);
+
+impl rustls::time_provider::TimeProvider for FixedTime {
+    fn current_time(&self) -> Option<UnixTime> {
+        Some(self.0)
+    }
+}
+
+/// Exchanges records until the handshake ends; the leaf the client accepted.
+fn handshake(
+    mut client_config: rustls::ClientConfig,
+    server_config: Arc<rustls::ServerConfig>,
+) -> Result<Vec<u8>, rustls::Error> {
+    client_config.time_provider = Arc::new(FixedTime(fixture().now));
+    let name = ServerName::try_from(DNS_NAME).expect("dns name");
+    let mut client = rustls::ClientConnection::new(Arc::new(client_config), name)?;
+    let mut server = rustls::ServerConnection::new(server_config)?;
+    for _ in 0..10 {
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).expect("client write");
+        }
+        let mut reader = wire.as_slice();
+        while !reader.is_empty() {
+            server.read_tls(&mut reader).expect("server read");
+            server.process_new_packets()?;
+        }
+        let mut wire = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut wire).expect("server write");
+        }
+        let mut reader = wire.as_slice();
+        while !reader.is_empty() {
+            client.read_tls(&mut reader).expect("client read");
+            client.process_new_packets()?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            break;
+        }
+    }
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+    Ok(client.peer_certificates().expect("peer certificate")[0].to_vec())
+}
+
+#[test]
+fn a_server_that_selects_by_issuer_sends_the_mtc_only_to_the_hinting_client()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fix = fixture();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let key = |pair: &PqdsaKeyPair| {
+        let der = pair.to_pkcs8v1()?;
+        provider
+            .key_provider
+            .load_private_key(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(der.as_ref().to_vec()).into(),
+            )
+            .map_err(Box::<dyn std::error::Error>::from)
+    };
+    let mtc = rustls::sign::CertifiedKey::new(
+        vec![CertificateDer::from(fix.leaf.clone())],
+        key(&fix.subscriber)?,
+    );
+    // Not issued by the trusted CA: a CA certificate is not a subscriber's.
+    let other = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)?;
+    let default = rustls::sign::CertifiedKey::new(
+        vec![CertificateDer::from(ca_certificate(&other)?.to_der()?)],
+        key(&other)?,
+    );
+    let server = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ByIssuer {
+                mtc: Arc::new(mtc),
+                issuer: issuer_der(&fix.leaf),
+                default: Arc::new(default),
+            })),
+    );
+
+    let plain = MtcServerVerifier::from_bundle(&fix.bundle)?;
+    let hinted = plain.with_issuer_hint()?;
+    assert_eq!(
+        handshake(client_config(Arc::new(hinted))?, server.clone())?,
+        fix.leaf
+    );
+    assert!(matches!(
+        handshake(client_config(Arc::new(plain))?, server),
+        Err(rustls::Error::InvalidCertificate(_))
+    ));
+    Ok(())
+}
+
 #[test]
 fn rejects_incomplete_ranges_and_zero_quorum() {
     let mut value: serde_json::Value = serde_json::from_slice(&fixture().bundle).expect("json");

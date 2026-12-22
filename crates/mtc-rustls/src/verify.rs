@@ -3,8 +3,8 @@
 use aws_lc_rs::signature::{
     ML_DSA_44, ML_DSA_65, ML_DSA_87, UnparsedPublicKey, VerificationAlgorithm,
 };
-use der::Decode;
 use der::asn1::ObjectIdentifier;
+use der::{Decode, Encode};
 use mtc::{
     CQRP_MAX_ACTIVE_LANDMARKS, LandmarkDocument, MlDsaLevel, MtcProof, SubscriberCertificate,
     TrustAnchorId, evaluate_inclusion, pack_serial, require_ml_dsa,
@@ -12,7 +12,8 @@ use mtc::{
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    CertificateError, DigitallySignedStruct, Error as TlsError, PeerIncompatible, SignatureScheme,
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError,
+    PeerIncompatible, SignatureScheme,
 };
 use tlog_core::{Hash, HashReader};
 use x509_cert::ext::pkix::name::GeneralName;
@@ -27,6 +28,8 @@ const ID_KP_SERVER_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.
 #[derive(Clone, Debug)]
 pub struct MtcServerVerifier {
     trust: Trust,
+    /// What [`Self::with_issuer_hint`] sends in `certificate_authorities`.
+    issuer_hint: Option<Vec<DistinguishedName>>,
 }
 
 impl MtcServerVerifier {
@@ -42,6 +45,7 @@ impl MtcServerVerifier {
     pub fn from_bundle(bytes: &[u8]) -> Result<Self, Error> {
         Ok(Self {
             trust: bundle::parse(bytes)?,
+            issuer_hint: None,
         })
     }
 
@@ -62,6 +66,39 @@ impl MtcServerVerifier {
     ) -> Result<Self, Error> {
         Ok(Self {
             trust: bundle::parse_signed(cose_bytes, trust_spki_der, min_sequence, now.as_secs())?,
+            issuer_hint: None,
+        })
+    }
+
+    /// Returns a verifier that names its CA in the ClientHello's
+    /// `certificate_authorities` extension (RFC 9846 §4.3.4), so a server that
+    /// holds both a classical chain and an MTC can tell that this client trusts
+    /// the MTC's issuer. The name is the CA certificate's subject, which is also
+    /// the issuer of every subscriber certificate, byte for byte.
+    ///
+    /// Off by default, and only for servers known to hold no landmark-relative
+    /// certificate. `PLANTS-09` §8 says relying parties SHOULD NOT name an MTC CA
+    /// there: standalone and landmark-relative certificates have the same issuer,
+    /// so the server could answer with a landmark-relative certificate this
+    /// verifier has no trusted subtree for. The handshake then fails closed; it
+    /// is an availability risk, not a wrong acceptance. The draft's own signal is
+    /// the `trust_anchors` extension, which rustls does not expose yet; use that
+    /// and drop this once it does.
+    ///
+    /// rustls sends the name to every server reached with the same
+    /// `ClientConfig`, in the clear, so an observer can see that this client
+    /// trusts this CA. Keep a separate config for the servers that need it.
+    /// A verifier built from another bundle starts without the hint: ask for it
+    /// again after loading one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the CA name cannot be encoded.
+    pub fn with_issuer_hint(&self) -> Result<Self, Error> {
+        let name = self.trust.ca_id.distinguished_name()?.to_der()?;
+        Ok(Self {
+            trust: self.trust.clone(),
+            issuer_hint: Some(vec![DistinguishedName::from(name)]),
         })
     }
 
@@ -145,7 +182,10 @@ impl MtcServerVerifier {
     pub fn with_trusted_subtrees(&self, subtrees: Vec<TrustedSubtree>) -> Result<Self, Error> {
         let mut trust = self.trust.clone();
         trust.replace_trusted_subtrees(subtrees)?;
-        Ok(Self { trust })
+        Ok(Self {
+            trust,
+            issuer_hint: self.issuer_hint.clone(),
+        })
     }
 
     /// Verifies active landmark subtrees via [`Self::verify_landmarks_from_reader`]
@@ -330,6 +370,10 @@ impl ServerCertVerifier for MtcServerVerifier {
             SignatureScheme::ML_DSA_65,
             SignatureScheme::ML_DSA_87,
         ]
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.issuer_hint.as_deref()
     }
 }
 

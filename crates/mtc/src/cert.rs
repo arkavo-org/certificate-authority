@@ -663,7 +663,10 @@ fn read_ca_extensions(
         // Unrecognized non-critical extensions are ignored per RFC 5280 §4.2.
     }
     let basic = parse_extension::<BasicConstraints>(basic.ok_or(Error::Certificate)?)?;
-    if !basic.ca || basic.path_len_constraint.is_some() {
+    // Let's Encrypt's staging CA certificates carry `pathLenConstraint 0`. It
+    // does not rule out a self-issued sub-CA, and nothing here relies on it:
+    // the verifier refuses every intermediate and every CA leaf.
+    if !basic.ca || basic.path_len_constraint.is_some_and(|len| len != 0) {
         return Err(Error::Certificate);
     }
     let usage = parse_extension::<KeyUsage>(usage.ok_or(Error::Certificate)?)?;
@@ -944,6 +947,61 @@ mod tests {
             CaCertificate::from_der(&trailing),
             Err(Error::Trailing)
         ));
+        Ok(())
+    }
+
+    /// Let's Encrypt's staging MTC CA certificates carry `pathLenConstraint 0`;
+    /// `arkavo-ca` writes none. Both load, any other path length does not.
+    #[test]
+    fn ca_certificate_accepts_path_length_zero_only() -> Result<(), Error> {
+        let der_bytes = CaCertificate {
+            serial: vec![1],
+            id: TrustAnchorId::from_dotted("32473.1001")?,
+            not_before: time_on(2026, 1, 1)?,
+            not_after: time_on(2027, 1, 1)?,
+            spki: ml_dsa_spki(
+                MlDsaLevel::L44,
+                &vec![3u8; MlDsaLevel::L44.public_key_len()],
+            )?,
+            min_serial: MIN_SERIAL,
+            max_serial: crate::MAX_SERIAL,
+            prefix_urls: vec!["https://127.0.0.1:8700/mtc/ca/32473.1001".to_owned()],
+        }
+        .to_der()?;
+        let with_basic = |ca: bool, path_len_constraint: Option<u8>| -> Result<Vec<u8>, Error> {
+            let mut owned = OwnedCertificate::from_der(&der_bytes)?;
+            let basic = owned
+                .tbs_certificate
+                .extensions
+                .as_mut()
+                .ok_or(Error::Certificate)?
+                .iter_mut()
+                .find(|ext| ext.extn_id == ID_CE_BASIC_CONSTRAINTS)
+                .ok_or(Error::Certificate)?;
+            let value = BasicConstraints {
+                ca,
+                path_len_constraint,
+            };
+            basic.extn_value = OctetString::new(value.to_der()?)?;
+            owned.to_der().map_err(Error::from)
+        };
+        // The bytes in Let's Encrypt's 44947.6.2 certificate (issue #59).
+        let zero = with_basic(true, Some(0))?;
+        let published = [0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00];
+        assert!(
+            zero.windows(published.len())
+                .any(|bytes| bytes == published)
+        );
+        assert_eq!(
+            CaCertificate::from_der(&zero)?.id,
+            CaCertificate::from_der(&der_bytes)?.id
+        );
+        for (ca, path_len) in [(true, Some(1)), (false, None), (false, Some(0))] {
+            assert!(matches!(
+                CaCertificate::from_der(&with_basic(ca, path_len)?),
+                Err(Error::Certificate)
+            ));
+        }
         Ok(())
     }
 
