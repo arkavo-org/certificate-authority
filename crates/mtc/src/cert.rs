@@ -663,8 +663,9 @@ fn read_ca_extensions(
         // Unrecognized non-critical extensions are ignored per RFC 5280 §4.2.
     }
     let basic = parse_extension::<BasicConstraints>(basic.ok_or(Error::Certificate)?)?;
-    // `pathLenConstraint 0` says no intermediate CA may follow, which already
-    // holds for an MTC CA. Let's Encrypt's staging CA certificates carry it.
+    // Let's Encrypt's staging CA certificates carry `pathLenConstraint 0`. It
+    // does not rule out a self-issued sub-CA, and nothing here relies on it:
+    // the verifier refuses every intermediate and every CA leaf.
     if !basic.ca || basic.path_len_constraint.is_some_and(|len| len != 0) {
         return Err(Error::Certificate);
     }

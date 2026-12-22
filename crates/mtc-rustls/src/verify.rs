@@ -85,6 +85,12 @@ impl MtcServerVerifier {
     /// the `trust_anchors` extension, which rustls does not expose yet; use that
     /// and drop this once it does.
     ///
+    /// rustls sends the name to every server reached with the same
+    /// `ClientConfig`, in the clear, so an observer can see that this client
+    /// trusts this CA. Keep a separate config for the servers that need it.
+    /// A verifier built from another bundle starts without the hint: ask for it
+    /// again after loading one.
+    ///
     /// # Errors
     ///
     /// Fails when the CA name cannot be encoded.
